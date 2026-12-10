@@ -1703,7 +1703,7 @@ wheels = [
 
 [[package]]
 name = "mirakuru"
-version = "3.1.0"
+version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -1717,9 +1717,9 @@ resolution-markers = [
 dependencies = [
     { name = "psutil", marker = "sys_platform != 'cygwin'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/82/72/a5822a4f478c3516d7f495b6bd789433e7fadc2c3c010c7de11be98e6b7b/mirakuru-3.1.0.tar.gz", hash = "sha256:e6d6a9a4072aa6256615a15bf75270e49d8739d8d7903f50153fe6e516d0dd55", size = 30204, upload-time = "2026-11-03T15:23:57.883Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/5c/5b0085a3f912f60f88fa7e7d221474e057f77b230f5b28742bad0f737656/mirakuru-4.0.0.tar.gz", hash = "sha256:e15a2074ec81b4596bd083c12033d1add3617560156771f07ee82592db0fd5a3", size = 33023, upload-time = "2026-12-04T07:02:09.102Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8e/6f/2d82a2b48ac5f580ffa5c656b35095fd96566b2afb7c013042ed5822d936/mirakuru-3.1.0-py3-none-any.whl", hash = "sha256:fc4feb871d08dcf7dd392baa6ab99de9e44393c2cb8c51d317ea1a9c9639e7f7", size = 28978, upload-time = "2026-11-03T15:23:56.7Z" },
+    { url = "https://files.pythonhosted.org/packages/19/74/8f0127188f88a2d9588794a9921abdf57d2305a6c6412076e36bd11bdf27/mirakuru-4.0.0-py3-none-any.whl", hash = "sha256:d991af482bd66be64a72cdab72dafe0fcc1ad4467e64d366f376611015fee063", size = 31380, upload-time = "2026-12-04T07:02:07.967Z" },
 ]
 
 [[package]]
@@ -2798,7 +2798,7 @@ resolution-markers = [
     "python_full_version >= '3.11' and python_full_version < '3.11.5'",
 ]
 dependencies = [
-    { name = "mirakuru", version = "3.1.0", source = { registry = "https://pypi.org/simple" } },
+    { name = "mirakuru", version = "4.0.0", source = { registry = "https://pypi.org/simple" } },
     { name = "packaging" },
     { name = "port-for" },
     { name = "psycopg" },
@@ -3404,7 +3404,7 @@ dev = [
     { name = "duckdb", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "findspark" },
     { name = "mirakuru", version = "3.0.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "mirakuru", version = "3.1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "mirakuru", version = "4.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "openai" },
     { name = "pandas" },
     { name = "pandas-stubs", version = "2.3.3.260113", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -3475,7 +3475,7 @@ requires-dist = [
     { name = "findspark", marker = "extra == 'dev'", specifier = ">=2,<3" },
     { name = "google-cloud-bigquery", extras = ["pandas"], marker = "extra == 'bigquery'", specifier = ">=3,<4" },
     { name = "google-cloud-bigquery-storage", marker = "extra == 'bigquery'", specifier = ">=2,<3" },
-    { name = "mirakuru", marker = "extra == 'dev'", specifier = "<3.1.1" },
+    { name = "mirakuru", marker = "extra == 'dev'", specifier = "<4.0.1" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = "==1.4.2" },
     { name = "mkdocs-include-markdown-plugin", marker = "extra == 'docs'", specifier = "==6.0.6" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = "==9.0.5" },
