@@ -58,7 +58,7 @@ dev = [
     "pytest-forked",
     "pytest-postgresql>=6,<11",
     "pytest-rerunfailures",
-    "pytest-xdist>=3.6,<3.9",
+    "pytest-xdist>=3.6,<3.10",
     "pre-commit>=3.7,<5",
     "ruff>=0.4.4,<0.18",
     "types-psycopg2>=2.9,<3",
