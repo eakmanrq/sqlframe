@@ -34,7 +34,9 @@ def test_map_entries_string_keys(duckdb_session: DuckDBSession):
 
 def test_struct_with_key_value_fields_is_row(duckdb_session: DuckDBSession):
     df = duckdb_session.sql("SELECT struct(1 AS key, 'a' AS value) AS s")
-    assert df.first()[0] == Row(key=1, value="a")
+    row = df.first()
+    assert row is not None
+    assert row[0] == Row(key=1, value="a")
 
 
 def test_map_from_entries_int_keys(duckdb_session: DuckDBSession):
