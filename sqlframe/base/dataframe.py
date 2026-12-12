@@ -1541,7 +1541,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
     drop_duplicates = dropDuplicates
 
-    @operation(Operation.FROM)
+    @operation(Operation.WHERE)
     def dropna(
         self,
         how: str = "any",
@@ -1570,11 +1570,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             F.when(column.isNull(), F.lit(1)).otherwise(F.lit(0)) for column in null_check_columns
         ]
         nulls_added_together = functools.reduce(lambda x, y: x + y, if_null_checks)
-        num_nulls = nulls_added_together.alias("num_nulls")
-        new_df = new_df.select(num_nulls, append=True)
-        filtered_df = new_df.where(F.col("num_nulls") < F.lit(minimum_num_nulls))
-        final_df = filtered_df.select(*all_columns)
-        return final_df
+        return new_df.where(nulls_added_together < F.lit(minimum_num_nulls))
 
     def _get_explain_plan_rows(self) -> t.List[Row]:
         sql_queries = self.sql(
