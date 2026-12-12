@@ -153,7 +153,9 @@ from sqlframe.base.functions import lower as lower
 from sqlframe.base.functions import lpad as lpad
 from sqlframe.base.functions import ltrim as ltrim
 from sqlframe.base.functions import make_date as make_date
+from sqlframe.base.functions import map_entries as map_entries
 from sqlframe.base.functions import map_from_arrays as map_from_arrays
+from sqlframe.base.functions import map_from_entries as map_from_entries
 from sqlframe.base.functions import map_keys as map_keys
 from sqlframe.base.functions import max as max
 from sqlframe.base.functions import max_by as max_by
