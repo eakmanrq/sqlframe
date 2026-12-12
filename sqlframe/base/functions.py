@@ -2703,12 +2703,12 @@ def map_values(col: ColumnOrName) -> Column:
     return Column.invoke_anonymous_function(col, "MAP_VALUES")
 
 
-@meta(unsupported_engines=["bigquery", "duckdb", "postgres", "snowflake"])
+@meta(unsupported_engines=["bigquery", "postgres", "snowflake"])
 def map_entries(col: ColumnOrName) -> Column:
     return Column.invoke_anonymous_function(col, "MAP_ENTRIES")
 
 
-@meta(unsupported_engines=["bigquery", "duckdb", "postgres", "snowflake"])
+@meta(unsupported_engines=["bigquery", "postgres", "snowflake"])
 def map_from_entries(col: ColumnOrName) -> Column:
     return Column.invoke_expression_over_column(col, expression.MapFromEntries)
 
