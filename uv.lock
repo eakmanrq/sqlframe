@@ -2786,7 +2786,7 @@ wheels = [
 
 [[package]]
 name = "pytest-postgresql"
-version = "10.0.0"
+version = "11.0.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -2804,9 +2804,9 @@ dependencies = [
     { name = "psycopg" },
     { name = "pytest" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e6/9e/8227abd2c91863807b3009ef23e960a677c7beaf93e236bdcb149bf80b43/pytest_postgresql-10.0.0.tar.gz", hash = "sha256:fff4ccd1edd8131ae528fc6236eb11c3502678a2870624fb0ea304e6268dee8d", size = 48441, upload-time = "2026-11-04T15:38:22.988Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/15/54/f38ff69dd999cca446952f89614b588a98ba3aeac1533bfa1c198aa84877/pytest_postgresql-11.0.0.tar.gz", hash = "sha256:e41dc36787b98a0522988e85199df587c7cca8be6dcc554e4e86ad5f4099d5e9", size = 51422, upload-time = "2026-12-04T16:09:34.504Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/55/dd/886b72f6684edc14e06b8d2af0fdc3a0fe74879dbabafecae06892dff085/pytest_postgresql-10.0.0-py3-none-any.whl", hash = "sha256:447c81c7d389ba0f6209cecba37e5ee2ff14127058ed491a3c831f6744d7fe94", size = 42025, upload-time = "2026-11-04T15:38:21.677Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/1b/cb2103ac7fadb6d786f6a2522b64ad68992dddd9157b9074bed92d0272cc/pytest_postgresql-11.0.0-py3-none-any.whl", hash = "sha256:1bc008d64ee6344aa1c6ec8036b00be25c41d83fbb056d11e88b265b6c30ca6e", size = 44306, upload-time = "2026-12-04T16:09:33.205Z" },
 ]
 
 [[package]]
@@ -3418,7 +3418,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-forked" },
     { name = "pytest-postgresql", version = "9.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "pytest-postgresql", version = "10.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "pytest-postgresql", version = "11.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pytest-rerunfailures" },
     { name = "pytest-xdist" },
     { name = "ruff" },
@@ -3498,7 +3498,7 @@ requires-dist = [
     { name = "pyspark", marker = "extra == 'spark'", specifier = ">=4,<4.4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.2.0,<9.3" },
     { name = "pytest-forked", marker = "extra == 'dev'" },
-    { name = "pytest-postgresql", marker = "extra == 'dev'", specifier = ">=6,<11" },
+    { name = "pytest-postgresql", marker = "extra == 'dev'", specifier = ">=6,<12" },
     { name = "pytest-rerunfailures", marker = "extra == 'dev'" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.6,<3.9" },
     { name = "redshift-connector", marker = "extra == 'redshift'", specifier = ">=2.1.14,<2.3.0" },
