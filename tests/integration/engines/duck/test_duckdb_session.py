@@ -295,3 +295,21 @@ def test_map_from_entries_int_and_string_keys(duckdb_session: DuckDBSession):
         F.map_from_entries("data")["a"].alias("a"),
         F.map_from_entries("data")["b"].alias("b"),
     ).collect() == [Row(a=1, b=2)]
+
+
+@pytest.mark.parametrize(
+    "prepare, kwargs",
+    [
+        pytest.param(lambda df: df.where("id > 0"), {"subset": ['"payload"']}, id="where-subset"),
+        pytest.param(lambda df: df.alias("src"), {"subset": ['"payload"']}, id="alias-subset"),
+        pytest.param(lambda df: df.where("id > 0"), {}, id="where-all"),
+    ],
+)
+def test_dropna_uses_owning_session_dialect_after_session_switch(prepare, kwargs):
+    from sqlframe.standalone.session import StandaloneSession
+
+    session = DuckDBSession.builder.config("sqlframe.input.dialect", "duckdb").getOrCreate()
+    df = prepare(session.createDataFrame([(1, None), (2, 3)], "id int, payload int"))
+    StandaloneSession()
+
+    assert df.dropna(**kwargs).collect() == [Row(id=2, payload=3)]
