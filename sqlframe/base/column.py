@@ -22,6 +22,13 @@ if t.TYPE_CHECKING:
     from sqlframe.base.window import WindowSpec
 
 
+def _wrap_operand(klass: t.Callable, expression: exp.Expr) -> exp.Expr:
+    # Comparisons bind tighter than AND/OR, so only a nested AND/OR needs parentheses there
+    is_connector = isinstance(klass, type) and issubclass(klass, exp.Connector)
+    nested = exp.Connector if is_connector else exp.Binary
+    return exp.Paren(this=expression) if isinstance(expression, nested) else expression
+
+
 class Column:
     def __init__(self, expression: t.Optional[t.Union[ColumnOrLiteral, exp.Expr]]):
         from sqlframe.base.session import _BaseSession
@@ -275,7 +282,11 @@ class Column:
         self, klass: t.Callable, other: ColumnOrLiteral, paren: bool = False, **kwargs
     ) -> Column:
         other = self._lit(other) if isinstance(other, str) else Column(other)
-        op = klass(this=self.column_expression, expression=other.column_expression, **kwargs)
+        op = klass(
+            this=_wrap_operand(klass, self.column_expression),
+            expression=_wrap_operand(klass, other.column_expression),
+            **kwargs,
+        )
         if paren:
             return Column(exp.Paren(this=op))
         return Column(op)
@@ -284,7 +295,11 @@ class Column:
         self, klass: t.Callable, other: ColumnOrLiteral, paren: bool = False, **kwargs
     ) -> Column:
         other = self._lit(other) if isinstance(other, str) else Column(other)
-        op = klass(this=other.column_expression, expression=self.column_expression, **kwargs)
+        op = klass(
+            this=other.column_expression,
+            expression=_wrap_operand(klass, self.column_expression),
+            **kwargs,
+        )
         if paren:
             return Column(exp.Paren(this=op))
         return Column(op)

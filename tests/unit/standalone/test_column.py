@@ -55,6 +55,20 @@ def test_ror():
     assert (F.col("cola") & (True | F.col("colb"))).sql() == "(cola AND (TRUE OR colb))"
 
 
+def test_compare_comparisons():
+    assert (F.col("cola") == (F.col("colb") > 1)).sql() == "cola = (colb > 1)"
+    assert ((F.col("cola") > 1) != F.col("colb")).sql() == "(cola > 1) <> colb"
+    assert (F.col("cola") > 1).eqNullSafe(F.col("colb")).sql() == (
+        "(cola > 1) IS NOT DISTINCT FROM colb"
+    )
+
+
+def test_binary_expr_operands():
+    assert (F.expr("cola + 1") * 2).sql() == "((cola + 1) * 2)"
+    assert (2 * F.expr("cola + 1")).sql() == "(2 * (cola + 1))"
+    assert (F.col("cola") & F.expr("colb OR colc")).sql() == "(cola AND (colb OR colc))"
+
+
 def test_mod():
     assert (F.col("cola") % 2).sql() == "(cola % 2)"
 

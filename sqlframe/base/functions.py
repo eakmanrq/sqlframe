@@ -1317,7 +1317,7 @@ def add_months(
             if isinstance(original_months, int)
             else Column.ensure_col(original_months)
         )
-        result = Column.ensure_col(result.column_expression.unnest()) * multiple_value
+        result = start_col + end_col * multiple_value
 
     if cast_as_date:
         return result.cast("date")
