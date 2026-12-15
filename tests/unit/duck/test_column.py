@@ -130,3 +130,140 @@ def test_map_from_entries_nested_container_lookup(optimize):
         table_result.sql(dialect="duckdb", optimize=optimize)
     ).fetchall() == [(5,)]
     assert table_result.collect() == [(5,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("aliased", [False, True])
+@pytest.mark.parametrize("key, expected", [(9, 99), (10, 42), (11, None), (0, 7), (-1, 5)])
+def test_try_element_at_map_from_entries_lookup(optimize, aliased, key, expected):
+    session = DuckDBSession()
+    df = session.sql(
+        "SELECT array("
+        "struct(9 AS k, 99 AS v), "
+        "struct(10 AS k, 42 AS v), "
+        "struct(0 AS k, 7 AS v), "
+        "struct(-1 AS k, 5 AS v)"
+        ") AS data"
+    )
+    if aliased:
+        result = df.select(F.map_from_entries("data").alias("m")).select(
+            F.try_element_at("m", F.lit(key)).alias("value")
+        )
+    else:
+        result = df.select(F.try_element_at(F.map_from_entries("data"), F.lit(key)).alias("value"))
+
+    assert session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        (expected,)
+    ]
+    assert result.collect() == [(expected,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_try_element_at_array_positions(optimize):
+    session = DuckDBSession()
+    df = session.createDataFrame([(["a", "b", "c"],)], ["data"])
+    result = df.select(
+        F.try_element_at(df.data, F.lit(1)).alias("first"),
+        F.try_element_at(df.data, F.lit(-1)).alias("last"),
+    )
+
+    assert session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        ("a", "c")
+    ]
+    assert result.collect() == [("a", "c")]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_duckdb_sql_input_map_and_array_lookup(optimize):
+    session = DuckDBSession()
+    cases = [
+        ("SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}])[10] AS v", [(42,)]),
+        (
+            "SELECT m[10] AS v FROM "
+            "(SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}]) AS m) t",
+            [(42,)],
+        ),
+        (
+            "WITH c AS (SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}]) AS m) "
+            "SELECT m[10] AS v FROM c",
+            [(42,)],
+        ),
+        (
+            "SELECT [4, 5][1] AS a, "
+            "map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}])[10] AS v",
+            [(4, 42)],
+        ),
+        (
+            "SELECT m[10][0][2] AS v, [4, 5][1] AS a FROM ("
+            "SELECT map_from_entries([{'k': 10, 'v': MAP([0, 1], [[4, 5], [6, 7]])}]) AS m"
+            ") t",
+            [(5, 4)],
+        ),
+    ]
+    for query, expected in cases:
+        df = session.sql(query, dialect="duckdb")
+        assert session._conn.execute(df.sql(dialect="duckdb", optimize=optimize)).fetchall() == (
+            expected
+        )
+        assert df.collect() == expected
+
+    session.sql(
+        "SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}]) AS m",
+        dialect="duckdb",
+    ).createOrReplaceTempView("duckdb_maps")
+    tv_df = session.sql("SELECT m[10] AS v, [4, 5][1] AS a FROM duckdb_maps", dialect="duckdb")
+    assert session._conn.execute(tv_df.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        (42, 4)
+    ]
+    assert tv_df.collect() == [(42, 4)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_map_entries_roundtrip_nested_lookup(optimize):
+    session = DuckDBSession()
+    session._conn.execute(
+        "CREATE TABLE nested_maps AS "
+        "SELECT MAP {10: MAP {0: 42, 1: 99}} AS m, MAP {10: [42, 99]} AS ma"
+    )
+    df = session.table("nested_maps")
+
+    direct_map = df.select(F.map_from_entries(F.map_entries("m"))[10][0].alias("v"))
+    projected_map = (
+        df.select(F.map_entries("m").alias("entries"))
+        .select(F.map_from_entries("entries").alias("m2"))
+        .select(F.col("m2")[10][0].alias("v"))
+    )
+    direct_array = df.select(F.map_from_entries(F.map_entries("ma"))[10][0].alias("v"))
+    projected_array = (
+        df.select(F.map_entries("ma").alias("entries"))
+        .select(F.map_from_entries("entries").alias("ma2"))
+        .select(F.col("ma2")[10][0].alias("v"))
+    )
+
+    for result in (direct_map, projected_map, direct_array, projected_array):
+        assert session._conn.execute(
+            result.sql(dialect="duckdb", optimize=optimize)
+        ).fetchall() == [(42,)]
+        assert result.collect() == [(42,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT array(struct(5 AS k, NULL AS v), struct(10 AS k, map(0, 42, 1, 99) AS v)) AS data",
+        "SELECT array(struct(10 AS k, map(0, 42, 1, 99) AS v), struct(5 AS k, NULL AS v)) AS data",
+        "SELECT array(struct(5 AS k, NULL AS v), struct(10 AS k, array(42, 99) AS v)) AS data",
+    ],
+)
+def test_map_from_entries_null_sibling_container_lookup(optimize, query):
+    session = DuckDBSession()
+    df = session.sql(query)
+    direct = df.select(F.map_from_entries("data")[10][0].alias("v"))
+    chained = df.select(F.map_from_entries("data").alias("m")).select(F.col("m")[10][0].alias("v"))
+
+    for result in (direct, chained):
+        assert session._conn.execute(
+            result.sql(dialect="duckdb", optimize=optimize)
+        ).fetchall() == [(42,)]
+        assert result.collect() == [(42,)]

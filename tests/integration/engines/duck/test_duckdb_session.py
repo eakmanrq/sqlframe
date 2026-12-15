@@ -237,16 +237,22 @@ def test_map_entries_string_and_array_keys(duckdb_session: DuckDBSession):
     row_str = df_str.select(F.map_entries("data").alias("e")).first()
     assert row_str is not None
     assert row_str[0] == [Row(key="a", value=1), Row(key="b", value=2)]
+    assert [entry.asDict() for entry in row_str[0]] == [
+        {"key": "a", "value": 1},
+        {"key": "b", "value": 2},
+    ]
 
     df_arr = duckdb_session.sql("SELECT map(array(1, 2), array('a', 'b')) AS data")
     row_arr = df_arr.select(F.map_entries("data").alias("e")).first()
     assert row_arr is not None
     assert row_arr[0] == [Row(key=[1, 2], value=["a", "b"])]
+    assert (row_arr[0][0].key, row_arr[0][0].value) == ([1, 2], ["a", "b"])
 
     df_nested = duckdb_session.sql("SELECT map(array(array(1, 2)), array(3, 4)) AS data")
     row_nested = df_nested.select(F.map_entries("data").alias("e")).first()
     assert row_nested is not None
     assert row_nested[0] == [Row(key=[[1, 2]], value=[3, 4])]
+    assert (row_nested[0][0].key, row_nested[0][0].value) == ([[1, 2]], [3, 4])
 
 
 def test_structs_with_key_value_fields_return_row(duckdb_session: DuckDBSession):

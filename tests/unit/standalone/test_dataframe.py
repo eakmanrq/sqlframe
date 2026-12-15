@@ -44,8 +44,6 @@ def test_integer_map_keys_preserved_across_dialects(dialect, optimize, accessor,
 def test_map_from_entries_integer_keys_preserved_across_dialects(
     dialect, optimize, accessor, key, typed
 ):
-    from sqlglot.dialects.dialect import Dialect
-
     session = StandaloneSession()
     if typed:
         session.catalog.add_table("entries", {"data": "ARRAY<STRUCT<k: INT, v: INT>>"})
@@ -67,7 +65,54 @@ def test_map_from_entries_integer_keys_preserved_across_dialects(
     lookup = statement.find(exp.Bracket)
     assert lookup is not None
     assert lookup.expressions == [exp.convert(key)]
-    assert exp.MapFromEntries not in Dialect.EXPRESSION_METADATA
+
+
+def test_container_type_annotator_preserves_metadata_and_schema_ownership():
+    from sqlglot.dialects.dialect import Dialect
+    from sqlglot.schema import MappingSchema
+
+    from sqlframe.base.transforms import ContainerTypeAnnotator
+
+    metadata_snapshot = {
+        expr_cls: dict(spec) if isinstance(spec, dict) else spec
+        for expr_cls, spec in Dialect.EXPRESSION_METADATA.items()
+    }
+
+    schema = MappingSchema(
+        {
+            "t": {
+                "m": "MAP<INT, STRUCT<k: INT, v: ARRAY<INT>>>",
+                "bad_arity": "ARRAY<STRUCT<a: INT, b: INT, c: INT>>",
+            }
+        },
+        dialect="spark",
+    )
+    schema_map_type = schema.get_column_type("t", "m")
+    assert isinstance(schema_map_type, exp.DataType)
+    schema_value_type = schema_map_type.expressions[1]
+    assert schema_value_type.parent is schema_map_type
+
+    tree = sqlglot.parse_one(
+        "SELECT MAP_FROM_ENTRIES(ARRAY(t.m[1]))[10][0], MAP_FROM_ENTRIES(t.bad_arity) FROM t",
+        read="spark",
+    )
+    ContainerTypeAnnotator(schema=schema).annotate(tree)
+
+    assert schema_value_type.parent is schema_map_type
+    assert tree.expressions[1].type == exp.DataType(this=exp.DataType.Type.MAP)
+
+    conflict_tree = sqlglot.parse_one(
+        "SELECT MAP_FROM_ENTRIES(ARRAY(STRUCT(5 AS k, MAP(0, 42) AS v), "
+        "STRUCT(10 AS k, ARRAY(42, 99) AS v))) AS m",
+        read="spark",
+    )
+    ContainerTypeAnnotator(schema=MappingSchema(dialect="spark")).annotate(conflict_tree)
+    conflict_map_type = conflict_tree.expressions[0].this.type
+    assert conflict_map_type is not None
+    assert conflict_map_type.is_type(exp.DataType.Type.MAP)
+    assert conflict_map_type.expressions[1].is_type(exp.DataType.Type.UNKNOWN)
+
+    assert Dialect.EXPRESSION_METADATA == metadata_snapshot
 
 
 def test_hash_select_expression(standalone_employee: StandaloneDataFrame):

@@ -6624,21 +6624,11 @@ def try_element_at(col: ColumnOrName, extraction: ColumnOrName) -> Column:
     >>> df.select(try_element_at(df.data, lit("a")).alias('r')).collect()
     [Row(r=1.0)]
     """
-    session = _get_session()
-
-    if session._is_databricks or session._is_duckdb or session._is_postgres or session._is_spark:
-        lit = get_func_from_session("lit")
-        extraction = Column.ensure_col(extraction)
-        if (
-            isinstance(extraction.column_expression, (expression.Literal, expression.Neg))
-            and extraction.column_expression.is_number
-        ):
-            extraction = extraction - lit(1)
-
     return Column(
         expression.Bracket(
             this=Column.ensure_col(col).column_expression,
             expressions=[Column.ensure_col(extraction).column_expression],
+            offset=1,
             safe=True,
         )
     )
