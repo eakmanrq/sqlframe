@@ -228,6 +228,7 @@ def test_column_not_and_is_not_null_precedence(get_engine_session_and_spark, get
 def test_column_bitwise_not_precedence(get_engine_session_and_spark, get_func):
     session = get_engine_session_and_spark()
     bitwise_not = get_func("bitwise_not", session)
+    expr = get_func("expr", session)
 
     df = session.createDataFrame(
         [
@@ -239,28 +240,50 @@ def test_column_bitwise_not_precedence(get_engine_session_and_spark, get_func):
         ["id", "a"],
     )
 
-    rows = (
-        df.select(
-            "id",
-            (bitwise_not("a") + 1).alias("bnot_add"),
-            (bitwise_not("a") * 2).alias("bnot_mul"),
-        )
-        .orderBy("id")
-        .collect()
-    )
+    result = df.select(
+        "id",
+        (bitwise_not("a") + 1).alias("bnot_add"),
+        (bitwise_not("a") * 2).alias("bnot_mul"),
+        (bitwise_not(expr("a + 1")) * 2).alias("bnot_expr_mul"),
+        bitwise_not(bitwise_not("a")).alias("bnot_nested"),
+    ).orderBy("id")
 
-    assert [tuple(r)[1:] for r in rows] == [
-        (0, -2),
-        (-1, -4),
-        (1, 0),
-        (None, None),
+    expected = [
+        (0, -2, -4, 0),
+        (-1, -4, -6, 1),
+        (1, 0, -2, -1),
+        (None, None, None, None),
     ]
+
+    assert [tuple(r)[1:] for r in result.collect()] == expected
+
+    if isinstance(session, (DuckDBSession, PostgresSession)):
+        opt_rows = session._collect(result.sql(dialect=session.execution_dialect, optimize=True))
+        assert [tuple(r)[1:] for r in opt_rows] == expected
+
+
+def test_column_concat_array_get_item(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    if isinstance(session, SnowflakeSession):
+        pytest.skip("Snowflake does not support || for array concatenation")
+    lit = get_func("lit", session)
+    expr = get_func("expr", session)
+
+    df = session.range(1).select(lit([4, 5]).alias("a"), lit([77, 81]).alias("b"))
+    result = df.select(expr("a || b")[0].alias("v0"), expr("a || b")[1].alias("v1"))
+
+    assert [tuple(r) for r in result.collect()] == [(4, 5)]
+
+    if isinstance(session, (DuckDBSession, PostgresSession)):
+        opt_rows = session._collect(result.sql(dialect=session.execution_dialect, optimize=True))
+        assert [tuple(r) for r in opt_rows] == [(4, 5)]
 
 
 def test_column_compound_predicate_operands(get_engine_session_and_spark, get_func):
     session = get_engine_session_and_spark()
     col = get_func("col", session)
     expr = get_func("expr", session)
+    isnull = get_func("isnull", session)
 
     df = session.createDataFrame(
         [
@@ -276,6 +299,7 @@ def test_column_compound_predicate_operands(get_engine_session_and_spark, get_fu
         df.select(
             "id",
             expr("flag OR a > 2").isNull().alias("or_is_null"),
+            isnull(expr("flag OR a > 2")).alias("fn_or_is_null"),
             expr("flag OR a > 2").isNotNull().alias("or_is_not_null"),
             expr("flag OR a > 2").isin(True).alias("or_in"),
             expr("a + 1").between(2, 3).alias("add_between"),
@@ -286,10 +310,10 @@ def test_column_compound_predicate_operands(get_engine_session_and_spark, get_fu
     )
 
     assert [tuple(r)[1:] for r in rows] == [
-        (False, True, True, True, True),
-        (False, True, False, True, True),
-        (True, False, None, True, True),
-        (False, True, True, False, True),
+        (False, False, True, True, True, True),
+        (False, False, True, False, True, True),
+        (True, True, False, None, True, True),
+        (False, False, True, True, False, True),
     ]
 
     if not isinstance(session, SnowflakeSession):

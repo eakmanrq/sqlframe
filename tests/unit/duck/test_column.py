@@ -1,4 +1,6 @@
 import pytest
+from sqlglot import expressions as exp
+from sqlglot import parse_one
 
 from sqlframe.duckdb import DuckDBSession
 from sqlframe.duckdb import functions as F
@@ -397,3 +399,115 @@ def test_map_from_entries_null_sibling_container_lookup(optimize, query):
             result.sql(dialect="duckdb", optimize=optimize)
         ).fetchall() == [(42,)]
         assert result.collect() == [(42,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_bitwise_not_preserves_precedence_in_generated_sql(optimize):
+    session = DuckDBSession()
+    df = session.createDataFrame([(1, 0), (2, 1), (3, -1), (4, None)], ["id", "a"])
+    result = df.select(
+        "id",
+        (F.bitwise_not("a") + 1).alias("bnot_add"),
+        (F.bitwise_not("a") * 2).alias("bnot_mul"),
+        (F.bitwise_not(F.expr("a + 1")) * 2).alias("bnot_expr_mul"),
+        F.bitwise_not(F.bitwise_not("a")).alias("bnot_nested"),
+        F.bitwise_not(F.lit(-1)).alias("bnot_neg_lit"),
+    ).orderBy("id")
+
+    expected = [
+        (0, -2, -4, 0, 0),
+        (-1, -4, -6, 1, 0),
+        (1, 0, -2, -1, 0),
+        (None, None, None, None, 0),
+    ]
+    assert [tuple(r)[1:] for r in result.collect()] == expected
+    duck_sql = result.sql(dialect="duckdb", optimize=optimize)
+    assert [tuple(r)[1:] for r in session._conn.execute(duck_sql).fetchall()] == expected
+
+    pg_sql = result.sql(dialect="postgres", optimize=optimize)
+    assert "~~" not in pg_sql
+    assert "~-1" not in pg_sql
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_concatenated_array_indexing_preserves_array_offsets(optimize):
+    session = DuckDBSession()
+    df = session.createDataFrame([([4, 5], [77, 81], "hi", "lo")], ["a", "b", "s1", "s2"])
+    result = df.select(
+        F.expr("a || b")[0].alias("v0"),
+        F.expr("a || b")[1].alias("v1"),
+        F.expr("a || b")[2].alias("v2"),
+        F.expr("s1 || s2").alias("str_cat"),
+    )
+
+    assert [tuple(r) for r in result.collect()] == [(4, 5, 77, "hilo")]
+    duck_sql = result.sql(dialect="duckdb", optimize=optimize)
+    assert session._conn.execute(duck_sql).fetchall() == [(4, 5, 77, "hilo")]
+
+    for dialect in ("postgres", "clickhouse", "trino"):
+        sql = result.sql(dialect=dialect, optimize=optimize)
+        assert "[1]" in sql
+        assert "[2]" in sql
+        assert "[3]" in sql
+        assert "[0]" not in sql
+
+    trino_sql = result.sql(dialect="trino", optimize=optimize)
+    assert 'CONCAT(CAST("s1" AS VARCHAR), CAST("s2" AS VARCHAR))' in trino_sql or (
+        'CONCAT(CAST("a1"."s1" AS VARCHAR), CAST("a1"."s2" AS VARCHAR))' in trino_sql
+    )
+    assert 'CAST("a" AS VARCHAR)' not in trino_sql
+    assert 'CAST("a1"."a" AS ARRAY(BIGINT)) AS VARCHAR' not in trino_sql
+
+    # Chained via CTE (tests optimizer subquery merging too)
+    cte_result = df.select(F.expr("a || b").alias("ab")).select(
+        F.col("ab")[0].alias("v0"),
+        F.col("ab")[1].alias("v1"),
+    )
+    assert [tuple(r) for r in cte_result.collect()] == [(4, 5)]
+    assert session._conn.execute(
+        cte_result.sql(dialect="duckdb", optimize=optimize)
+    ).fetchall() == [(4, 5)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_case_and_cast_array_indexing_and_isnull_expr(optimize):
+    session = DuckDBSession()
+    df = session.createDataFrame(
+        [
+            (1, [4, 5], [77, 81], True),
+            (2, [4, 5], [77, 81], None),
+        ],
+        ["id", "a", "b", "flag"],
+    )
+    result = df.select(
+        "id",
+        F.when(F.lit(True), F.col("a")).otherwise(F.col("b"))[0].alias("case_idx"),
+        F.col("a").cast("ARRAY<BIGINT>")[1].alias("cast_idx"),
+        F.isnull(F.expr("flag OR id > 1")).alias("expr_isnull"),
+    ).orderBy("id")
+
+    expected = [(4, 5, False), (4, 5, False)]
+    assert [tuple(r)[1:] for r in result.collect()] == expected
+    assert [
+        tuple(r)[1:]
+        for r in session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall()
+    ] == expected
+
+    pg_sql = result.sql(dialect="postgres", optimize=optimize, pretty=False)
+    assert ")[1]" in pg_sql
+    assert ")[2]" in pg_sql
+    parsed_pg = parse_one(pg_sql, read="postgres")
+    brackets = list(parsed_pg.find_all(exp.Bracket))
+    assert len(brackets) == 2
+    assert all(isinstance(b.this, exp.Paren) for b in brackets)
+    assert [b.expressions[0].sql() for b in brackets] == ["0", "1"]
+
+    null_df = session.createDataFrame([(1, 1, True), (2, 1, None)], ["id", "x", "flag"])
+    null_res = null_df.select("id", F.isnull(F.expr("flag OR x > 2")).alias("is_null")).orderBy(
+        "id"
+    )
+    assert [tuple(r)[1:] for r in null_res.collect()] == [(False,), (True,)]
+    assert [
+        tuple(r)[1:]
+        for r in session._conn.execute(null_res.sql(dialect="duckdb", optimize=optimize)).fetchall()
+    ] == [(False,), (True,)]

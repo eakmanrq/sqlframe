@@ -151,6 +151,9 @@ class ContainerTypeAnnotator(TypeAnnotator):
             exp.Array: {
                 "annotator": lambda annotator, expression: annotator._annotate_array(expression)
             },
+            exp.DPipe: {
+                "annotator": lambda annotator, expression: annotator._annotate_dpipe(expression)
+            },
             exp.MapFromEntries: {
                 "annotator": lambda annotator, expression: annotator._annotate_map_from_entries(
                     expression
@@ -169,6 +172,28 @@ class ContainerTypeAnnotator(TypeAnnotator):
             self._set_type(expression, returns)
         else:
             self._set_type(expression, exp.DataType.Type.UNKNOWN)
+
+    def _infer_array_dpipe_type(self, expression: exp.DPipe) -> t.Optional[exp.DataType]:
+        left_type = expression.left.type if expression.left else None
+        right_type = expression.right.type if expression.right else None
+        if (
+            left_type
+            and right_type
+            and left_type.is_type(exp.DataType.Type.ARRAY)
+            and right_type.is_type(exp.DataType.Type.ARRAY)
+        ):
+            return self._merge_data_types([left_type, right_type])
+        return None
+
+    def _annotate_dpipe(self, expression: exp.DPipe) -> exp.DPipe:
+        # SQLGlot defaults DPipe (`||`) to VARCHAR, which loses ARRAY container types
+        # on array concatenations like `a || b`.
+        array_type = self._infer_array_dpipe_type(expression)
+        if array_type is not None:
+            self._set_type(expression, array_type)
+            return expression
+        self._set_type(expression, exp.DataType.Type.VARCHAR)
+        return expression
 
     def _annotate_bracket(self, expression: exp.Bracket) -> exp.Bracket:
         # SQLGlot infers array elements but not values read from typed map columns.
@@ -378,6 +403,28 @@ class ContainerTypeAnnotator(TypeAnnotator):
 
         self._set_type(expression, map_type)
         return expression
+
+
+def parenthesize_bitwise_not(expression: exp.Expr) -> exp.Expr:
+    """Restore parentheses around BitwiseNot nodes that SQLGlot's optimizer strips.
+
+    In DuckDB and PostgreSQL, unary ``~`` binds looser than arithmetic operators
+    (so ``~a + 1`` evaluates as ``~(a + 1)``), and adjacent unary ``~~a`` or ``~-1``
+    can fail to parse.
+    """
+    for node in list(expression.find_all(exp.BitwiseNot)):
+        if isinstance(node.this, (exp.Binary, exp.BitwiseNot, exp.Neg)):
+            node.set("this", exp.Paren(this=node.this))
+
+        parent = node.parent
+        if (
+            isinstance(parent, exp.Binary)
+            and not isinstance(parent, exp.Connector)
+            and node.arg_key in ("this", "expression")
+        ):
+            arg_key = node.arg_key
+            parent.set(arg_key, exp.Paren(this=node))
+    return expression
 
 
 def replace_id_value(

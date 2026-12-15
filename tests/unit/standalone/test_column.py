@@ -133,6 +133,10 @@ def test_predicate_operands():
 
     assert (F.expr("EXISTS (SELECT 1)") == F.col("flag")).sql() == "(EXISTS(SELECT 1)) = flag"
 
+    # Quantified comparisons ANY/ALL must stay unwrapped on the RHS of comparisons
+    assert (F.col("cola") == F.expr("ANY (SELECT 1)")).sql() == "cola = ANY (SELECT 1)"
+    assert (F.col("cola") == F.expr("ALL (SELECT 1)")).sql() == "cola = ALL (SELECT 1)"
+
     # Predicates bind tighter than AND/OR, so connectors should not add extra parens
     assert (F.col("cola").between(1, 2) & F.col("flag")).sql() == "(cola BETWEEN 1 AND 2 AND flag)"
     assert (F.col("cola").isin(1, 2) | F.col("flag")).sql() == "(cola IN (1, 2) OR flag)"
@@ -145,6 +149,12 @@ def test_bitwise_not_operands():
     assert (F.bitwise_not("cola") * 2).sql() == "((~cola) * 2)"
     assert (F.bitwise_not("cola") == 0).sql() == "(~cola) = 0"
 
+    assert F.bitwise_not(F.expr("cola + 1")).sql() == "~(cola + 1)"
+    assert (F.bitwise_not(F.expr("cola + 1")) * 2).sql() == "((~(cola + 1)) * 2)"
+    assert F.bitwise_not(F.col("cola") + 1).sql() == "~(cola + 1)"
+    assert F.bitwise_not(F.bitwise_not("cola")).sql() == "~(~cola)"
+    assert F.bitwise_not(F.lit(-1)).sql() == "~(-1)"
+
     assert (F.expr("~cola") + 1).sql() == "((~cola) + 1)"
     assert (F.expr("~cola") * 2).sql() == "((~cola) * 2)"
     assert (F.expr("~cola") == 0).sql() == "(~cola) = 0"
@@ -154,7 +164,9 @@ def test_signed_literals_stay_unwrapped():
     assert (F.col("cola") == -1).sql() == "cola = -1"
     assert (F.col("cola") + (-1)).sql() == "(cola + -1)"
     assert ((-1) + F.col("cola")).sql() == "(-1 + cola)"
-    assert (F.col("cola") == Column(exp.Pos(this=exp.Literal.number(1)))).sql() == "cola = +1"
+    pos_cls = getattr(exp, "Pos", None)
+    if pos_cls is not None:
+        assert (F.col("cola") == Column(pos_cls(this=exp.Literal.number(1)))).sql() == "cola = +1"
 
 
 def test_compound_operands_in_column_methods():
@@ -192,6 +204,11 @@ def test_compound_operands_in_column_methods():
     assert F.expr("a || b")[0].sql() == "(a || b)[0]"
     assert F.expr("a || b").getItem(0).sql() == "(a || b)[0]"
     assert F.col("cola")[0][1].sql() == "cola[0][1]"
+    assert (
+        F.when(F.lit(True), F.col("a")).otherwise(F.col("b"))[0].sql()
+        == "(CASE WHEN TRUE THEN a ELSE b END)[0]"
+    )
+    assert F.col("a").cast("ARRAY<INT>")[0].sql() == "(CAST(a AS ARRAY<INT>))[0]"
 
     assert F.expr("a || b").like("foo%").sql() == "(a || b) LIKE 'foo%'"
     assert F.expr("a || b").ilike("foo%").sql() == "(a || b) ILIKE 'foo%'"
@@ -236,10 +253,13 @@ def test_rdiv():
 
 def test_pow():
     assert (F.col("cola") ** 2).sql() == "POWER(cola, 2)"
+    assert ((F.col("cola") + 1).alias("x") ** 2).sql() == "POWER((cola + 1), 2)"
+    assert (F.col("cola") ** F.col("colb").alias("y")).sql() == "POWER(cola, colb)"
 
 
 def test_rpow():
     assert (2 ** F.col("cola")).sql() == "POWER(2, cola)"
+    assert (2 ** (F.col("cola") + 1).alias("x")).sql() == "POWER(2, (cola + 1))"
 
 
 def test_invert():

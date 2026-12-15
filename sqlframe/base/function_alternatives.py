@@ -192,11 +192,7 @@ def isnan_using_equal(col: ColumnOrName) -> Column:
 
 
 def isnull_using_equal(col: ColumnOrName) -> Column:
-    lit = get_func_from_session("lit")
-    col_func = get_func_from_session("col")
-    return Column(
-        expression.Is(this=col_func(col).column_expression, expression=lit(None).column_expression)
-    )
+    return Column.ensure_col(col).isNull()
 
 
 def nanvl_as_case(col1: ColumnOrName, col2: ColumnOrName) -> Column:

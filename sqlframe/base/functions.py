@@ -457,6 +457,7 @@ def bitwiseNOT(col: ColumnOrName) -> Column:
 
 @meta()
 def bitwise_not(col: ColumnOrName) -> Column:
+    from sqlframe.base.column import _wrap_operand
     from sqlframe.base.function_alternatives import bitwise_not_from_bitnot
 
     session = _get_session()
@@ -464,7 +465,12 @@ def bitwise_not(col: ColumnOrName) -> Column:
     if session._is_snowflake:
         return bitwise_not_from_bitnot(col)
 
-    return Column.invoke_expression_over_column(col, expression.BitwiseNot)
+    operand = Column.ensure_col(col).column_expression
+    if isinstance(operand, expression.Neg):
+        operand = expression.Paren(this=operand)
+    else:
+        operand = _wrap_operand(expression.BitwiseNot, operand)
+    return Column(expression.BitwiseNot(this=operand))
 
 
 @meta()

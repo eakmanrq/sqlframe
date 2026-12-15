@@ -585,6 +585,9 @@ def test_radians(expression, expected):
         (SF.bitwise_not("cola"), "~cola"),
         (SF.bitwise_not(SF.col("cola")), "~cola"),
         (SF.bitwiseNOT(SF.col("cola")), "~cola"),
+        (SF.bitwise_not(SF.expr("cola + 1")), "~(cola + 1)"),
+        (SF.bitwise_not(SF.bitwise_not("cola")), "~(~cola)"),
+        (SF.bitwise_not(SF.lit(-1)), "~(-1)"),
     ],
 )
 def test_bitwise_not(expression, expected):
@@ -964,6 +967,22 @@ def test_isnan(expression, expected):
 )
 def test_isnull(expression, expected):
     assert expression.column_expression.sql(dialect="spark") == expected
+
+
+@pytest.mark.parametrize(
+    "flag_attr", ["_is_duckdb", "_is_postgres", "_is_bigquery", "_is_snowflake"]
+)
+def test_isnull_using_equal_wraps_compound_operands(flag_attr, monkeypatch):
+    from sqlframe.standalone.session import StandaloneSession
+
+    StandaloneSession()
+    monkeypatch.setattr(StandaloneSession, flag_attr, property(lambda self: True))
+
+    assert SF.isnull("cola").column_expression.sql(dialect="spark") == "cola IS NULL"
+    assert (
+        SF.isnull(SF.expr("flag OR a > 2")).column_expression.sql(dialect="spark")
+        == "(flag OR a > 2) IS NULL"
+    )
 
 
 @pytest.mark.parametrize(
