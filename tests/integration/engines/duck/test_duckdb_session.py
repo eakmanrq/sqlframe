@@ -230,3 +230,62 @@ def test_dataframe_operation_does_not_overwrite_another_session():
     df_a.filter(F.col("src") == "a")
 
     assert session_b.table("t").collect() == [Row(src="b")]
+
+
+def test_map_entries_string_and_array_keys(duckdb_session: DuckDBSession):
+    df_str = duckdb_session.sql("SELECT map('a', 1, 'b', 2) AS data")
+    row_str = df_str.select(F.map_entries("data").alias("e")).first()
+    assert row_str is not None
+    assert row_str[0] == [Row(key="a", value=1), Row(key="b", value=2)]
+
+    df_arr = duckdb_session.sql("SELECT map(array(1, 2), array('a', 'b')) AS data")
+    row_arr = df_arr.select(F.map_entries("data").alias("e")).first()
+    assert row_arr is not None
+    assert row_arr[0] == [Row(key=[1, 2], value=["a", "b"])]
+
+    df_nested = duckdb_session.sql("SELECT map(array(array(1, 2)), array(3, 4)) AS data")
+    row_nested = df_nested.select(F.map_entries("data").alias("e")).first()
+    assert row_nested is not None
+    assert row_nested[0] == [Row(key=[[1, 2]], value=[3, 4])]
+
+
+def test_structs_with_key_value_fields_return_row(duckdb_session: DuckDBSession):
+    df = duckdb_session.sql(
+        "SELECT "
+        "struct(1 AS key, 'a' AS value) AS scalar_kv, "
+        "struct(array(1, 2) AS key, array('a', 'b') AS value) AS list_kv, "
+        "struct(array(1, 2) AS key, array('a', 'b') AS value, 99 AS extra) AS list_kv_extra"
+    )
+    row = df.first()
+    assert row is not None
+    assert row.scalar_kv == Row(key=1, value="a")
+    assert row.list_kv == Row(key=[1, 2], value=["a", "b"])
+    assert row.list_kv_extra == Row(key=[1, 2], value=["a", "b"], extra=99)
+
+    kv_map_df = duckdb_session.sql("SELECT map('key', array(1, 2), 'value', array(3, 4)) AS m")
+    kv_row = kv_map_df.first()
+    assert kv_row is not None
+    assert kv_row.m == Row(key=[1, 2], value=[3, 4])
+    assert kv_map_df.toArrow().to_pylist() == [{"m": [("key", [1, 2]), ("value", [3, 4])]}]
+
+
+def test_map_from_entries_int_and_string_keys(duckdb_session: DuckDBSession):
+    from sqlframe.base import types
+
+    df_int = duckdb_session.sql("SELECT array(struct(1, 'a'), struct(2, 'b')) AS data")
+    row_int = df_int.select(F.map_from_entries("data").alias("m")).first()
+    assert row_int is not None
+    assert row_int[0] == {1: "a", 2: "b"}
+
+    df_str = duckdb_session.sql(
+        "SELECT array(struct('a' AS k, 1 AS v), struct('b' AS k, 2 AS v)) AS data"
+    )
+    map_df = df_str.select(F.map_from_entries("data").alias("m"))
+    assert map_df.schema == types.StructType(
+        [types.StructField("m", types.MapType(types.StringType(), types.IntegerType()))]
+    )
+    assert map_df.toArrow().to_pylist() == [{"m": [("a", 1), ("b", 2)]}]
+    assert df_str.select(
+        F.map_from_entries("data")["a"].alias("a"),
+        F.map_from_entries("data")["b"].alias("b"),
+    ).collect() == [Row(a=1, b=2)]

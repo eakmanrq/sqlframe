@@ -36,6 +36,40 @@ def test_integer_map_keys_preserved_across_dialects(dialect, optimize, accessor,
     assert lookup.expressions == [exp.convert(key)]
 
 
+@pytest.mark.parametrize("dialect", ["duckdb", "spark", "databricks", "trino", "clickhouse"])
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("accessor", ["getItem", "element_at", "chained"])
+@pytest.mark.parametrize("key", [10, 0, -1])
+@pytest.mark.parametrize("typed", [True, False])
+def test_map_from_entries_integer_keys_preserved_across_dialects(
+    dialect, optimize, accessor, key, typed
+):
+    from sqlglot.dialects.dialect import Dialect
+
+    session = StandaloneSession()
+    if typed:
+        session.catalog.add_table("entries", {"data": "ARRAY<STRUCT<k: INT, v: INT>>"})
+    else:
+        session.catalog.add_table("entries", {"data": "UNKNOWN"})
+    df = session.table("entries")
+    if accessor == "chained":
+        query = df.select(F.map_from_entries("data").alias("m")).select(F.col("m")[key].alias("v"))
+    elif accessor == "getItem":
+        query = df.select(F.map_from_entries("data").getItem(key).alias("v"))
+    else:
+        query = df.select(F.element_at(F.map_from_entries("data"), key).alias("v"))
+
+    # Parse with a zero-based dialect to inspect the emitted keys without rebasing them.
+    statement = sqlglot.parse_one(
+        query.sql(dialect=dialect, optimize=optimize, quote_identifiers=False),
+        read="spark",
+    )
+    lookup = statement.find(exp.Bracket)
+    assert lookup is not None
+    assert lookup.expressions == [exp.convert(key)]
+    assert exp.MapFromEntries not in Dialect.EXPRESSION_METADATA
+
+
 def test_hash_select_expression(standalone_employee: StandaloneDataFrame):
     expression = exp.select("cola").from_("table")
     assert standalone_employee._create_hash_from_expression(expression) == "t17051938"

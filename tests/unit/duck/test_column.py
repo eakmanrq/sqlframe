@@ -64,3 +64,69 @@ def test_map_from_array_columns_lookup(optimize):
         (1,)
     ]
     assert result.collect() == [(1,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("accessor", ["getItem", "getitem", "element_at", "chained"])
+@pytest.mark.parametrize("key, expected", [(10, 1), (0, 7), (-1, 9), (11, None)])
+def test_map_from_entries_lookup(optimize, accessor, key, expected):
+    session = DuckDBSession()
+    df = session.sql(
+        "SELECT array(struct(10 AS k, 1 AS v), struct(0 AS k, 7 AS v), struct(-1 AS k, 9 AS v)) AS data"
+    )
+    if accessor == "chained":
+        result = df.select(F.map_from_entries("data").alias("m")).select(
+            F.col("m")[key].alias("value")
+        )
+    elif accessor == "element_at":
+        result = df.select(F.element_at(F.map_from_entries("data"), key).alias("value"))
+    elif accessor == "getitem":
+        result = df.select(F.map_from_entries("data")[key].alias("value"))
+    else:
+        result = df.select(F.map_from_entries("data").getItem(key).alias("value"))
+
+    assert session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        (expected,)
+    ]
+    assert result.collect() == [(expected,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_map_from_entries_nested_container_lookup(optimize):
+    session = DuckDBSession()
+    df_array_val = session.sql("SELECT array(struct(10 AS k, array(4, 5) AS v)) AS data")
+    direct_array = df_array_val.select(F.map_from_entries("data")[10][1].alias("value"))
+    chained_array = df_array_val.select(F.map_from_entries("data").alias("m")).select(
+        F.col("m")[10][1].alias("value")
+    )
+
+    for result in (direct_array, chained_array):
+        assert session._conn.execute(
+            result.sql(dialect="duckdb", optimize=optimize)
+        ).fetchall() == [(5,)]
+        assert result.collect() == [(5,)]
+
+    df_map_val = session.sql("SELECT array(struct(10 AS k, map(0, array(4, 5)) AS v)) AS data")
+    direct_map = df_map_val.select(F.map_from_entries("data")[10][0][1].alias("value"))
+    chained_map = df_map_val.select(F.map_from_entries("data").alias("m")).select(
+        F.col("m")[10][0][1].alias("value")
+    )
+
+    for result in (direct_map, chained_map):
+        assert session._conn.execute(
+            result.sql(dialect="duckdb", optimize=optimize)
+        ).fetchall() == [(5,)]
+        assert result.collect() == [(5,)]
+
+    session._conn.execute(
+        "CREATE TABLE entries AS SELECT [{'k': 10, 'v': MAP {0: [4, 5]}}] AS data"
+    )
+    table_result = (
+        session.table("entries")
+        .select(F.map_from_entries("data").alias("m"))
+        .select(F.col("m")[10][0][1].alias("value"))
+    )
+    assert session._conn.execute(
+        table_result.sql(dialect="duckdb", optimize=optimize)
+    ).fetchall() == [(5,)]
+    assert table_result.collect() == [(5,)]
