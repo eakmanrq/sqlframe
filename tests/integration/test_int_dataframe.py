@@ -1655,6 +1655,27 @@ def test_dropna_followed_by_join(
         assert actual.schema.simpleString() == expected.schema.simpleString()
 
 
+def test_dropna_followed_by_right_join(
+    pyspark_employee: PySparkDataFrame,
+    get_df: t.Callable[[str], BaseDataFrame],
+    compare_frames: t.Callable,
+):
+    session = get_df("employee").session
+    left = session.createDataFrame([(1, None, 10), (2, 20, 20)], "id int, payload int, extra int")
+    right = session.createDataFrame([(1, 100), (2, 200), (3, 300)], "id int, right_payload int")
+    result = left.dropna(subset=["payload"]).join(right, on="id", how="right")
+    expected = pyspark_employee.sparkSession.createDataFrame(
+        [(1, None, None, 100), (2, 20, 20, 200), (3, None, None, 300)],
+        "id int, payload int, extra int, right_payload int",
+    )
+
+    assert result.columns == ["id", "payload", "extra", "right_payload"]
+    # SQL VALUES can infer stricter nullability than createDataFrame.
+    _, actual = compare_frames(expected, result, sort=True, compare_schema=False)
+    if isinstance(actual, PySparkDataFrame):
+        assert actual.schema.simpleString() == expected.schema.simpleString()
+
+
 def test_fillna_default(
     pyspark_employee: PySparkDataFrame,
     get_df: t.Callable[[str], BaseDataFrame],
