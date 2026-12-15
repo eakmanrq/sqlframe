@@ -36,6 +36,103 @@ def test_integer_map_keys_preserved_across_dialects(dialect, optimize, accessor,
     assert lookup.expressions == [exp.convert(key)]
 
 
+@pytest.mark.parametrize("dialect", ["duckdb", "spark", "databricks", "trino", "clickhouse"])
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("accessor", ["getItem", "element_at", "chained"])
+@pytest.mark.parametrize("key", [10, 0, -1])
+@pytest.mark.parametrize("typed", [True, False])
+def test_map_from_entries_integer_keys_preserved_across_dialects(
+    dialect, optimize, accessor, key, typed
+):
+    session = StandaloneSession()
+    if typed:
+        session.catalog.add_table("entries", {"data": "ARRAY<STRUCT<k: INT, v: INT>>"})
+    else:
+        session.catalog.add_table("entries", {"data": "UNKNOWN"})
+    df = session.table("entries")
+    if accessor == "chained":
+        query = df.select(F.map_from_entries("data").alias("m")).select(F.col("m")[key].alias("v"))
+    elif accessor == "getItem":
+        query = df.select(F.map_from_entries("data").getItem(key).alias("v"))
+    else:
+        query = df.select(F.element_at(F.map_from_entries("data"), key).alias("v"))
+
+    # Parse with a zero-based dialect to inspect the emitted keys without rebasing them.
+    statement = sqlglot.parse_one(
+        query.sql(dialect=dialect, optimize=optimize, quote_identifiers=False),
+        read="spark",
+    )
+    lookup = statement.find(exp.Bracket)
+    assert lookup is not None
+    assert lookup.expressions == [exp.convert(key)]
+
+
+def test_container_type_annotator_preserves_metadata_and_schema_ownership():
+    from sqlglot.dialects.dialect import Dialect
+    from sqlglot.schema import MappingSchema
+
+    from sqlframe.base.transforms import ContainerTypeAnnotator
+
+    metadata_snapshot = {
+        expr_cls: dict(spec) if isinstance(spec, dict) else spec
+        for expr_cls, spec in Dialect.EXPRESSION_METADATA.items()
+    }
+
+    schema = MappingSchema(
+        {
+            "t": {
+                "m": "MAP<INT, STRUCT<k: INT, v: ARRAY<INT>>>",
+                "a": "ARRAY<STRUCT<k: INT, v: ARRAY<INT>>>",
+                "bad_arity": "ARRAY<STRUCT<a: INT, b: INT, c: INT>>",
+            }
+        },
+        dialect="spark",
+    )
+    schema_map_type = schema.get_column_type("t", "m")
+    assert isinstance(schema_map_type, exp.DataType)
+    schema_value_type = schema_map_type.expressions[1]
+    assert schema_value_type.parent is schema_map_type
+
+    schema_array_type = schema.get_column_type("t", "a")
+    assert isinstance(schema_array_type, exp.DataType)
+    schema_elem_type = schema_array_type.expressions[0]
+    assert schema_elem_type.parent is schema_array_type
+
+    tree = sqlglot.parse_one(
+        "SELECT MAP_FROM_ENTRIES(ARRAY(t.m[1]))[10][0], "
+        "MAP_FROM_ENTRIES(ARRAY(t.a[0], t.a[1]))[10][0], "
+        "MAP_FROM_ENTRIES(t.bad_arity) FROM t",
+        read="spark",
+    )
+    ContainerTypeAnnotator(schema=schema).annotate(tree)
+
+    assert schema_value_type.parent is schema_map_type
+    assert schema_elem_type.parent is schema_array_type
+    assert tree.expressions[2].type == exp.DataType(this=exp.DataType.Type.MAP)
+
+    from sqlglot.optimizer.annotate_types import TypeAnnotator
+
+    snowflake_schema = MappingSchema(dialect="snowflake")
+    snowflake_tree = sqlglot.parse_one("SELECT ARRAY_CONSTRUCT(1, 2)", read="snowflake")
+    expected_snowflake_tree = sqlglot.parse_one("SELECT ARRAY_CONSTRUCT(1, 2)", read="snowflake")
+    ContainerTypeAnnotator(schema=snowflake_schema).annotate(snowflake_tree)
+    TypeAnnotator(schema=snowflake_schema).annotate(expected_snowflake_tree)
+    assert snowflake_tree.expressions[0].type == expected_snowflake_tree.expressions[0].type
+
+    conflict_tree = sqlglot.parse_one(
+        "SELECT MAP_FROM_ENTRIES(ARRAY(STRUCT(5 AS k, MAP(0, 42) AS v), "
+        "STRUCT(10 AS k, ARRAY(42, 99) AS v))) AS m",
+        read="spark",
+    )
+    ContainerTypeAnnotator(schema=MappingSchema(dialect="spark")).annotate(conflict_tree)
+    conflict_map_type = conflict_tree.expressions[0].this.type
+    assert conflict_map_type is not None
+    assert conflict_map_type.is_type(exp.DataType.Type.MAP)
+    assert conflict_map_type.expressions[1].is_type(exp.DataType.Type.UNKNOWN)
+
+    assert Dialect.EXPRESSION_METADATA == metadata_snapshot
+
+
 def test_hash_select_expression(standalone_employee: StandaloneDataFrame):
     expression = exp.select("cola").from_("table")
     assert standalone_employee._create_hash_from_expression(expression) == "t17051938"

@@ -4805,6 +4805,8 @@ def test_try_aes_decrypt(expression, expected):
     [
         (SF.try_element_at("cola", "colb"), "TRY_ELEMENT_AT(cola, colb)"),
         (SF.try_element_at(SF.col("cola"), SF.col("colb")), "TRY_ELEMENT_AT(cola, colb)"),
+        (SF.try_element_at("cola", SF.lit(1)), "TRY_ELEMENT_AT(cola, 1)"),
+        (SF.try_element_at("cola", SF.lit(-1)), "TRY_ELEMENT_AT(cola, -1)"),
     ],
 )
 def test_try_element_at(expression, expected):

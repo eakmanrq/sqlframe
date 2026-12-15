@@ -31,6 +31,7 @@ from sqlframe.base.normalize import normalize_dict
 from sqlframe.base.readerwriter import _BaseDataFrameReader, _BaseDataFrameWriter
 from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parameters
 from sqlframe.base.table import _BaseTable
+from sqlframe.base.transforms import parse_preserving_bracket_offsets
 from sqlframe.base.udf import _BaseUDFRegistration
 from sqlframe.base.util import (
     get_column_mapping_from_schema_input,
@@ -490,14 +491,16 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         qualify: bool = True,
     ) -> DF:
         dialect = Dialect.get_or_raise(dialect or self.input_dialect)
-        expression = (
-            sqlglot.parse_one(sqlQuery, read=dialect) if isinstance(sqlQuery, str) else sqlQuery
-        )
+        expression = parse_preserving_bracket_offsets(sqlQuery, dialect)
+
         preserve_nested_ctes = dialect == self.input_dialect and any(
             with_expression.parent is not expression
             for with_expression in expression.find_all(exp.With)
         )
-        if isinstance(sqlQuery, str) and not preserve_nested_ctes:
+        preserve_bracket_offsets = (
+            dialect.INDEX_OFFSET != 0 and expression.find(exp.Bracket) is not None
+        )
+        if isinstance(sqlQuery, str) and not preserve_nested_ctes and not preserve_bracket_offsets:
             expression = sqlglot.parse_one(
                 normalize_string(sqlQuery, from_dialect=dialect, is_query=True), read=dialect
             )
@@ -529,6 +532,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         if preserve_nested_ctes:
             # The SQLGlot generator hoists nested CTEs, which changes their scope.
             expression = normalize_identifiers(expression.copy(), dialect=self.input_dialect)
+        elif preserve_bracket_offsets:
+            # Retain bracket indices and source offsets until DataFrame SQL generation, where
+            # qualification and temp-view expansion have resolved container types.
+            expression = normalize_identifiers(expression.copy(), dialect=dialect)
+            expression = normalize_identifiers(expression, dialect=self.input_dialect)
         else:
             expression = sqlglot.parse_one(
                 normalize_string(
@@ -577,8 +585,15 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         elif isinstance(expression, (exp.Create, exp.Insert)):
             select_expression = expression.expression.copy()
             if isinstance(expression, exp.Insert):
-                select_expression.set("with_", expression.args.get("with_"))
-                expression.set("with_", None)
+                if insert_with := expression.args.get("with_"):
+                    if select_with := select_expression.args.get("with_"):
+                        select_with.set(
+                            "expressions",
+                            list(insert_with.expressions) + list(select_with.expressions),
+                        )
+                    else:
+                        select_expression.set("with_", insert_with)
+                    expression.set("with_", None)
             del expression.args["expression"]
             df = self._create_df(select_expression, output_expression_container=expression)
             df = df._convert_leaf_to_cte()
@@ -731,7 +746,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         self._cur.execute(sql)
 
     @classmethod
-    def _try_get_map(cls, value: t.Any) -> t.Optional[t.Dict[str, t.Any]]:
+    def _try_get_map(cls, value: t.Any) -> t.Optional[t.Dict[t.Any, t.Any]]:
         return None if not isinstance(value, dict) else value
 
     @classmethod

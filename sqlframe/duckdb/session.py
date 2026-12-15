@@ -107,20 +107,10 @@ class DuckDBSession(
         return _DuckDBRuntimeConfig(self)
 
     @classmethod
-    def _try_get_map(cls, value: t.Any) -> t.Optional[t.Dict[str, t.Any]]:
+    def _try_get_map(cls, value: t.Any) -> t.Optional[t.Dict[t.Any, t.Any]]:
         if value and isinstance(value, dict):
-            # DuckDB < 1.1.0 support: {"key": [...], "value": [...]}
-            # Structs with scalar `key`/`value` fields (e.g. map_entries results) are no maps
-            if (
-                "key" in value
-                and "value" in value
-                and isinstance(value["key"], list)
-                and isinstance(value["value"], list)
-            ):
-                return dict(zip(value["key"], value["value"]))
-            # DuckDB >= 1.1.0 support
             # If a key is not a string then it must not represent a column and therefore must be a map
-            if len([k for k in value if not isinstance(k, str)]) > 0:
+            if any(not isinstance(k, str) for k in value):
                 return value
         return None
 
