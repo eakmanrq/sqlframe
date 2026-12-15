@@ -97,15 +97,7 @@ class SQLStringFormatter(string.Formatter):
 
 
 def bind_parameters(query: t.Union[str, exp.Expr], args: SQLArgs, dialect: Dialect) -> exp.Expr:
-    if isinstance(query, str):
-        expression = parse_preserving_bracket_offsets(query, dialect)
-    elif dialect.INDEX_OFFSET != 0 and any(
-        bracket.args.get("offset") is None and not bracket.args.get("json_access")
-        for bracket in query.find_all(exp.Bracket)
-    ):
-        expression = parse_preserving_bracket_offsets(query.sql(dialect=dialect), dialect)
-    else:
-        expression = query.copy()
+    expression = parse_preserving_bracket_offsets(query, dialect, copy_expr=True)
     placeholders = list(expression.find_all(exp.Placeholder))
     named = [node for node in placeholders if node.this is not None]
     positional = [node for node in placeholders if node.this is None]

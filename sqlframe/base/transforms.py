@@ -10,16 +10,28 @@ from sqlglot.helper import seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 
 
-def parse_preserving_bracket_offsets(sql: str, dialect: Dialect) -> exp.Expr:
-    if dialect.INDEX_OFFSET == 0:
-        return sqlglot.parse_one(sql, read=dialect)
-    zero_offset_dialect = copy.copy(dialect)
-    zero_offset_dialect.INDEX_OFFSET = 0
-    expression = sqlglot.parse_one(sql, read=zero_offset_dialect)
-    for bracket in expression.find_all(exp.Bracket):
-        if bracket.args.get("offset") is None and not bracket.args.get("json_access"):
-            bracket.set("offset", dialect.INDEX_OFFSET)
-    return expression
+def parse_preserving_bracket_offsets(
+    query: t.Union[str, exp.Expr], dialect: Dialect, *, copy_expr: bool = False
+) -> exp.Expr:
+    if isinstance(query, str):
+        if dialect.INDEX_OFFSET == 0:
+            return sqlglot.parse_one(query, read=dialect)
+        zero_offset_dialect = copy.copy(dialect)
+        zero_offset_dialect.INDEX_OFFSET = 0
+        expression = sqlglot.parse_one(query, read=zero_offset_dialect)
+        for bracket in expression.find_all(exp.Bracket):
+            if bracket.args.get("offset") is None and not bracket.args.get("json_access"):
+                bracket.set("offset", dialect.INDEX_OFFSET)
+        return expression
+
+    if dialect.INDEX_OFFSET != 0 and any(
+        bracket.args.get("offset") is None and not bracket.args.get("json_access")
+        for bracket in query.find_all(exp.Bracket)
+    ):
+        # Caller-parsed trees from 1-based dialects already had unknown brackets shifted
+        # at parse time; recover source SQL once so original indices and offsets survive.
+        return parse_preserving_bracket_offsets(query.sql(dialect=dialect), dialect)
+    return query.copy() if copy_expr else query
 
 
 def _extract_struct_field_type(

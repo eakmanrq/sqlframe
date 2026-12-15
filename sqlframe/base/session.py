@@ -491,17 +491,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         qualify: bool = True,
     ) -> DF:
         dialect = Dialect.get_or_raise(dialect or self.input_dialect)
-        if isinstance(sqlQuery, str):
-            expression = parse_preserving_bracket_offsets(sqlQuery, dialect)
-        elif dialect.INDEX_OFFSET != 0 and any(
-            bracket.args.get("offset") is None and not bracket.args.get("json_access")
-            for bracket in sqlQuery.find_all(exp.Bracket)
-        ):
-            # Caller-parsed trees from 1-based dialects already had unknown brackets shifted
-            # at parse time; recover source SQL once so original indices and offsets survive.
-            expression = parse_preserving_bracket_offsets(sqlQuery.sql(dialect=dialect), dialect)
-        else:
-            expression = sqlQuery
+        expression = parse_preserving_bracket_offsets(sqlQuery, dialect)
 
         preserve_nested_ctes = dialect == self.input_dialect and any(
             with_expression.parent is not expression

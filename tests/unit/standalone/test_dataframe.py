@@ -110,10 +110,14 @@ def test_container_type_annotator_preserves_metadata_and_schema_ownership():
     assert schema_elem_type.parent is schema_array_type
     assert tree.expressions[2].type == exp.DataType(this=exp.DataType.Type.MAP)
 
+    from sqlglot.optimizer.annotate_types import TypeAnnotator
+
+    snowflake_schema = MappingSchema(dialect="snowflake")
     snowflake_tree = sqlglot.parse_one("SELECT ARRAY_CONSTRUCT(1, 2)", read="snowflake")
-    ContainerTypeAnnotator(schema=MappingSchema(dialect="snowflake")).annotate(snowflake_tree)
-    assert snowflake_tree.expressions[0].type is not None
-    assert snowflake_tree.expressions[0].type.is_type(exp.DataType.Type.ARRAY)
+    expected_snowflake_tree = sqlglot.parse_one("SELECT ARRAY_CONSTRUCT(1, 2)", read="snowflake")
+    ContainerTypeAnnotator(schema=snowflake_schema).annotate(snowflake_tree)
+    TypeAnnotator(schema=snowflake_schema).annotate(expected_snowflake_tree)
+    assert snowflake_tree.expressions[0].type == expected_snowflake_tree.expressions[0].type
 
     conflict_tree = sqlglot.parse_one(
         "SELECT MAP_FROM_ENTRIES(ARRAY(STRUCT(5 AS k, MAP(0, 42) AS v), "

@@ -734,7 +734,13 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     def _create_hash_from_expression(self, expression: exp.Expression) -> str:
         from sqlframe.base.session import _BaseSession
 
-        value = expression.sql(dialect=_BaseSession().input_dialect).encode("utf-8")
+        sql = expression.sql(dialect=_BaseSession().input_dialect)
+        bracket_offsets = tuple(
+            bracket.args.get("offset") or 0 for bracket in expression.find_all(exp.Bracket)
+        )
+        if any(bracket_offsets):
+            sql = f"{sql}\0{bracket_offsets!r}"
+        value = sql.encode("utf-8")
         hash = f"t{zlib.crc32(value)}"[:9]
         return self.session._normalize_string(hash)
 

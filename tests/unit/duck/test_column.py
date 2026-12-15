@@ -274,18 +274,55 @@ def test_duckdb_sql_input_map_and_array_lookup(optimize):
         ]
         assert tv_df.collect() == [(42, 4)]
 
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_duckdb_sql_input_dml_with_cte(optimize):
+    session = DuckDBSession()
+    m = "map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}])"
+
     session._conn.execute("CREATE TABLE sink (v INT)")
-    session.sql(
+    insert_df = session.sql(
         f"INSERT INTO sink WITH c AS (SELECT {m} AS m) SELECT m[10] AS v FROM c",
         dialect="duckdb",
-    ).collect()
+    )
+    session._conn.execute(insert_df.sql(dialect="duckdb", optimize=optimize))
     assert session._conn.execute("SELECT v FROM sink").fetchall() == [(42,)]
 
-    session.sql(
+    ctas_df = session.sql(
         f"CREATE TABLE ctas_sink AS WITH c AS (SELECT {m} AS m) SELECT m[10] AS v FROM c",
         dialect="duckdb",
-    ).collect()
+    )
+    session._conn.execute(ctas_df.sql(dialect="duckdb", optimize=optimize))
     assert session._conn.execute("SELECT v FROM ctas_sink").fetchall() == [(42,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_mixed_dialect_map_from_entries_composition(optimize):
+    session = DuckDBSession()
+    base = session.sql("SELECT array(struct(9 AS k, 99 AS v), struct(10 AS k, 42 AS v)) AS data")
+    base.createOrReplaceTempView("t")
+
+    a = session.sql("SELECT map_from_entries(data)[10] AS v FROM t", dialect="duckdb")
+    b = session.sql("SELECT map_from_entries(data)[9] AS v FROM t", dialect="spark")
+
+    for df, expected in [
+        (a, [(42,)]),
+        (b, [(99,)]),
+        (a.union(b), [(42,), (99,)]),
+        (b.union(a), [(99,), (42,)]),
+    ]:
+        assert session._conn.execute(df.sql(dialect="duckdb", optimize=optimize)).fetchall() == (
+            expected
+        )
+        assert df.collect() == expected
+
+    a.createOrReplaceTempView("a")
+    b.createOrReplaceTempView("b")
+    joined = session.sql("SELECT a.v AS av, b.v AS bv FROM a CROSS JOIN b")
+    assert session._conn.execute(joined.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        (42, 99)
+    ]
+    assert joined.collect() == [(42, 99)]
 
 
 @pytest.mark.parametrize("optimize", [False, True])
