@@ -409,8 +409,8 @@ def parenthesize_bitwise_not(expression: exp.Expr) -> exp.Expr:
     """Restore parentheses around BitwiseNot nodes that SQLGlot's optimizer strips.
 
     In DuckDB and PostgreSQL, unary ``~`` binds looser than arithmetic operators
-    (so ``~a + 1`` evaluates as ``~(a + 1)``), and adjacent unary ``~~a`` or ``~-1``
-    can fail to parse.
+    (so ``~a + 1`` evaluates as ``~(a + 1)``), and adjacent unary ``~~a``, ``~-1``,
+    or ``-~a`` can fail to parse.
     """
     for node in list(expression.find_all(exp.BitwiseNot)):
         if isinstance(node.this, (exp.Binary, exp.BitwiseNot, exp.Neg)):
@@ -421,7 +421,7 @@ def parenthesize_bitwise_not(expression: exp.Expr) -> exp.Expr:
             isinstance(parent, exp.Binary)
             and not isinstance(parent, exp.Connector)
             and node.arg_key in ("this", "expression")
-        ):
+        ) or (isinstance(parent, exp.Neg) and node.arg_key == "this"):
             arg_key = node.arg_key
             parent.set(arg_key, exp.Paren(this=node))
     return expression

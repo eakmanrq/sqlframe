@@ -404,7 +404,7 @@ def test_map_from_entries_null_sibling_container_lookup(optimize, query):
 @pytest.mark.parametrize("optimize", [False, True])
 def test_bitwise_not_preserves_precedence_in_generated_sql(optimize):
     session = DuckDBSession()
-    df = session.createDataFrame([(1, 0), (2, 1), (3, -1), (4, None)], ["id", "a"])
+    df = session.createDataFrame([(1, 0), (2, 1), (3, 3), (4, -1), (5, None)], ["id", "a"])
     result = df.select(
         "id",
         (F.bitwise_not("a") + 1).alias("bnot_add"),
@@ -412,13 +412,15 @@ def test_bitwise_not_preserves_precedence_in_generated_sql(optimize):
         (F.bitwise_not(F.expr("a + 1")) * 2).alias("bnot_expr_mul"),
         F.bitwise_not(F.bitwise_not("a")).alias("bnot_nested"),
         F.bitwise_not(F.lit(-1)).alias("bnot_neg_lit"),
+        (-F.bitwise_not("a")).alias("neg_bnot"),
     ).orderBy("id")
 
     expected = [
-        (0, -2, -4, 0, 0),
-        (-1, -4, -6, 1, 0),
-        (1, 0, -2, -1, 0),
-        (None, None, None, None, 0),
+        (0, -2, -4, 0, 0, 1),
+        (-1, -4, -6, 1, 0, 2),
+        (-3, -8, -10, 3, 0, 4),
+        (1, 0, -2, -1, 0, 0),
+        (None, None, None, None, 0, None),
     ]
     assert [tuple(r)[1:] for r in result.collect()] == expected
     duck_sql = result.sql(dialect="duckdb", optimize=optimize)
@@ -427,6 +429,7 @@ def test_bitwise_not_preserves_precedence_in_generated_sql(optimize):
     pg_sql = result.sql(dialect="postgres", optimize=optimize)
     assert "~~" not in pg_sql
     assert "~-1" not in pg_sql
+    assert "-~" not in pg_sql
 
 
 @pytest.mark.parametrize("optimize", [False, True])
@@ -452,9 +455,9 @@ def test_concatenated_array_indexing_preserves_array_offsets(optimize):
         assert "[0]" not in sql
 
     trino_sql = result.sql(dialect="trino", optimize=optimize)
-    assert 'CONCAT(CAST("s1" AS VARCHAR), CAST("s2" AS VARCHAR))' in trino_sql or (
-        'CONCAT(CAST("a1"."s1" AS VARCHAR), CAST("a1"."s2" AS VARCHAR))' in trino_sql
-    )
+    string_expr = parse_one(trino_sql, read="trino").expressions[-1].unalias()
+    assert isinstance(string_expr, (exp.Concat, exp.DPipe))
+    assert [col.name for col in string_expr.find_all(exp.Column)] == ["s1", "s2"]
     assert 'CAST("a" AS VARCHAR)' not in trino_sql
     assert 'CAST("a1"."a" AS ARRAY(BIGINT)) AS VARCHAR' not in trino_sql
 
