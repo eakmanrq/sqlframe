@@ -1278,17 +1278,19 @@ def add_months(
 
     lit = get_func_from_session("lit")
     session = _get_session()
-    original_months = months
-
-    if session._is_databricks or session._is_postgres or session._is_spark:
-        months = 1
 
     if session._is_snowflake:
         return add_months_using_func(start, months, cast_as_date)
 
     start_col = Column(start).cast("date")
 
-    if isinstance(months, int):
+    if session._is_databricks or session._is_postgres or session._is_spark:
+        end_col = Column(
+            expression.Interval(this=lit(1).column_expression, unit=expression.Var(this="MONTH"))
+        )
+        multiple_value = lit(months) if isinstance(months, int) else Column.ensure_col(months)
+        result = start_col + end_col * multiple_value
+    elif isinstance(months, int):
         if months < 0:
             end_col = Column(
                 expression.Interval(
@@ -1310,14 +1312,6 @@ def add_months(
             )
         )
         result = start_col + end_col
-
-    if session._is_databricks or session._is_postgres or session._is_spark:
-        multiple_value = (
-            lit(original_months)
-            if isinstance(original_months, int)
-            else Column.ensure_col(original_months)
-        )
-        result = start_col + end_col * multiple_value
 
     if cast_as_date:
         return result.cast("date")

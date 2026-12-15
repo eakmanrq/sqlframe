@@ -1451,6 +1451,49 @@ def test_add_months(expression, expected):
 
 
 @pytest.mark.parametrize(
+    "flag_attr, dialect, interval_sql",
+    [
+        ("_is_spark", "spark", "INTERVAL 1 MONTH"),
+        ("_is_postgres", "postgres", "INTERVAL '1 MONTH'"),
+        ("_is_databricks", "databricks", "INTERVAL 1 MONTH"),
+    ],
+)
+@pytest.mark.parametrize(
+    "months_fn, multiplier_sql",
+    [
+        (lambda: 2, "2"),
+        (lambda: -2, "-2"),
+        (lambda: "colb", "colb"),
+        (lambda: SF.expr("colb + 1"), "(colb + 1)"),
+        (lambda: SF.col("colb") + SF.lit(1), "(colb + 1)"),
+    ],
+)
+@pytest.mark.parametrize("cast_as_date", [True, False])
+def test_add_months_interval_multiplication(
+    flag_attr, dialect, interval_sql, months_fn, multiplier_sql, cast_as_date, monkeypatch
+):
+    from sqlframe.standalone.session import StandaloneSession
+
+    StandaloneSession.builder.config("sqlframe.execution.dialect", dialect).getOrCreate()
+    monkeypatch.setattr(StandaloneSession, flag_attr, property(lambda self: True))
+
+    result = SF.add_months("cola", months_fn(), cast_as_date=cast_as_date).column_expression
+    expected_inner = f"(CAST(cola AS DATE) + ({interval_sql} * {multiplier_sql}))"
+    expected = f"CAST({expected_inner} AS DATE)" if cast_as_date else expected_inner
+    assert result.sql(dialect=dialect) == expected
+
+    inner = result.this.unnest() if cast_as_date else result.unnest()
+    assert isinstance(inner, exp.Add)
+    assert isinstance(inner.this, exp.Cast)
+    assert isinstance(inner.expression.unnest(), exp.Mul)
+    assert isinstance(inner.expression.unnest().this, exp.Interval)
+
+    parsed = parse_one(result.sql(dialect=dialect), read=dialect)
+    parsed_inner = parsed.this.unnest() if cast_as_date else parsed.unnest()
+    assert isinstance(parsed_inner, exp.Add)
+
+
+@pytest.mark.parametrize(
     "expression, expected",
     [
         (SF.months_between("cola", "colb"), "MONTHS_BETWEEN(cola, colb)"),

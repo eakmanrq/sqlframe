@@ -22,10 +22,18 @@ if t.TYPE_CHECKING:
     from sqlframe.base.window import WindowSpec
 
 
+_NON_CONNECTOR_WRAP_TYPES = (exp.Binary, exp.Predicate, exp.Not, exp.BitwiseNot)
+
+
 def _wrap_operand(klass: t.Callable, expression: exp.Expr) -> exp.Expr:
-    # Comparisons bind tighter than AND/OR, so only a nested AND/OR needs parentheses there
+    # Comparisons, NOT, BETWEEN, and IN bind tighter than AND/OR, so only nested
+    # connectors need parentheses inside a connector. For other operators, wrap
+    # compound expressions, predicates, NOT, and bitwise NOT (which can bind looser
+    # than comparisons or arithmetic in SQL dialects) while leaving Neg/Pos unwrapped.
     is_connector = isinstance(klass, type) and issubclass(klass, exp.Connector)
-    nested = exp.Connector if is_connector else exp.Binary
+    nested: t.Union[t.Type[exp.Expr], t.Tuple[t.Type[exp.Expr], ...]] = (
+        exp.Connector if is_connector else _NON_CONNECTOR_WRAP_TYPES
+    )
     return exp.Paren(this=expression) if isinstance(expression, nested) else expression
 
 
@@ -296,7 +304,7 @@ class Column:
     ) -> Column:
         other = self._lit(other) if isinstance(other, str) else Column(other)
         op = klass(
-            this=other.column_expression,
+            this=_wrap_operand(klass, other.column_expression),
             expression=_wrap_operand(klass, self.column_expression),
             **kwargs,
         )
@@ -425,11 +433,13 @@ class Column:
         return new_column
 
     def isNull(self) -> Column:
-        new_expression = exp.Is(this=self.column_expression, expression=exp.Null())
+        new_expression = exp.Is(
+            this=_wrap_operand(exp.Is, self.column_expression), expression=exp.Null()
+        )
         return Column(new_expression)
 
     def isNotNull(self) -> Column:
-        new_expression = exp.Not(this=exp.Is(this=self.column_expression, expression=exp.Null()))
+        new_expression = exp.Not(this=self.isNull().column_expression)
         return Column(new_expression)
 
     def eqNullSafe(self, other: ColumnOrLiteral) -> Column:
@@ -460,18 +470,27 @@ class Column:
         return ends_with_func(self, value)
 
     def rlike(self, regexp: str) -> Column:
-        return self.invoke_expression_over_column(
-            column=self, callable_expression=exp.RegexpLike, expression=self._lit(regexp).expression
+        return Column(
+            exp.RegexpLike(
+                this=_wrap_operand(exp.RegexpLike, self.column_expression),
+                expression=self._lit(regexp).expression,
+            )
         )
 
     def like(self, other: str):
-        return self.invoke_expression_over_column(
-            self, exp.Like, expression=self._lit(other).expression
+        return Column(
+            exp.Like(
+                this=_wrap_operand(exp.Like, self.column_expression),
+                expression=self._lit(other).expression,
+            )
         )
 
     def ilike(self, other: str):
-        return self.invoke_expression_over_column(
-            self, exp.ILike, expression=self._lit(other).expression
+        return Column(
+            exp.ILike(
+                this=_wrap_operand(exp.ILike, self.column_expression),
+                expression=self._lit(other).expression,
+            )
         )
 
     def substr(self, startPos: t.Union[int, Column], length: t.Union[int, Column]) -> Column:
@@ -487,7 +506,12 @@ class Column:
             x.column_expression if isinstance(x, Column) else self._lit(x).expression  # type: ignore[arg-type]
             for x in columns
         ]
-        return Column.invoke_expression_over_column(self, exp.In, expressions=expressions)
+        return Column(
+            exp.In(
+                this=_wrap_operand(exp.In, self.column_expression),
+                expressions=expressions,
+            )
+        )
 
     def between(
         self,
@@ -502,9 +526,9 @@ class Column:
         )
         return Column(
             exp.Between(
-                this=self.column_expression,
-                low=lower_bound_exp.expression,
-                high=upper_bound_exp.expression,
+                this=_wrap_operand(exp.Between, self.column_expression),
+                low=_wrap_operand(exp.Between, lower_bound_exp.column_expression),
+                high=_wrap_operand(exp.Between, upper_bound_exp.column_expression),
             )
         )
 
@@ -574,7 +598,7 @@ class Column:
         key = key if isinstance(key, Column) else lit(key)
         return Column(
             exp.Bracket(
-                this=self.column_expression,
+                this=_wrap_operand(exp.Bracket, self.column_expression),
                 expressions=[key.column_expression],
             )
         )
