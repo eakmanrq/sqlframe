@@ -1053,7 +1053,10 @@ def dayofweek(col: ColumnOrName) -> Column:
         Column(expression.TsOrDsToDate(this=Column.ensure_col(col).column_expression)),
         expression.DayOfWeek,
     )
-    if session._is_duckdb or session._is_snowflake:
+    # SQLGlot 30.36+ already converts Sunday from 0 to 1 for these dialects.
+    if "zero_based" not in expression.DayOfWeek.arg_types and (
+        session._is_duckdb or session._is_snowflake
+    ):
         return result + 1
     return result
 
