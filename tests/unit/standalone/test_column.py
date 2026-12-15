@@ -1,7 +1,9 @@
 import datetime
 
 import pytest
+from sqlglot import expressions as exp
 
+from sqlframe.base.column import Column
 from sqlframe.standalone import functions as F
 from sqlframe.standalone.window import Window
 
@@ -67,6 +69,150 @@ def test_binary_expr_operands():
     assert (F.expr("cola + 1") * 2).sql() == "((cola + 1) * 2)"
     assert (2 * F.expr("cola + 1")).sql() == "(2 * (cola + 1))"
     assert (F.col("cola") & F.expr("colb OR colc")).sql() == "(cola AND (colb OR colc))"
+    assert (1 - F.expr("cola - colb")).sql() == "(1 - (cola - colb))"
+    assert (1 / F.expr("cola / colb")).sql() == "(1 / (cola / colb))"
+    assert (True & F.expr("cola OR colb")).sql() == "(TRUE AND (cola OR colb))"
+    assert (False | F.expr("cola AND colb")).sql() == "(FALSE OR (cola AND colb))"
+
+
+def test_inverse_binary_op_wraps_both_operands():
+    assert (
+        F.col("cola").inverse_binary_op(exp.Mul, F.expr("colb + 1"), paren=True).sql()
+        == "((colb + 1) * cola)"
+    )
+    assert (
+        F.expr("cola + 1").inverse_binary_op(exp.Mul, F.expr("colb + 2"), paren=True).sql()
+        == "((colb + 2) * (cola + 1))"
+    )
+    assert (
+        F.expr("cola OR colb").inverse_binary_op(exp.And, F.expr("colc OR cold"), paren=True).sql()
+        == "((colc OR cold) AND (cola OR colb))"
+    )
+
+
+def test_not_operands():
+    assert ((~F.col("cola")) == F.col("colb")).sql() == "(NOT (cola)) = colb"
+    assert (F.col("colb") == (~F.col("cola"))).sql() == "colb = (NOT (cola))"
+    assert ((~F.col("cola")) <= True).sql() == "(NOT (cola)) <= TRUE"
+    assert (~F.col("cola")).eqNullSafe(False).sql() == "(NOT (cola)) IS NOT DISTINCT FROM FALSE"
+
+    assert (F.col("cola").isNotNull() == F.col("colb")).sql() == "(NOT cola IS NULL) = colb"
+    assert (F.col("colb") == F.col("cola").isNotNull()).sql() == "colb = (NOT cola IS NULL)"
+    assert (F.col("cola").isNotNull() <= True).sql() == "(NOT cola IS NULL) <= TRUE"
+    assert (
+        F.col("cola").isNotNull().eqNullSafe(False).sql()
+        == "(NOT cola IS NULL) IS NOT DISTINCT FROM FALSE"
+    )
+
+    assert (F.expr("NOT cola") == F.col("colb")).sql() == "(NOT cola) = colb"
+    assert (F.expr("NOT cola") <= True).sql() == "(NOT cola) <= TRUE"
+    assert F.expr("NOT cola").eqNullSafe(False).sql() == "(NOT cola) IS NOT DISTINCT FROM FALSE"
+
+    # NOT binds tighter than AND/OR, so connectors should not add extra parens
+    assert ((~F.col("cola")) & F.col("colb")).sql() == "(NOT (cola) AND colb)"
+    assert (
+        F.col("cola").isNotNull() & F.col("colb").isNotNull()
+    ).sql() == "(NOT cola IS NULL AND NOT colb IS NULL)"
+    assert (F.expr("NOT cola") | F.col("colb")).sql() == "(NOT cola OR colb)"
+
+
+def test_predicate_operands():
+    assert (F.col("cola").between(1, 2) == F.col("flag")).sql() == "(cola BETWEEN 1 AND 2) = flag"
+    assert (F.col("flag") == F.col("cola").between(1, 2)).sql() == "flag = (cola BETWEEN 1 AND 2)"
+    assert (
+        F.col("cola").between(1, 2).eqNullSafe(True).sql()
+        == "(cola BETWEEN 1 AND 2) IS NOT DISTINCT FROM TRUE"
+    )
+
+    assert (F.col("cola").isin(1, 2) == F.col("flag")).sql() == "(cola IN (1, 2)) = flag"
+    assert (F.col("flag") == F.col("cola").isin(1, 2)).sql() == "flag = (cola IN (1, 2))"
+    assert (
+        F.col("cola").isin(1, 2).eqNullSafe(True).sql()
+        == "(cola IN (1, 2)) IS NOT DISTINCT FROM TRUE"
+    )
+
+    assert (F.expr("EXISTS (SELECT 1)") == F.col("flag")).sql() == "(EXISTS(SELECT 1)) = flag"
+
+    # Quantified comparisons ANY/ALL must stay unwrapped on the RHS of comparisons
+    assert (F.col("cola") == F.expr("ANY (SELECT 1)")).sql() == "cola = ANY (SELECT 1)"
+    assert (F.col("cola") == F.expr("ALL (SELECT 1)")).sql() == "cola = ALL (SELECT 1)"
+
+    # Predicates bind tighter than AND/OR, so connectors should not add extra parens
+    assert (F.col("cola").between(1, 2) & F.col("flag")).sql() == "(cola BETWEEN 1 AND 2 AND flag)"
+    assert (F.col("cola").isin(1, 2) | F.col("flag")).sql() == "(cola IN (1, 2) OR flag)"
+    assert (F.expr("EXISTS (SELECT 1)") & F.col("flag")).sql() == "(EXISTS(SELECT 1) AND flag)"
+
+
+def test_bitwise_not_operands():
+    assert (F.bitwise_not("cola") + 1).sql() == "((~cola) + 1)"
+    assert (1 + F.bitwise_not("cola")).sql() == "(1 + (~cola))"
+    assert (F.bitwise_not("cola") * 2).sql() == "((~cola) * 2)"
+    assert (F.bitwise_not("cola") == 0).sql() == "(~cola) = 0"
+
+    assert F.bitwise_not(F.expr("cola + 1")).sql() == "~(cola + 1)"
+    assert (F.bitwise_not(F.expr("cola + 1")) * 2).sql() == "((~(cola + 1)) * 2)"
+    assert F.bitwise_not(F.col("cola") + 1).sql() == "~(cola + 1)"
+    assert F.bitwise_not(F.bitwise_not("cola")).sql() == "~(~cola)"
+    assert F.bitwise_not(F.lit(-1)).sql() == "~(-1)"
+
+    assert (F.expr("~cola") + 1).sql() == "((~cola) + 1)"
+    assert (F.expr("~cola") * 2).sql() == "((~cola) * 2)"
+    assert (F.expr("~cola") == 0).sql() == "(~cola) = 0"
+
+
+def test_signed_literals_stay_unwrapped():
+    assert (F.col("cola") == -1).sql() == "cola = -1"
+    assert (F.col("cola") + (-1)).sql() == "(cola + -1)"
+    assert ((-1) + F.col("cola")).sql() == "(-1 + cola)"
+    pos_cls = getattr(exp, "Pos", None)
+    if pos_cls is not None:
+        assert (F.col("cola") == Column(pos_cls(this=exp.Literal.number(1)))).sql() == "cola = +1"
+
+
+def test_compound_operands_in_column_methods():
+    assert F.expr("flag OR a > 2").isNull().sql() == "(flag OR a > 2) IS NULL"
+    assert F.expr("flag OR a > 2").isNotNull().sql() == "NOT (flag OR a > 2) IS NULL"
+    assert (
+        F.expr("flag OR a > 2").isNotNull().sql(dialect="clickhouse")
+        == "NOT ((flag OR a > 2) IS NULL)"
+    )
+    assert F.expr("NOT flag").isNull().sql() == "(NOT flag) IS NULL"
+    assert (F.col("a") + 1).isNull().sql() == "(a + 1) IS NULL"
+    assert (F.col("a") + 1).isNotNull().sql() == "NOT (a + 1) IS NULL"
+
+    assert F.expr("flag OR a > 2").isin(True).sql() == "(flag OR a > 2) IN (TRUE)"
+    assert F.expr("NOT flag").isin(True, False).sql() == "(NOT flag) IN (TRUE, FALSE)"
+    assert (F.col("a") + 1).isin(1, 2).sql() == "(a + 1) IN (1, 2)"
+
+    assert (
+        F.expr("flag OR a > 2").between(False, True).sql()
+        == "(flag OR a > 2) BETWEEN FALSE AND TRUE"
+    )
+    assert (
+        F.col("a").between(F.expr("b AND c"), F.expr("d AND e")).sql()
+        == "a BETWEEN (b AND c) AND (d AND e)"
+    )
+    assert (
+        F.col("a").between(F.expr("b + 1"), F.expr("c + 2")).sql()
+        == "a BETWEEN (b + 1) AND (c + 2)"
+    )
+    assert F.col("a").between(-5, -1).sql() == "a BETWEEN -5 AND -1"
+    assert (F.col("a") + 1).between(
+        F.col("b") - 1, F.col("c") + 1
+    ).sql() == "(a + 1) BETWEEN (b - 1) AND (c + 1)"
+
+    assert F.expr("a || b")[0].sql() == "(a || b)[0]"
+    assert F.expr("a || b").getItem(0).sql() == "(a || b)[0]"
+    assert F.col("cola")[0][1].sql() == "cola[0][1]"
+    assert (
+        F.when(F.lit(True), F.col("a")).otherwise(F.col("b"))[0].sql()
+        == "(CASE WHEN TRUE THEN a ELSE b END)[0]"
+    )
+    assert F.col("a").cast("ARRAY<INT>")[0].sql() == "(CAST(a AS ARRAY<INT>))[0]"
+
+    assert F.expr("a || b").like("foo%").sql() == "(a || b) LIKE 'foo%'"
+    assert F.expr("a || b").ilike("foo%").sql() == "(a || b) ILIKE 'foo%'"
+    assert F.expr("a || b").rlike("foo").sql() == "(a || b) RLIKE 'foo'"
 
 
 def test_mod():
@@ -107,10 +253,13 @@ def test_rdiv():
 
 def test_pow():
     assert (F.col("cola") ** 2).sql() == "POWER(cola, 2)"
+    assert ((F.col("cola") + 1).alias("x") ** 2).sql() == "POWER((cola + 1), 2)"
+    assert (F.col("cola") ** F.col("colb").alias("y")).sql() == "POWER(cola, colb)"
 
 
 def test_rpow():
     assert (2 ** F.col("cola")).sql() == "POWER(2, cola)"
+    assert (2 ** (F.col("cola") + 1).alias("x")).sql() == "POWER(2, (cola + 1))"
 
 
 def test_invert():

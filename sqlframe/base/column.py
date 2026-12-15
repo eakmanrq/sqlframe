@@ -22,10 +22,26 @@ if t.TYPE_CHECKING:
     from sqlframe.base.window import WindowSpec
 
 
+_NON_CONNECTOR_WRAP_TYPES = (
+    exp.Binary,
+    exp.Between,
+    exp.In,
+    exp.Exists,
+    exp.Not,
+    exp.BitwiseNot,
+)
+
+
 def _wrap_operand(klass: t.Callable, expression: exp.Expr) -> exp.Expr:
-    # Comparisons bind tighter than AND/OR, so only a nested AND/OR needs parentheses there
+    # Comparisons, NOT, BETWEEN, and IN bind tighter than AND/OR, so only nested
+    # connectors need parentheses inside a connector. For other operators, wrap
+    # compound expressions, BETWEEN/IN/EXISTS, NOT, and bitwise NOT (which can bind
+    # looser than comparisons or arithmetic in SQL dialects) while leaving Neg/Pos
+    # and quantified comparisons (ANY/ALL) unwrapped.
     is_connector = isinstance(klass, type) and issubclass(klass, exp.Connector)
-    nested = exp.Connector if is_connector else exp.Binary
+    nested: t.Union[t.Type[exp.Expr], t.Tuple[t.Type[exp.Expr], ...]] = (
+        exp.Connector if is_connector else _NON_CONNECTOR_WRAP_TYPES
+    )
     return exp.Paren(this=expression) if isinstance(expression, nested) else expression
 
 
@@ -116,10 +132,14 @@ class Column:
         return self.inverse_binary_op(exp.Mod, other, paren=True)
 
     def __pow__(self, power: ColumnOrLiteral, modulo=None):
-        return Column(exp.Pow(this=self.expression, expression=Column(power).expression))
+        return Column(
+            exp.Pow(this=self.column_expression, expression=Column(power).column_expression)
+        )
 
     def __rpow__(self, power: ColumnOrLiteral):
-        return Column(exp.Pow(this=Column(power).expression, expression=self.expression))
+        return Column(
+            exp.Pow(this=Column(power).column_expression, expression=self.column_expression)
+        )
 
     def __invert__(self):
         return self.unary_op(exp.Not)
@@ -296,7 +316,7 @@ class Column:
     ) -> Column:
         other = self._lit(other) if isinstance(other, str) else Column(other)
         op = klass(
-            this=other.column_expression,
+            this=_wrap_operand(klass, other.column_expression),
             expression=_wrap_operand(klass, self.column_expression),
             **kwargs,
         )
@@ -425,11 +445,13 @@ class Column:
         return new_column
 
     def isNull(self) -> Column:
-        new_expression = exp.Is(this=self.column_expression, expression=exp.Null())
+        new_expression = exp.Is(
+            this=_wrap_operand(exp.Is, self.column_expression), expression=exp.Null()
+        )
         return Column(new_expression)
 
     def isNotNull(self) -> Column:
-        new_expression = exp.Not(this=exp.Is(this=self.column_expression, expression=exp.Null()))
+        new_expression = exp.Not(this=self.isNull().column_expression)
         return Column(new_expression)
 
     def eqNullSafe(self, other: ColumnOrLiteral) -> Column:
@@ -460,19 +482,13 @@ class Column:
         return ends_with_func(self, value)
 
     def rlike(self, regexp: str) -> Column:
-        return self.invoke_expression_over_column(
-            column=self, callable_expression=exp.RegexpLike, expression=self._lit(regexp).expression
-        )
+        return self.binary_op(exp.RegexpLike, regexp)
 
     def like(self, other: str):
-        return self.invoke_expression_over_column(
-            self, exp.Like, expression=self._lit(other).expression
-        )
+        return self.binary_op(exp.Like, other)
 
     def ilike(self, other: str):
-        return self.invoke_expression_over_column(
-            self, exp.ILike, expression=self._lit(other).expression
-        )
+        return self.binary_op(exp.ILike, other)
 
     def substr(self, startPos: t.Union[int, Column], length: t.Union[int, Column]) -> Column:
         startPos = self._lit(startPos) if not isinstance(startPos, Column) else startPos
@@ -487,7 +503,12 @@ class Column:
             x.column_expression if isinstance(x, Column) else self._lit(x).expression  # type: ignore[arg-type]
             for x in columns
         ]
-        return Column.invoke_expression_over_column(self, exp.In, expressions=expressions)
+        return Column(
+            exp.In(
+                this=_wrap_operand(exp.In, self.column_expression),
+                expressions=expressions,
+            )
+        )
 
     def between(
         self,
@@ -502,9 +523,9 @@ class Column:
         )
         return Column(
             exp.Between(
-                this=self.column_expression,
-                low=lower_bound_exp.expression,
-                high=upper_bound_exp.expression,
+                this=_wrap_operand(exp.Between, self.column_expression),
+                low=_wrap_operand(exp.Between, lower_bound_exp.column_expression),
+                high=_wrap_operand(exp.Between, upper_bound_exp.column_expression),
             )
         )
 
@@ -572,9 +593,14 @@ class Column:
         """
         lit = get_func_from_session("lit")
         key = key if isinstance(key, Column) else lit(key)
+        base = self.column_expression
+        if isinstance(base, (exp.Case, exp.Cast)):
+            base = exp.Paren(this=base)
+        else:
+            base = _wrap_operand(exp.Bracket, base)
         return Column(
             exp.Bracket(
-                this=self.column_expression,
+                this=base,
                 expressions=[key.column_expression],
             )
         )

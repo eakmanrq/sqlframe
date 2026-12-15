@@ -27,7 +27,11 @@ from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.operations import Operation, operation
-from sqlframe.base.transforms import ContainerTypeAnnotator, replace_id_value
+from sqlframe.base.transforms import (
+    ContainerTypeAnnotator,
+    parenthesize_bitwise_not,
+    replace_id_value,
+)
 from sqlframe.base.util import (
     build_drop,
     get_func_from_session,
@@ -871,15 +875,26 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     pushdown_kwargs["schema"] = self.session.catalog._schema
                 pushdown_projections(select_expression, **pushdown_kwargs)
 
-            if select_expression.find(exp.Bracket):
+            if select_expression.find(exp.BitwiseNot):
+                parenthesize_bitwise_not(select_expression)
+
+            if select_expression.find(exp.Bracket) or select_expression.find(exp.DPipe):
                 # Bracket generation needs container types to distinguish map keys
                 # from array positions, even when query optimization is disabled.
+                # Array DPipe also needs ARRAY types so dialects like Trino do not
+                # coerce array `||` to VARCHAR CONCAT.
                 typed_expression = select_expression.copy()
-                # Adding projection aliases can change the bracket traversal order.
+                # Adding projection aliases can change traversal order.
                 bracket_pairs = list(
                     zip(
                         select_expression.find_all(exp.Bracket),
                         typed_expression.find_all(exp.Bracket),
+                    )
+                )
+                dpipe_pairs = list(
+                    zip(
+                        select_expression.find_all(exp.DPipe),
+                        typed_expression.find_all(exp.DPipe),
                     )
                 )
                 if not optimize:
@@ -898,7 +913,25 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 )
                 # Keep index expressions and the original query structure unchanged.
                 for bracket, typed_bracket in bracket_pairs:
-                    bracket.this.type = typed_bracket.this.type
+                    container_type = typed_bracket.this.type
+                    if isinstance(
+                        bracket.this,
+                        (
+                            exp.Binary,
+                            exp.Between,
+                            exp.In,
+                            exp.Exists,
+                            exp.Not,
+                            exp.BitwiseNot,
+                            exp.Case,
+                            exp.Cast,
+                        ),
+                    ):
+                        bracket.set("this", exp.Paren(this=bracket.this))
+                    bracket.this.type = container_type
+                for dpipe, typed_dpipe in dpipe_pairs:
+                    if typed_dpipe.type and typed_dpipe.type.is_type(exp.DataType.Type.ARRAY):
+                        dpipe.set("safe", False)
 
             select_expression = df._replace_cte_names_with_hashes(select_expression)
 
