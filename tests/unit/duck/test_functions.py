@@ -12,6 +12,12 @@ def session():
     return DuckDBSession()
 
 
+def test_dayofweek_uses_spark_numbering(session):
+    df = session.createDataFrame([("2015-04-05",), ("2015-04-11",), (None,)], ["dt"])
+
+    assert [row[0] for row in df.select(F.dayofweek("dt")).collect()] == [1, 7, None]
+
+
 @pytest.mark.parametrize("method", ["partitionBy", "orderBy"])
 @pytest.mark.parametrize("cols", [(), ([],), ((),)])
 def test_max_over_whole_dataframe_window(session, method, cols):
