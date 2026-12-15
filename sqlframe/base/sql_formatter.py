@@ -11,6 +11,7 @@ from sqlglot.tokens import TokenType
 
 from sqlframe.base.column import Column
 from sqlframe.base.dataframe import BaseDataFrame
+from sqlframe.base.transforms import parse_preserving_bracket_offsets
 from sqlframe.base.util import normalize_string
 
 if t.TYPE_CHECKING:
@@ -96,7 +97,15 @@ class SQLStringFormatter(string.Formatter):
 
 
 def bind_parameters(query: t.Union[str, exp.Expr], args: SQLArgs, dialect: Dialect) -> exp.Expr:
-    expression = sqlglot.parse_one(query, read=dialect) if isinstance(query, str) else query.copy()
+    if isinstance(query, str):
+        expression = parse_preserving_bracket_offsets(query, dialect)
+    elif dialect.INDEX_OFFSET != 0 and any(
+        bracket.args.get("offset") is None and not bracket.args.get("json_access")
+        for bracket in query.find_all(exp.Bracket)
+    ):
+        expression = parse_preserving_bracket_offsets(query.sql(dialect=dialect), dialect)
+    else:
+        expression = query.copy()
     placeholders = list(expression.find_all(exp.Placeholder))
     named = [node for node in placeholders if node.this is not None]
     positional = [node for node in placeholders if node.this is None]
@@ -125,4 +134,4 @@ def bind_parameters(query: t.Union[str, exp.Expr], args: SQLArgs, dialect: Diale
         literal = _literal_expression(value).sql(dialect=dialect)
         # Preserve token boundaries, notably subtraction followed by a negative value.
         sql = sql[: token.start] + f" {literal} " + sql[token.end + 1 :]
-    return sqlglot.parse_one(sql, read=dialect)
+    return parse_preserving_bracket_offsets(sql, dialect)

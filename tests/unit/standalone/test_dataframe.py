@@ -82,6 +82,7 @@ def test_container_type_annotator_preserves_metadata_and_schema_ownership():
         {
             "t": {
                 "m": "MAP<INT, STRUCT<k: INT, v: ARRAY<INT>>>",
+                "a": "ARRAY<STRUCT<k: INT, v: ARRAY<INT>>>",
                 "bad_arity": "ARRAY<STRUCT<a: INT, b: INT, c: INT>>",
             }
         },
@@ -92,14 +93,27 @@ def test_container_type_annotator_preserves_metadata_and_schema_ownership():
     schema_value_type = schema_map_type.expressions[1]
     assert schema_value_type.parent is schema_map_type
 
+    schema_array_type = schema.get_column_type("t", "a")
+    assert isinstance(schema_array_type, exp.DataType)
+    schema_elem_type = schema_array_type.expressions[0]
+    assert schema_elem_type.parent is schema_array_type
+
     tree = sqlglot.parse_one(
-        "SELECT MAP_FROM_ENTRIES(ARRAY(t.m[1]))[10][0], MAP_FROM_ENTRIES(t.bad_arity) FROM t",
+        "SELECT MAP_FROM_ENTRIES(ARRAY(t.m[1]))[10][0], "
+        "MAP_FROM_ENTRIES(ARRAY(t.a[0], t.a[1]))[10][0], "
+        "MAP_FROM_ENTRIES(t.bad_arity) FROM t",
         read="spark",
     )
     ContainerTypeAnnotator(schema=schema).annotate(tree)
 
     assert schema_value_type.parent is schema_map_type
-    assert tree.expressions[1].type == exp.DataType(this=exp.DataType.Type.MAP)
+    assert schema_elem_type.parent is schema_array_type
+    assert tree.expressions[2].type == exp.DataType(this=exp.DataType.Type.MAP)
+
+    snowflake_tree = sqlglot.parse_one("SELECT ARRAY_CONSTRUCT(1, 2)", read="snowflake")
+    ContainerTypeAnnotator(schema=MappingSchema(dialect="snowflake")).annotate(snowflake_tree)
+    assert snowflake_tree.expressions[0].type is not None
+    assert snowflake_tree.expressions[0].type.is_type(exp.DataType.Type.ARRAY)
 
     conflict_tree = sqlglot.parse_one(
         "SELECT MAP_FROM_ENTRIES(ARRAY(STRUCT(5 AS k, MAP(0, 42) AS v), "

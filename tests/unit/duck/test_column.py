@@ -175,47 +175,140 @@ def test_try_element_at_array_positions(optimize):
 
 @pytest.mark.parametrize("optimize", [False, True])
 def test_duckdb_sql_input_map_and_array_lookup(optimize):
+    import sqlglot
+
     session = DuckDBSession()
+    m = "map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}])"
     cases = [
-        ("SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}])[10] AS v", [(42,)]),
+        (session.sql(f"SELECT {m}[10] AS v", dialect="duckdb"), [(42,)]),
+        (session.sql(f"SELECT m[10] AS v FROM (SELECT {m} AS m) t", dialect="duckdb"), [(42,)]),
         (
-            "SELECT m[10] AS v FROM "
-            "(SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}]) AS m) t",
+            session.sql(f"WITH c AS (SELECT {m} AS m) SELECT m[10] AS v FROM c", dialect="duckdb"),
             [(42,)],
         ),
         (
-            "WITH c AS (SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}]) AS m) "
-            "SELECT m[10] AS v FROM c",
+            session.sql(
+                f"WITH x AS (SELECT {m} AS m), y AS (SELECT * FROM x) SELECT m[10] AS v FROM y",
+                dialect="duckdb",
+            ),
             [(42,)],
         ),
         (
-            "SELECT [4, 5][1] AS a, "
-            "map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}])[10] AS v",
-            [(4, 42)],
+            session.sql(
+                f"WITH x AS (SELECT {m} AS m), y AS (SELECT * FROM x) SELECT m[10] AS v FROM y",
+                dialect="duckdb",
+                qualify=False,
+            ),
+            [(42,)],
         ),
+        (session.sql(f"SELECT {m} AS m, m[10] AS v", dialect="duckdb").select("v"), [(42,)]),
+        (session.sql(f"SELECT [4, 5][1] AS a, {m}[10] AS v", dialect="duckdb"), [(4, 42)]),
         (
-            "SELECT m[10][0][2] AS v, [4, 5][1] AS a FROM ("
-            "SELECT map_from_entries([{'k': 10, 'v': MAP([0, 1], [[4, 5], [6, 7]])}]) AS m"
-            ") t",
+            session.sql(
+                "SELECT m[10][0][2] AS v, [4, 5][1] AS a FROM ("
+                "SELECT map_from_entries([{'k': 10, 'v': MAP([0, 1], [[4, 5], [6, 7]])}]) AS m"
+                ") t",
+                dialect="duckdb",
+            ),
             [(5, 4)],
         ),
+        (session.sql(f"SELECT {m}[?] AS v", dialect="duckdb", args=[10]), [(42,)]),
+        (session.sql(f"SELECT {m}[10] AS v", dialect="duckdb", args=[]), [(42,)]),
+        (
+            session.sql(
+                "SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': $val}])[10] AS v",
+                dialect="duckdb",
+                args={"val": 42},
+            ),
+            [(42,)],
+        ),
+        (
+            session.sql(
+                sqlglot.parse_one(f"SELECT {m}[10] AS v", read="duckdb"),
+                dialect="duckdb",
+            ),
+            [(42,)],
+        ),
+        (
+            session.sql(
+                sqlglot.parse_one(
+                    "SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': $val}])[10] AS v",
+                    read="duckdb",
+                ),
+                dialect="duckdb",
+                args={"val": 42},
+            ),
+            [(42,)],
+        ),
+        (session.sql("SELECT [42, 99][?] AS v", dialect="duckdb", args=[1]), [(42,)]),
+        (
+            session.sql(
+                sqlglot.parse_one("SELECT [42, 99][1] AS v", read="duckdb"),
+                dialect="duckdb",
+            ),
+            [(42,)],
+        ),
+        (session.sql(f"SELECT {m}[k] AS v FROM (SELECT 10 AS k) q", dialect="duckdb"), [(42,)]),
+        (
+            session.sql(
+                "SELECT a[i] AS v FROM (SELECT [40, 50] AS a, 1 AS i) q",
+                dialect="duckdb",
+            ),
+            [(40,)],
+        ),
     ]
-    for query, expected in cases:
-        df = session.sql(query, dialect="duckdb")
+    for df, expected in cases:
         assert session._conn.execute(df.sql(dialect="duckdb", optimize=optimize)).fetchall() == (
             expected
         )
         assert df.collect() == expected
 
+    session.sql(f"SELECT {m} AS m", dialect="duckdb").createOrReplaceTempView("duckdb_maps")
+    for tv_query in (
+        "SELECT m[10] AS v, [4, 5][1] AS a FROM duckdb_maps",
+        "SELECT duckdb_maps.m[10] AS v, [4, 5][1] AS a FROM duckdb_maps",
+    ):
+        tv_df = session.sql(tv_query, dialect="duckdb")
+        assert session._conn.execute(tv_df.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+            (42, 4)
+        ]
+        assert tv_df.collect() == [(42, 4)]
+
+    session._conn.execute("CREATE TABLE sink (v INT)")
     session.sql(
-        "SELECT map_from_entries([{'k': 9, 'v': 99}, {'k': 10, 'v': 42}]) AS m",
+        f"INSERT INTO sink WITH c AS (SELECT {m} AS m) SELECT m[10] AS v FROM c",
         dialect="duckdb",
-    ).createOrReplaceTempView("duckdb_maps")
-    tv_df = session.sql("SELECT m[10] AS v, [4, 5][1] AS a FROM duckdb_maps", dialect="duckdb")
-    assert session._conn.execute(tv_df.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
-        (42, 4)
-    ]
-    assert tv_df.collect() == [(42, 4)]
+    ).collect()
+    assert session._conn.execute("SELECT v FROM sink").fetchall() == [(42,)]
+
+    session.sql(
+        f"CREATE TABLE ctas_sink AS WITH c AS (SELECT {m} AS m) SELECT m[10] AS v FROM c",
+        dialect="duckdb",
+    ).collect()
+    assert session._conn.execute("SELECT v FROM ctas_sink").fetchall() == [(42,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT [{'k': 10, 'v': map([0, 1], [42, 99])}, {'v': map([0, 1], [71, 72]), 'k': 11}] AS data",
+        "SELECT [{'k': 5, 'v': NULL}, {'v': map([0, 1], [42, 99]), 'k': 10}] AS data",
+        "SELECT [{'k': 10, 'v': map([0, 1], [42, 99])}, {'v': NULL, 'k': 5}] AS data",
+        "SELECT [{'k': 5, 'v': NULL}, {'v': [42, 99], 'k': 10}] AS data",
+    ],
+)
+def test_map_from_entries_reordered_named_structs(optimize, query):
+    session = DuckDBSession()
+    df = session.sql(query, dialect="duckdb")
+    direct = df.select(F.map_from_entries("data")[10][0].alias("v"))
+    chained = df.select(F.map_from_entries("data").alias("m")).select(F.col("m")[10][0].alias("v"))
+
+    for result in (direct, chained):
+        assert session._conn.execute(
+            result.sql(dialect="duckdb", optimize=optimize)
+        ).fetchall() == [(42,)]
+        assert result.collect() == [(42,)]
 
 
 @pytest.mark.parametrize("optimize", [False, True])

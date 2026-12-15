@@ -107,7 +107,7 @@ class DuckDBSession(
         return _DuckDBRuntimeConfig(self)
 
     @classmethod
-    def _try_get_map(cls, value: t.Any) -> t.Optional[t.Dict[str, t.Any]]:
+    def _try_get_map(cls, value: t.Any) -> t.Optional[t.Dict[t.Any, t.Any]]:
         if value and isinstance(value, dict):
             # If a key is not a string then it must not represent a column and therefore must be a map
             if any(not isinstance(k, str) for k in value):

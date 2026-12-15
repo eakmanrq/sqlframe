@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import datetime
 import logging
 import sys
@@ -32,7 +31,7 @@ from sqlframe.base.normalize import normalize_dict
 from sqlframe.base.readerwriter import _BaseDataFrameReader, _BaseDataFrameWriter
 from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parameters
 from sqlframe.base.table import _BaseTable
-from sqlframe.base.transforms import ContainerTypeAnnotator
+from sqlframe.base.transforms import parse_preserving_bracket_offsets
 from sqlframe.base.udf import _BaseUDFRegistration
 from sqlframe.base.util import (
     get_column_mapping_from_schema_input,
@@ -77,18 +76,6 @@ TABLE = t.TypeVar("TABLE", bound=_BaseTable)
 UDF_REGISTRATION = t.TypeVar("UDF_REGISTRATION", bound=_BaseUDFRegistration)
 
 _MISSING = "MISSING"
-
-
-def _parse_preserving_bracket_offsets(sql: str, dialect: Dialect) -> exp.Expr:
-    if dialect.INDEX_OFFSET == 0:
-        return sqlglot.parse_one(sql, read=dialect)
-    zero_offset_dialect = copy.copy(dialect)
-    zero_offset_dialect.INDEX_OFFSET = 0
-    expression = sqlglot.parse_one(sql, read=zero_offset_dialect)
-    for bracket in expression.find_all(exp.Bracket):
-        if bracket.args.get("offset") is None and not bracket.args.get("json_access"):
-            bracket.set("offset", dialect.INDEX_OFFSET)
-    return expression
 
 
 class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGISTRATION]):
@@ -497,53 +484,6 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             sqlQuery = bind_parameters(sqlQuery, args, dialect)
         return self._sql(sqlQuery, dialect=dialect, qualify=qualify)
 
-    def _annotate_bracket_containers(self, expression: exp.Expr, dialect: Dialect) -> None:
-        typed_expression = expression.copy()
-        bracket_pairs = list(
-            zip(
-                expression.find_all(exp.Bracket),
-                typed_expression.find_all(exp.Bracket),
-            )
-        )
-        if not bracket_pairs:
-            return
-        normalize_identifiers(typed_expression, dialect=self.input_dialect)
-        query_root = (
-            typed_expression
-            if isinstance(typed_expression, exp.Query)
-            else typed_expression.expression
-        )
-        if self.temp_views and isinstance(query_root, exp.Query):
-            expression_ctes = {cte.alias_or_name: cte for cte in query_root.ctes}
-            ctes_to_add = []
-            replacement_mapping: t.Dict[exp.Table, str] = {}
-            for table in query_root.find_all(exp.Table):
-                if not (df := self.temp_views.get(table.name)):
-                    continue
-                replacement_mapping[table] = df.expression.ctes[-1].alias_or_name
-                for cte in df.expression.ctes:
-                    if cte.alias_or_name not in expression_ctes:
-                        cte_copy = cte.copy()
-                        ctes_to_add.append(cte_copy)
-                        expression_ctes[cte_copy.alias_or_name] = cte_copy
-            if ctes_to_add:
-                query_root.set("with_", exp.With(expressions=ctes_to_add + query_root.ctes))
-            for table, cte_name in replacement_mapping.items():
-                table.set("this", exp.to_identifier(cte_name))
-        qualify_func(
-            typed_expression,
-            dialect=dialect,
-            schema=self.catalog._schema,
-            expand_alias_refs=False,
-            expand_stars=False,
-            validate_qualify_columns=False,
-            quote_identifiers=False,
-            identify=False,
-        )
-        ContainerTypeAnnotator(schema=self.catalog._schema).annotate(typed_expression)
-        for bracket, typed_bracket in bracket_pairs:
-            bracket.this.type = typed_bracket.this.type
-
     def _sql(
         self,
         sqlQuery: t.Union[str, exp.Expr],
@@ -551,24 +491,29 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         qualify: bool = True,
     ) -> DF:
         dialect = Dialect.get_or_raise(dialect or self.input_dialect)
-        preserve_bracket_offsets = isinstance(sqlQuery, str) and dialect.INDEX_OFFSET != 0
-        expression = (
-            _parse_preserving_bracket_offsets(sqlQuery, dialect)
-            if isinstance(sqlQuery, str)
-            else sqlQuery
-        )
+        if isinstance(sqlQuery, str):
+            expression = parse_preserving_bracket_offsets(sqlQuery, dialect)
+        elif dialect.INDEX_OFFSET != 0 and any(
+            bracket.args.get("offset") is None and not bracket.args.get("json_access")
+            for bracket in sqlQuery.find_all(exp.Bracket)
+        ):
+            # Caller-parsed trees from 1-based dialects already had unknown brackets shifted
+            # at parse time; recover source SQL once so original indices and offsets survive.
+            expression = parse_preserving_bracket_offsets(sqlQuery.sql(dialect=dialect), dialect)
+        else:
+            expression = sqlQuery
+
         preserve_nested_ctes = dialect == self.input_dialect and any(
             with_expression.parent is not expression
             for with_expression in expression.find_all(exp.With)
         )
-        has_brackets = expression.find(exp.Bracket) is not None
-        if isinstance(sqlQuery, str) and not preserve_nested_ctes:
-            if preserve_bracket_offsets and has_brackets:
-                expression = normalize_identifiers(expression, dialect=dialect)
-            else:
-                expression = sqlglot.parse_one(
-                    normalize_string(sqlQuery, from_dialect=dialect, is_query=True), read=dialect
-                )
+        preserve_bracket_offsets = (
+            dialect.INDEX_OFFSET != 0 and expression.find(exp.Bracket) is not None
+        )
+        if isinstance(sqlQuery, str) and not preserve_nested_ctes and not preserve_bracket_offsets:
+            expression = sqlglot.parse_one(
+                normalize_string(sqlQuery, from_dialect=dialect, is_query=True), read=dialect
+            )
         if (
             isinstance(expression, exp.Create)
             and expression.args.get("kind") == "TABLE"
@@ -597,17 +542,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         if preserve_nested_ctes:
             # The SQLGlot generator hoists nested CTEs, which changes their scope.
             expression = normalize_identifiers(expression.copy(), dialect=self.input_dialect)
-        elif preserve_bracket_offsets and has_brackets:
-            self._annotate_bracket_containers(expression, dialect=dialect)
-            expression = _parse_preserving_bracket_offsets(
-                normalize_string(
-                    expression,
-                    from_dialect=dialect,
-                    to_dialect=self.input_dialect,
-                    is_query=True,
-                ),
-                self.input_dialect,
-            )
+        elif preserve_bracket_offsets:
+            # Retain bracket indices and source offsets until DataFrame SQL generation, where
+            # qualification and temp-view expansion have resolved container types.
+            expression = normalize_identifiers(expression.copy(), dialect=dialect)
+            expression = normalize_identifiers(expression, dialect=self.input_dialect)
         else:
             expression = sqlglot.parse_one(
                 normalize_string(
@@ -656,8 +595,15 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         elif isinstance(expression, (exp.Create, exp.Insert)):
             select_expression = expression.expression.copy()
             if isinstance(expression, exp.Insert):
-                select_expression.set("with_", expression.args.get("with_"))
-                expression.set("with_", None)
+                if insert_with := expression.args.get("with_"):
+                    if select_with := select_expression.args.get("with_"):
+                        select_with.set(
+                            "expressions",
+                            list(insert_with.expressions) + list(select_with.expressions),
+                        )
+                    else:
+                        select_expression.set("with_", insert_with)
+                    expression.set("with_", None)
             del expression.args["expression"]
             df = self._create_df(select_expression, output_expression_container=expression)
             df = df._convert_leaf_to_cte()
@@ -810,7 +756,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         self._cur.execute(sql)
 
     @classmethod
-    def _try_get_map(cls, value: t.Any) -> t.Optional[t.Dict[str, t.Any]]:
+    def _try_get_map(cls, value: t.Any) -> t.Optional[t.Dict[t.Any, t.Any]]:
         return None if not isinstance(value, dict) else value
 
     @classmethod

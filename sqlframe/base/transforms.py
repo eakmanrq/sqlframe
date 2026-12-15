@@ -1,10 +1,25 @@
 # This code is based on code from Apache Spark under the license found in the LICENSE file located in the 'sqlframe' folder.
 
+import copy
 import typing as t
 
+import sqlglot
+from sqlglot import Dialect
 from sqlglot import expressions as exp
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
+
+
+def parse_preserving_bracket_offsets(sql: str, dialect: Dialect) -> exp.Expr:
+    if dialect.INDEX_OFFSET == 0:
+        return sqlglot.parse_one(sql, read=dialect)
+    zero_offset_dialect = copy.copy(dialect)
+    zero_offset_dialect.INDEX_OFFSET = 0
+    expression = sqlglot.parse_one(sql, read=zero_offset_dialect)
+    for bracket in expression.find_all(exp.Bracket):
+        if bracket.args.get("offset") is None and not bracket.args.get("json_access"):
+            bracket.set("offset", dialect.INDEX_OFFSET)
+    return expression
 
 
 def _extract_struct_field_type(
@@ -15,21 +30,27 @@ def _extract_struct_field_type(
     return field if isinstance(field, exp.DataType) else None
 
 
+def _extract_struct_fields_from_dtype(
+    dtype: exp.DataType,
+) -> t.Optional[t.List[t.Tuple[t.Optional[exp.Expression], t.Optional[exp.DataType]]]]:
+    fields: t.List[t.Tuple[t.Optional[exp.Expression], t.Optional[exp.DataType]]] = []
+    for field in dtype.expressions:
+        if isinstance(field, exp.ColumnDef):
+            kind = field.kind if isinstance(field.kind, exp.DataType) else None
+            fields.append((field.this, kind))
+        elif isinstance(field, exp.DataType):
+            fields.append((None, field))
+        else:
+            return None
+    return fields
+
+
 def _extract_struct_fields_from_expr(
     expression: exp.Expression,
 ) -> t.Optional[t.List[t.Tuple[t.Optional[exp.Expression], t.Optional[exp.DataType]]]]:
     expr_type = expression.type
     if expr_type and expr_type.is_type(exp.DataType.Type.STRUCT):
-        fields: t.List[t.Tuple[t.Optional[exp.Expression], t.Optional[exp.DataType]]] = []
-        for field in expr_type.expressions:
-            if isinstance(field, exp.ColumnDef):
-                kind = field.kind if isinstance(field.kind, exp.DataType) else None
-                fields.append((field.this, kind))
-            elif isinstance(field, exp.DataType):
-                fields.append((None, field))
-            else:
-                return None
-        return fields
+        return _extract_struct_fields_from_dtype(expr_type)
 
     if isinstance(expression, exp.Struct):
         struct_fields: t.List[t.Tuple[t.Optional[exp.Expression], t.Optional[exp.DataType]]] = []
@@ -59,15 +80,57 @@ def _is_placeholder_type(dtype: t.Optional[exp.DataType]) -> bool:
     return dtype is None or dtype.is_type(exp.DataType.Type.NULL, exp.DataType.Type.UNKNOWN)
 
 
+def _align_struct_fields(
+    struct_field_lists: t.Sequence[
+        t.Sequence[t.Tuple[t.Optional[exp.Expression], t.Optional[exp.DataType]]]
+    ],
+) -> t.List[t.Tuple[t.Optional[exp.Expression], t.List[t.Optional[exp.DataType]]]]:
+    arity = len(struct_field_lists[0])
+    all_named = all(all(name is not None for name, _ in fields) for fields in struct_field_lists)
+    if all_named:
+        for normalize_name in (lambda n: n, lambda n: n.lower()):
+            first_names = [
+                normalize_name(name.name) for name, _ in struct_field_lists[0] if name is not None
+            ]
+            first_name_set = set(first_names)
+            if len(first_name_set) != arity:
+                continue
+            sibling_maps: t.List[t.Dict[str, t.Optional[exp.DataType]]] = []
+            matched = True
+            for fields in struct_field_lists:
+                by_name = {
+                    normalize_name(name.name): kind for name, kind in fields if name is not None
+                }
+                if len(by_name) != arity or by_name.keys() != first_name_set:
+                    matched = False
+                    break
+                sibling_maps.append(by_name)
+            if matched:
+                return [
+                    (
+                        struct_field_lists[0][idx][0],
+                        [by_name[name] for by_name in sibling_maps],
+                    )
+                    for idx, name in enumerate(first_names)
+                ]
+
+    return [
+        (
+            next(
+                (fields[idx][0] for fields in struct_field_lists if fields[idx][0] is not None),
+                None,
+            ),
+            [fields[idx][1] for fields in struct_field_lists],
+        )
+        for idx in range(arity)
+    ]
+
+
 class ContainerTypeAnnotator(TypeAnnotator):
     def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
         super().__init__(*args, **kwargs)
-        base_anonymous_spec = self.expression_metadata.get(exp.Anonymous)
-        self._base_anonymous_annotator = (
-            base_anonymous_spec.get("annotator") if base_anonymous_spec else None
-        )
-        base_array_spec = self.expression_metadata.get(exp.Array)
-        self._base_array_annotator = base_array_spec.get("annotator") if base_array_spec else None
+        self._base_anonymous_spec = self.expression_metadata.get(exp.Anonymous)
+        self._base_array_spec = self.expression_metadata.get(exp.Array)
         self.expression_metadata = {
             **self.expression_metadata,
             exp.Anonymous: {
@@ -83,16 +146,31 @@ class ContainerTypeAnnotator(TypeAnnotator):
             },
         }
 
+    def _delegate_spec(
+        self,
+        spec: t.Optional[t.Dict[str, t.Any]],
+        expression: exp.Expression,
+    ) -> None:
+        if spec and (annotator := spec.get("annotator")):
+            annotator(self, expression)
+        elif spec and (returns := spec.get("returns")):
+            self._set_type(expression, returns)
+        else:
+            self._set_type(expression, exp.DataType.Type.UNKNOWN)
+
     def _annotate_bracket(self, expression: exp.Bracket) -> exp.Bracket:
         # SQLGlot infers array elements but not values read from typed map columns.
-        # Propagate a copy of the value type so chained lookups retain container types
-        # without reparenting schema AST nodes.
+        # Propagate a copy of the value/element type so chained lookups retain
+        # container types without reparenting schema AST nodes.
         container_type = expression.this.type
         if container_type and container_type.is_type(exp.DataType.Type.MAP):
             value_type = seq_get(container_type.expressions, 1)
             self._set_type(expression, value_type.copy() if value_type else None)
             return expression
-        return super()._annotate_bracket(expression)
+        super()._annotate_bracket(expression)
+        if expression.type and expression.type.parent is not None:
+            self._set_type(expression, expression.type.copy())
+        return expression
 
     def _annotate_anonymous(self, expression: exp.Anonymous) -> exp.Anonymous:
         if expression.name.upper() == "MAP_ENTRIES" and len(expression.expressions) == 1:
@@ -119,22 +197,31 @@ class ContainerTypeAnnotator(TypeAnnotator):
                     )
                     return expression
 
-        if self._base_anonymous_annotator:
-            self._base_anonymous_annotator(self, expression)
-        else:
-            self._set_type(expression, exp.DataType.Type.UNKNOWN)
+        self._delegate_spec(self._base_anonymous_spec, expression)
         return expression
 
     def _annotate_array(self, expression: exp.Array) -> exp.Array:
-        if self._base_array_annotator:
-            self._base_array_annotator(self, expression)
-        else:
-            self._annotate_by_args(expression, "expressions", array=True)
+        self._delegate_spec(self._base_array_spec, expression)
 
-        if len(expression.expressions) < 2:
+        elements = expression.expressions
+        if len(elements) < 2:
             return expression
 
-        merged_struct = self._merge_struct_array_elements(expression.expressions)
+        first_type = elements[0].type
+        if (
+            first_type
+            and first_type.is_type(exp.DataType.Type.STRUCT)
+            and all(el.type == first_type for el in elements[1:])
+        ):
+            return expression
+
+        if not any(
+            isinstance(el, exp.Struct) or (el.type and el.type.is_type(exp.DataType.Type.STRUCT))
+            for el in elements
+        ):
+            return expression
+
+        merged_struct = self._merge_struct_array_elements(elements)
         if merged_struct is not None:
             self._set_type(
                 expression,
@@ -145,6 +232,33 @@ class ContainerTypeAnnotator(TypeAnnotator):
                 ),
             )
         return expression
+
+    def _merge_struct_field_lists(
+        self,
+        struct_field_lists: t.Sequence[
+            t.Sequence[t.Tuple[t.Optional[exp.Expression], t.Optional[exp.DataType]]]
+        ],
+    ) -> t.Optional[exp.DataType]:
+        if not struct_field_lists:
+            return None
+
+        arity = len(struct_field_lists[0])
+        if arity == 0 or any(len(fields) != arity for fields in struct_field_lists):
+            return None
+
+        merged_fields: t.List[exp.Expression] = []
+        for field_name, field_types in _align_struct_fields(struct_field_lists):
+            merged_type = self._merge_data_types(field_types)
+            if field_name is not None:
+                merged_fields.append(exp.ColumnDef(this=field_name.copy(), kind=merged_type))
+            else:
+                merged_fields.append(merged_type)
+
+        return exp.DataType(
+            this=exp.DataType.Type.STRUCT,
+            expressions=merged_fields,
+            nested=True,
+        )
 
     def _merge_struct_array_elements(
         self, elements: t.Sequence[exp.Expression]
@@ -161,31 +275,7 @@ class ContainerTypeAnnotator(TypeAnnotator):
             else:
                 return None
 
-        if not struct_field_lists:
-            return None
-
-        arity = len(struct_field_lists[0])
-        if arity == 0 or any(len(fields) != arity for fields in struct_field_lists):
-            return None
-
-        merged_fields: t.List[exp.Expression] = []
-        for idx in range(arity):
-            field_name = next(
-                (fields[idx][0] for fields in struct_field_lists if fields[idx][0] is not None),
-                None,
-            )
-            field_types = [fields[idx][1] for fields in struct_field_lists]
-            merged_type = self._merge_data_types(field_types)
-            if field_name is not None:
-                merged_fields.append(exp.ColumnDef(this=field_name.copy(), kind=merged_type))
-            else:
-                merged_fields.append(merged_type)
-
-        return exp.DataType(
-            this=exp.DataType.Type.STRUCT,
-            expressions=merged_fields,
-            nested=True,
-        )
+        return self._merge_struct_field_lists(struct_field_lists)
 
     def _merge_data_types(self, types: t.Sequence[t.Optional[exp.DataType]]) -> exp.DataType:
         concrete = [dt for dt in types if dt is not None and not _is_placeholder_type(dt)]
@@ -234,30 +324,13 @@ class ContainerTypeAnnotator(TypeAnnotator):
             )
 
         if all(dt.is_type(exp.DataType.Type.STRUCT) for dt in concrete):
-            arity = len(concrete[0].expressions)
-            if arity == 0 or any(len(dt.expressions) != arity for dt in concrete):
+            struct_field_lists = [_extract_struct_fields_from_dtype(dt) for dt in concrete]
+            if any(fields is None for fields in struct_field_lists):
                 return exp.DataType(this=exp.DataType.Type.UNKNOWN)
-            merged_struct_fields: t.List[exp.Expression] = []
-            for idx in range(arity):
-                field_nodes = [dt.expressions[idx] for dt in concrete]
-                field_name = next(
-                    (f.this for f in field_nodes if isinstance(f, exp.ColumnDef) and f.this),
-                    None,
-                )
-                merged_field_type = self._merge_data_types(
-                    [_extract_struct_field_type(f) for f in field_nodes]
-                )
-                if field_name is not None:
-                    merged_struct_fields.append(
-                        exp.ColumnDef(this=field_name.copy(), kind=merged_field_type)
-                    )
-                else:
-                    merged_struct_fields.append(merged_field_type)
-            return exp.DataType(
-                this=exp.DataType.Type.STRUCT,
-                expressions=merged_struct_fields,
-                nested=True,
+            merged_struct = self._merge_struct_field_lists(
+                [fields for fields in struct_field_lists if fields is not None]
             )
+            return merged_struct or exp.DataType(this=exp.DataType.Type.UNKNOWN)
 
         if any(
             dt.is_type(
