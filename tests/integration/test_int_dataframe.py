@@ -1575,6 +1575,86 @@ def test_dropna_na_function(
     compare_frames(df, dfs)
 
 
+@pytest.mark.parametrize(
+    "column_name, kwargs, use_na, expected_rows",
+    [
+        pytest.param("num_nulls", {}, False, [(1, 5)], id="default"),
+        pytest.param("num_nulls", {"subset": ["id"]}, False, [(1, 5), (2, None)], id="subset"),
+        pytest.param("num_nulls", {"subset": ["id"]}, True, [(1, 5), (2, None)], id="na-drop"),
+        pytest.param("num_nulls", {"how": "all"}, False, [(None, 0), (1, 5), (2, None)], id="all"),
+        pytest.param(
+            "num_nulls", {"thresh": 1}, False, [(None, 0), (1, 5), (2, None)], id="thresh-one"
+        ),
+        pytest.param("num_nulls", {"thresh": 2}, False, [(1, 5)], id="thresh-two"),
+        pytest.param("NUM_NULLS", {"subset": ["id"]}, False, [(1, 5), (2, None)], id="uppercase"),
+        pytest.param(
+            "payload", {"subset": ["id"]}, False, [(1, 5), (2, None)], id="renamed-control"
+        ),
+    ],
+)
+def test_dropna_preserves_user_num_nulls_column(
+    pyspark_employee: PySparkDataFrame,
+    get_df: t.Callable[[str], BaseDataFrame],
+    compare_frames: t.Callable,
+    column_name: str,
+    kwargs: t.Dict[str, t.Any],
+    use_na: bool,
+    expected_rows: t.List[t.Tuple[t.Optional[int], t.Optional[int]]],
+):
+    schema = f"id int, {column_name} int"
+    data = [(None, 0), (1, 5), (2, None), (None, None)]
+    source = get_df("employee").session.createDataFrame(data, schema)
+    dropna = source.na.drop if use_na else source.dropna
+    result = dropna(**kwargs)
+    expected = pyspark_employee.sparkSession.createDataFrame(expected_rows, schema)
+
+    assert result.columns == ["id", column_name]
+    compare_frames(expected, result, sort=True)
+
+
+def test_dropna_user_num_nulls_after_limit_and_projection(
+    pyspark_employee: PySparkDataFrame,
+    get_df: t.Callable[[str], BaseDataFrame],
+    compare_frames: t.Callable,
+):
+    source = get_df("employee").session.createDataFrame(
+        [(None, 0), (1, 5)], "id int, num_nulls int"
+    )
+    result = (
+        source.orderBy("num_nulls")
+        .limit(1)
+        .select((SF.col("id") + SF.lit(1)).alias("value"), "num_nulls")
+        .dropna(subset=["value"])
+    )
+    expected = pyspark_employee.sparkSession.createDataFrame([], "value int, num_nulls int")
+
+    assert result.columns == ["value", "num_nulls"]
+    # SQL VALUES can infer stricter nullability than createDataFrame.
+    _, actual = compare_frames(expected, result, no_empty=False, compare_schema=False)
+    if isinstance(actual, PySparkDataFrame):
+        assert actual.schema.simpleString() == expected.schema.simpleString()
+
+
+def test_dropna_followed_by_join(
+    pyspark_employee: PySparkDataFrame,
+    get_df: t.Callable[[str], BaseDataFrame],
+    compare_frames: t.Callable,
+):
+    session = get_df("employee").session
+    left = session.createDataFrame([(None, 10), (1, 20), (2, 30)], "id int, payload int")
+    right = session.createDataFrame([(1, 100)], "id int, right_payload int")
+    result = left.dropna(subset=["id"]).join(right, on="id", how="left")
+    expected = pyspark_employee.sparkSession.createDataFrame(
+        [(1, 20, 100), (2, 30, None)], "id int, payload int, right_payload int"
+    )
+
+    assert result.columns == ["id", "payload", "right_payload"]
+    # SQL VALUES can infer stricter nullability than createDataFrame.
+    _, actual = compare_frames(expected, result, sort=True, compare_schema=False)
+    if isinstance(actual, PySparkDataFrame):
+        assert actual.schema.simpleString() == expected.schema.simpleString()
+
+
 def test_fillna_default(
     pyspark_employee: PySparkDataFrame,
     get_df: t.Callable[[str], BaseDataFrame],
