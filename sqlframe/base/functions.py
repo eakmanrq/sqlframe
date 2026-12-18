@@ -4391,7 +4391,7 @@ def make_dt_interval(
     return Column.invoke_anonymous_function(_days, "make_dt_interval", _hours, _mins, _secs)
 
 
-@meta(unsupported_engines=["duckdb", "postgres"])
+@meta(unsupported_engines=["postgres"])
 def make_timestamp(
     years: ColumnOrName,
     months: ColumnOrName,
