@@ -92,3 +92,13 @@ def test_percentile_matches_spark_continuous_interpolation(session):
     assert math.isclose(result.a, 1.2000000000000002)
     assert math.isclose(result.b, 4.0)
     assert math.isclose(result.z, 7.6)
+
+
+@pytest.mark.parametrize("cols", [["cola"], ["cola", "colb"]])
+def test_xxhash64_uses_spark_compatible_udf(session, cols):
+    expression = F.xxhash64(*cols)
+
+    sql = expression.column_expression.sql(dialect="duckdb")
+    assert sql.startswith("SQLFRAME_SPARK_XXHASH64([")
+    assert sql.count("ROW(TYPEOF(") == len(cols)
+    assert expression.expression.alias == f"xxhash64__{cols[0]}__"

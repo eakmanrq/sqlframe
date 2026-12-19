@@ -270,4 +270,5 @@ from sqlframe.base.functions import var_samp as var_samp
 from sqlframe.base.functions import variance as variance
 from sqlframe.base.functions import weekofyear as weekofyear
 from sqlframe.base.functions import when as when
+from sqlframe.base.functions import xxhash64 as xxhash64
 from sqlframe.base.functions import year as year

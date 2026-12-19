@@ -1627,8 +1627,52 @@ def hash(*cols: ColumnOrName) -> Column:
     return Column.invoke_anonymous_function(cols[0], "HASH", *args)
 
 
-@meta(unsupported_engines=["bigquery", "duckdb", "postgres", "snowflake"])
+@meta(unsupported_engines=["bigquery", "postgres", "snowflake"])
 def xxhash64(*cols: ColumnOrName) -> Column:
+    """Calculates the hash code of given columns using the 64-bit variant of the xxHash
+    algorithm, and returns the result as a long column. The hash computation uses an initial
+    seed of 42.
+
+    Parameters
+    ----------
+    cols : :class:`~pyspark.sql.Column` or str
+        one or more columns to compute on.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        hash value as long column.
+
+    Notes
+    -----
+    Every column is hashed with the hash of the previous column as seed; NULL values are
+    skipped, so a row with only NULL values hashes to 42.
+
+    Examples
+    --------
+    >>> import pyspark.sql.functions as sf
+    >>> df = spark.createDataFrame([('ABC', 'DEF')], ['c1', 'c2'])
+    >>> df.select('*', sf.xxhash64('c1')).show()
+    +---+---+-------------------+
+    | c1| c2|       xxhash64(c1)|
+    +---+---+-------------------+
+    |ABC|DEF|4105715581806190027|
+    +---+---+-------------------+
+
+    >>> df.select('*', sf.xxhash64('c1', df.c2)).show()
+    +---+---+-------------------+
+    | c1| c2|   xxhash64(c1, c2)|
+    +---+---+-------------------+
+    |ABC|DEF|3233247871021311208|
+    +---+---+-------------------+
+    """
+    from sqlframe.base.function_alternatives import xxhash64_from_udf
+
+    session = _get_session()
+
+    if session._is_duckdb:
+        return xxhash64_from_udf(*cols)
+
     args = cols[1:] if len(cols) > 1 else []
     return Column.invoke_anonymous_function(cols[0], "XXHASH64", *args)
 

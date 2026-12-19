@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import importlib
 import random
+import re
 import string
+import struct
 import typing as t
 import unicodedata
 
@@ -277,6 +279,222 @@ def soundex(s):
 
     result += "0" * (4 - count)
     return "".join(result)
+
+
+_XXH64_MASK = (1 << 64) - 1
+_XXH64_P1 = 0x9E3779B185EBCA87
+_XXH64_P2 = 0xC2B2AE3D27D4EB4F
+_XXH64_P3 = 0x165667B19E3779F9
+_XXH64_P4 = 0x85EBCA77C2B2AE63
+_XXH64_P5 = 0x27D4EB2F165667C5
+
+
+def _xxh64_rotl(x: int, r: int) -> int:
+    return ((x << r) | (x >> (64 - r))) & _XXH64_MASK
+
+
+def _xxh64_round(acc: int, lane: int) -> int:
+    return (_xxh64_rotl((acc + lane * _XXH64_P2) & _XXH64_MASK, 31) * _XXH64_P1) & _XXH64_MASK
+
+
+def xxh64(data: bytes, seed: int = 0) -> int:
+    """Unsigned 64-bit XXH64 hash of ``data``.
+
+    Pure Python implementation of the reference algorithm from the xxHash specification
+    (https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md).
+    """
+    m = _XXH64_MASK
+    seed &= m
+    n, i = len(data), 0
+    if n >= 32:
+        v = [
+            (seed + _XXH64_P1 + _XXH64_P2) & m,
+            (seed + _XXH64_P2) & m,
+            seed,
+            (seed - _XXH64_P1) & m,
+        ]
+        while i + 32 <= n:
+            for k in range(4):
+                v[k] = _xxh64_round(v[k], int.from_bytes(data[i + 8 * k : i + 8 * k + 8], "little"))
+            i += 32
+        h = (
+            _xxh64_rotl(v[0], 1)
+            + _xxh64_rotl(v[1], 7)
+            + _xxh64_rotl(v[2], 12)
+            + _xxh64_rotl(v[3], 18)
+        ) & m
+        for lane in v:
+            h = ((h ^ _xxh64_round(0, lane)) * _XXH64_P1 + _XXH64_P4) & m
+    else:
+        h = (seed + _XXH64_P5) & m
+    h = (h + n) & m
+    while i + 8 <= n:
+        k1 = _xxh64_round(0, int.from_bytes(data[i : i + 8], "little"))
+        h = ((_xxh64_rotl(h ^ k1, 27) * _XXH64_P1) + _XXH64_P4) & m
+        i += 8
+    if i + 4 <= n:
+        k1 = (int.from_bytes(data[i : i + 4], "little") * _XXH64_P1) & m
+        h = ((_xxh64_rotl(h ^ k1, 23) * _XXH64_P2) + _XXH64_P3) & m
+        i += 4
+    while i < n:
+        h = (_xxh64_rotl(h ^ ((data[i] * _XXH64_P5) & m), 11) * _XXH64_P1) & m
+        i += 1
+    h ^= h >> 33
+    h = (h * _XXH64_P2) & m
+    h ^= h >> 29
+    h = (h * _XXH64_P3) & m
+    return h ^ (h >> 32)
+
+
+_SPARK_HASH_SEED = 42
+_SPARK_INT_TYPES = {"BOOLEAN", "TINYINT", "SMALLINT", "INTEGER"}
+_SPARK_TIMESTAMP_TYPES = {
+    "TIMESTAMP",
+    "TIMESTAMP WITH TIME ZONE",
+    "TIMESTAMP_S",
+    "TIMESTAMP_MS",
+    "TIMESTAMP_NS",
+}
+_SPARK_HASH_SUPPORTED_TYPES = (
+    "BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, FLOAT, DOUBLE, DECIMAL, DATE, TIMESTAMP, "
+    "TIMESTAMP WITH TIME ZONE, VARCHAR, ENUM and BLOB"
+)
+_DUCKDB_DECIMAL_TYPE = re.compile(r"DECIMAL\((\d+),\s*(\d+)\)")
+_DUCKDB_DATE = re.compile(r"(\d+)-(\d\d)-(\d\d)( \(BC\))?")
+_DUCKDB_TIMESTAMP = re.compile(
+    r"(\d+)-(\d\d)-(\d\d)( \(BC\))? (\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?"
+    r"(?:([+-])(\d\d)(?::(\d\d))?(?::(\d\d))?)?"
+)
+_DUCKDB_BLOB_ESCAPE = re.compile(rb"\\x([0-9A-Fa-f]{2})")
+
+
+def _days_from_civil(year: int, month: int, day: int) -> int:
+    """Days since 1970-01-01 in the proleptic Gregorian calendar (also for years <= 0)."""
+    year -= month <= 2
+    era = year // 400
+    yoe = year - era * 400
+    doy = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _duckdb_year(year: str, bc: t.Optional[str]) -> int:
+    # DuckDB writes year 0 as "0001 (BC)", year -1 as "0002 (BC)", ...
+    return 1 - int(year) if bc else int(year)
+
+
+def _duckdb_date_to_days(value: str) -> int:
+    match = _DUCKDB_DATE.fullmatch(value)
+    if not match:
+        raise ValueError(f"xxhash64 cannot hash the DATE value {value!r}")
+    year, month, day, bc = match.groups()
+    return _days_from_civil(_duckdb_year(year, bc), int(month), int(day))
+
+
+def _duckdb_timestamp_to_micros(value: str, type_name: str) -> int:
+    match = _DUCKDB_TIMESTAMP.fullmatch(value)
+    if not match:
+        raise ValueError(f"xxhash64 cannot hash the {type_name} value {value!r}")
+    year, month, day, bc, hour, minute, second, fraction, sign, off_h, off_m, off_s = match.groups()
+    seconds = (
+        _days_from_civil(_duckdb_year(year, bc), int(month), int(day)) * 86400
+        + int(hour) * 3600
+        + int(minute) * 60
+        + int(second)
+    )
+    if sign:
+        offset = int(off_h) * 3600 + int(off_m or 0) * 60 + int(off_s or 0)
+        seconds -= offset if sign == "+" else -offset
+    nanos = seconds * 1_000_000_000 + int((fraction or "").ljust(9, "0"))
+    # Spark timestamps have microsecond precision and Spark discards further fractional digits,
+    # so floor (also before the epoch) instead of rounding like DuckDB's cast to TIMESTAMP.
+    return nanos // 1000
+
+
+def _spark_decimal_bytes(value: str, precision: int, scale: int) -> bytes:
+    integer, _, fraction = value.partition(".")
+    unscaled = int(integer + fraction.ljust(scale, "0"))
+    if precision <= 18:
+        # Spark hashes decimals that fit into a long as their unscaled long value.
+        return struct.pack("<q", unscaled)
+    # Wider decimals are hashed as the bytes of Java's BigInteger.toByteArray(): the minimal
+    # big-endian two's complement representation of the unscaled value.
+    bit_length = (unscaled if unscaled >= 0 else ~unscaled).bit_length()
+    return unscaled.to_bytes(bit_length // 8 + 1, "big", signed=True)
+
+
+def _spark_float_bits(value: str) -> int:
+    number = float(value)
+    if number != number:
+        return 0x7FC00000  # Java's canonical float NaN
+    # Spark folds -0.0 into 0.0 before hashing.
+    return struct.unpack("<i", struct.pack("<f", number or 0.0))[0]
+
+
+def _spark_double_bits(value: str) -> int:
+    number = float(value)
+    if number != number:
+        return 0x7FF8000000000000  # Java's canonical double NaN
+    return struct.unpack("<q", struct.pack("<d", number or 0.0))[0]
+
+
+def _spark_hash_bytes(type_name: str, value: str) -> bytes:
+    """Bytes that Spark's hash expressions feed into the hash function for one value.
+
+    ``type_name`` is the DuckDB type (``typeof``) of the value and ``value`` its DuckDB string
+    representation (``CAST(value AS VARCHAR)``). The encoding follows Apache Spark's
+    ``HashExpression`` (sql/catalyst/.../expressions/hash.scala): integral types up to INT, DATE
+    and BOOLEAN as a 4-byte little-endian int, BIGINT and TIMESTAMP (microseconds since the epoch)
+    as an 8-byte little-endian long, floating point numbers by their IEEE 754 bits, strings as
+    UTF-8 and binary values as is.
+    """
+    if type_name in _SPARK_INT_TYPES:
+        if type_name == "BOOLEAN":
+            number = 1 if value == "true" else 0
+        else:
+            number = int(value)
+        return struct.pack("<i", number)
+    if type_name == "BIGINT":
+        return struct.pack("<q", int(value))
+    if type_name == "FLOAT":
+        return struct.pack("<i", _spark_float_bits(value))
+    if type_name == "DOUBLE":
+        return struct.pack("<q", _spark_double_bits(value))
+    if type_name == "VARCHAR" or type_name.startswith("ENUM("):
+        return value.encode("utf-8")
+    if type_name == "BLOB":
+        # DuckDB writes non-printable bytes and backslashes as \xNN escapes.
+        return _DUCKDB_BLOB_ESCAPE.sub(
+            lambda m: bytes([int(m.group(1), 16)]), value.encode("utf-8")
+        )
+    if type_name == "DATE":
+        return struct.pack("<i", _duckdb_date_to_days(value))
+    if type_name in _SPARK_TIMESTAMP_TYPES:
+        return struct.pack("<q", _duckdb_timestamp_to_micros(value, type_name))
+    decimal_type = _DUCKDB_DECIMAL_TYPE.fullmatch(type_name)
+    if decimal_type:
+        precision, scale = (int(x) for x in decimal_type.groups())
+        return _spark_decimal_bytes(value, precision, scale)
+    raise TypeError(
+        f"xxhash64 cannot hash values of type {type_name}. "
+        f"Supported types are {_SPARK_HASH_SUPPORTED_TYPES}"
+    )
+
+
+def spark_xxhash64(values: t.Optional[t.Iterable[t.Optional[t.Mapping[str, t.Any]]]]) -> int:
+    """Spark-compatible ``xxhash64`` of a list of ``{"t": type name, "v": string value}`` items.
+
+    Follows Apache Spark's ``XxHash64`` expression: the arguments are hashed in order with XXH64,
+    the first one with seed 42 and every further one with the hash of the previous argument as its
+    seed. NULL values are skipped, so a call with only NULLs returns 42. The result is a signed
+    64-bit integer.
+    """
+    seed = _SPARK_HASH_SEED
+    for item in values or ():
+        if item is None or item["v"] is None:
+            continue
+        seed = xxh64(_spark_hash_bytes(item["t"], item["v"]), seed)
+    return seed - (1 << 64) if seed >= 1 << 63 else seed
 
 
 def verify_pandas_installed():
