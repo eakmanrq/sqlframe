@@ -938,6 +938,23 @@ def slice_with_brackets(
     )
 
 
+def get_with_list_extract(col: ColumnOrName, index: ColumnOrName) -> Column:
+    """Spark ``get`` (0-based, NULL when out of bounds) via DuckDB's 1-based ``LIST_EXTRACT``.
+
+    DuckDB treats negative indices as "from the end"; Spark returns NULL, hence the CASE.
+    """
+    col_func = get_func_from_session("col")
+    lit = get_func_from_session("lit")
+    size = get_func_from_session("size")
+    when = get_func_from_session("when")
+
+    index_col = index if isinstance(index, Column) else col_func(index)
+    # Guard the addition itself so an out-of-bounds BIGINT index cannot overflow.
+    valid_index = (index_col >= lit(0)) & (index_col < size(col))
+    one_based_index = when(valid_index, index_col) + lit(1)
+    return Column.invoke_anonymous_function(col, "LIST_EXTRACT", one_based_index)
+
+
 def arrays_overlap_as_plural(col1: ColumnOrName, col2: ColumnOrName) -> Column:
     col_func = get_func_from_session("col")
 
