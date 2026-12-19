@@ -562,6 +562,49 @@ def hash_from_farm_fingerprint(*cols: ColumnOrName) -> Column:
     )
 
 
+SPARK_XXHASH64_UDF_NAME = "SQLFRAME_SPARK_XXHASH64"
+
+
+def xxhash64_from_udf(*cols: ColumnOrName) -> Column:
+    """Spark-compatible ``xxhash64`` via a Python UDF registered on the DuckDB connection.
+
+    DuckDB Python UDFs are neither variadic nor type-generic, so every argument is passed as
+    ``ROW(typeof(col), CAST(col AS VARCHAR))`` in one list, which DuckDB casts to the UDF's
+    ``STRUCT(t VARCHAR, v VARCHAR)[]`` parameter. The UDF uses the type name to rebuild the bytes
+    Spark hashes for the value (see ``sqlframe.base.util.spark_xxhash64``). The rows are unnamed
+    so that the default output name is derived from the first column, as for other functions.
+
+    TIMESTAMP WITH TIME ZONE values are converted to UTC before the cast: DuckDB renders the
+    offset in the session time zone and truncates offsets with seconds (e.g. local mean time
+    before 1900), so the text would not identify the instant exactly. ``TRY_CAST`` keeps the
+    branch bindable for columns of other types.
+    """
+    col_func = get_func_from_session("col")
+    array = get_func_from_session("array")
+    lit = get_func_from_session("lit")
+    typeof = get_func_from_session("typeof")
+    when = get_func_from_session("when")
+
+    def _as_text(column: Column) -> Column:
+        utc = Column(
+            expression.AtTimeZone(
+                this=expression.TryCast(
+                    this=column.column_expression, to=expression.DataType.build("TIMESTAMPTZ")
+                ),
+                zone=expression.Literal.string("UTC"),
+            )
+        )
+        return when(
+            typeof(column) == lit("TIMESTAMP WITH TIME ZONE"), utc.cast("string")
+        ).otherwise(column.cast("string"))
+
+    items = [
+        Column.invoke_anonymous_function(typeof(col_func(c)), "ROW", _as_text(col_func(c)))
+        for c in cols
+    ]
+    return Column.invoke_anonymous_function(array(*items), SPARK_XXHASH64_UDF_NAME)
+
+
 def date_diff_with_subtraction(end: ColumnOrName, start: ColumnOrName) -> Column:
     col_func = get_func_from_session("col")
 

@@ -6,8 +6,9 @@ from functools import cached_property
 from sqlglot import exp, parse_one
 from sqlglot.dialects import DuckDB
 
+from sqlframe.base.function_alternatives import SPARK_XXHASH64_UDF_NAME
 from sqlframe.base.session import _BaseSession
-from sqlframe.base.util import soundex
+from sqlframe.base.util import soundex, spark_xxhash64
 from sqlframe.duckdb.catalog import DuckDBCatalog
 from sqlframe.duckdb.dataframe import DuckDBDataFrame
 from sqlframe.duckdb.readwriter import DuckDBDataFrameReader, DuckDBDataFrameWriter
@@ -92,6 +93,13 @@ class DuckDBSession(
             try:
                 self._udf_conn = conn.cursor()
                 self._udf_conn.create_function("SOUNDEX", lambda x: soundex(x), return_type=VARCHAR)
+                self._udf_conn.create_function(
+                    SPARK_XXHASH64_UDF_NAME,
+                    spark_xxhash64,
+                    parameters=["STRUCT(t VARCHAR, v VARCHAR)[]"],
+                    return_type="BIGINT",
+                    null_handling="special",
+                )
             except (ImportError, InvalidInputException):
                 pass
 
