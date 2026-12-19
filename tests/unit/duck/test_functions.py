@@ -1,5 +1,6 @@
 import math
 
+import duckdb
 import pytest
 from sqlglot import exp
 
@@ -92,3 +93,45 @@ def test_percentile_matches_spark_continuous_interpolation(session):
     assert math.isclose(result.a, 1.2000000000000002)
     assert math.isclose(result.b, 4.0)
     assert math.isclose(result.z, 7.6)
+
+
+def test_monotonically_increasing_id(session):
+    df = session.range(5).withColumn("mid", F.monotonically_increasing_id())
+
+    assert df.collect() == [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]
+    # DuckDB rejects window functions in WHERE and aggregates, so these need the column in a CTE
+    assert df.filter(F.col("mid") > 2).collect() == [(3, 3), (4, 4)]
+    assert df.agg(F.max("mid").alias("max_mid")).collect() == [(4,)]
+
+
+def test_monotonically_increasing_id_after_filter(session):
+    df = (
+        session.range(10)
+        .filter(F.col("id") % 2 == 1)
+        .withColumn("mid", F.monotonically_increasing_id())
+    )
+
+    # IDs are assigned after the filter, gapless and in the original row order
+    assert df.collect() == [(1, 0), (3, 1), (5, 2), (7, 3), (9, 4)]
+
+
+def test_monotonically_increasing_id_after_group_by(session):
+    df = (
+        session.range(10)
+        .groupBy((F.col("id") % 3).alias("g"))
+        .agg(F.count("*").alias("c"))
+        .withColumn("mid", F.monotonically_increasing_id())
+    )
+
+    # GROUP BY does not preserve row order in DuckDB, so only uniqueness is checked
+    assert sorted(row["mid"] for row in df.collect()) == [0, 1, 2]
+
+
+def test_monotonically_increasing_id_not_allowed_in_filter(session):
+    df = session.range(3).filter(F.monotonically_increasing_id() > 0)
+
+    # Documented limitation: add the column with withColumn first and filter on it afterwards
+    with pytest.raises(
+        duckdb.BinderException, match="WHERE clause cannot contain window functions"
+    ):
+        df.collect()
