@@ -92,3 +92,26 @@ def test_percentile_matches_spark_continuous_interpolation(session):
     assert math.isclose(result.a, 1.2000000000000002)
     assert math.isclose(result.b, 4.0)
     assert math.isclose(result.z, 7.6)
+
+
+@pytest.mark.parametrize("index", [2**31 - 1, 2**63 - 1, -(2**63)])
+def test_get_extreme_indices_return_null(session, index):
+    df = session.createDataFrame([(["a", "b", "c"], index)], ["data", "idx"])
+
+    result = df.select(
+        F.get("data", index).alias("literal_index"),
+        F.get("data", "idx").alias("column_index"),
+    ).collect()
+
+    assert [tuple(row) for row in result] == [(None, None)]
+
+
+def test_get_null_and_empty_inputs_return_null(session):
+    df = session.createDataFrame(
+        [(["a"], None), (None, 0), ([], 0), ([None], 0)],
+        "data ARRAY<STRING>, idx BIGINT",
+    )
+
+    result = df.select(F.get("data", "idx").alias("v")).collect()
+
+    assert [tuple(row) for row in result] == [(None,)] * 4

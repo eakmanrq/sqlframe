@@ -3479,9 +3479,16 @@ def first_value(col: ColumnOrName, ignoreNulls: t.Optional[t.Union[bool, Column]
     return column
 
 
-@meta(unsupported_engines="*")
+@meta(unsupported_engines=["bigquery", "clickhouse", "postgres", "redshift", "snowflake"])
 def get(col: ColumnOrName, index: t.Union[ColumnOrName, int]) -> Column:
+    from sqlframe.base.function_alternatives import get_with_list_extract
+
     index = lit(index) if isinstance(index, int) else index
+
+    session = _get_session()
+
+    if session._is_duckdb:
+        return get_with_list_extract(col, index)
 
     return Column.invoke_anonymous_function(col, "get", index)
 
