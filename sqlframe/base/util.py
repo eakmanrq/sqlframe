@@ -392,6 +392,9 @@ def _duckdb_date_to_days(value: str) -> int:
 
 
 def _duckdb_timestamp_to_micros(value: str, type_name: str) -> int:
+    if type_name == "TIMESTAMP_NS" and "\x00" in value:
+        # DuckDB 1.2.0 can render leading fractional zeros as NUL padding.
+        value = re.sub(r"(?<=\.)\x00+", lambda match: "0" * len(match.group()), value)
     match = _DUCKDB_TIMESTAMP.fullmatch(value)
     if not match:
         raise ValueError(f"xxhash64 cannot hash the {type_name} value {value!r}")
