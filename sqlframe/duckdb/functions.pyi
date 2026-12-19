@@ -44,6 +44,7 @@ from sqlframe.base.functions import bitwise_not as bitwise_not
 from sqlframe.base.functions import bitwiseNOT as bitwiseNOT
 from sqlframe.base.functions import bool_and as bool_and
 from sqlframe.base.functions import bool_or as bool_or
+from sqlframe.base.functions import broadcast as broadcast
 from sqlframe.base.functions import btrim as btrim
 from sqlframe.base.functions import call_function as call_function
 from sqlframe.base.functions import cbrt as cbrt
