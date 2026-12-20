@@ -1694,7 +1694,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         results = self._get_explain_plan_rows()
         print(results[0][0])
 
-    @operation(Operation.FROM)
+    @operation(Operation.SELECT)
     def fillna(
         self,
         value: t.Union[PrimitiveType, t.Dict[str, PrimitiveType]],
@@ -1739,7 +1739,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         new_df = new_df.select(*null_replacement_columns)
         return new_df
 
-    @operation(Operation.FROM)
+    @operation(Operation.SELECT)
     def replace(
         self,
         to_replace: t.Union[bool, int, float, str, t.List, t.Dict],

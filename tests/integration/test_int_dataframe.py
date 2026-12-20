@@ -1813,6 +1813,49 @@ def test_replace_na_func_basic(
     compare_frames(df, dfs, compare_schema=False)
 
 
+@pytest.mark.parametrize(
+    "change_values",
+    [
+        pytest.param(lambda df: df.fillna(100), id="fillna"),
+        pytest.param(lambda df: df.replace(37, 100), id="replace"),
+    ],
+)
+@pytest.mark.parametrize(
+    "next_operation",
+    [
+        pytest.param(lambda df, f: df.select("the_age"), id="select"),
+        pytest.param(lambda df, f: df.where(f.col("the_age") == f.lit(100)), id="where"),
+        pytest.param(
+            lambda df, f: df.groupBy("the_age").agg(f.count("employee_id").alias("employees")),
+            id="groupBy",
+        ),
+        pytest.param(
+            lambda df, f: df.withColumn("next_age", f.col("the_age") + 1), id="withColumn"
+        ),
+        pytest.param(lambda df, f: df.fillna(1).replace(27, 28), id="fillna-replace"),
+    ],
+)
+def test_fillna_and_replace_followed_by_operation(
+    pyspark_employee: PySparkDataFrame,
+    get_df: t.Callable[[str], BaseDataFrame],
+    compare_frames: t.Callable,
+    change_values: t.Callable,
+    next_operation: t.Callable,
+):
+    employee = get_df("employee")
+    df = pyspark_employee.select(
+        F.col("employee_id"), F.when(F.col("age") < F.lit(50), F.col("age")).alias("the_age")
+    )
+    dfs = employee.select(
+        SF.col("employee_id"), SF.when(SF.col("age") < SF.lit(50), SF.col("age")).alias("the_age")
+    )
+
+    df = next_operation(change_values(df), F)
+    dfs = next_operation(change_values(dfs), SF)
+
+    compare_frames(df, dfs, sort=True, compare_schema=False)
+
+
 def test_with_column(
     pyspark_employee: PySparkDataFrame,
     get_df: t.Callable[[str], BaseDataFrame],
