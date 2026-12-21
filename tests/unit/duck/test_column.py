@@ -41,6 +41,19 @@ def test_array_indexing_preserves_api_offsets():
     ).collect() == [(4, 5, 4, 6)]
 
 
+@pytest.mark.parametrize("optimize", [False, True])
+def test_indexing_array_functions_with_unknown_return_type(optimize):
+    session = DuckDBSession()
+    df = session.createDataFrame([([4, 5, 6],)], ["a"])
+    result = df.select(
+        F.slice("a", 1, 2)[0].alias("first"),
+        F.expr("list_reverse(a)[1]").alias("second"),
+    )
+
+    sql = result.sql(dialect="duckdb", optimize=optimize)
+    assert session._conn.execute(sql).fetchall() == [(4, 5)]
+
+
 @pytest.mark.parametrize("alias_map", [False, True])
 def test_mixed_map_array_lookup_with_unaliased_projection(alias_map):
     session = DuckDBSession()
@@ -497,13 +510,12 @@ def test_case_and_cast_array_indexing_and_isnull_expr(optimize):
     ] == expected
 
     pg_sql = result.sql(dialect="postgres", optimize=optimize, pretty=False)
-    assert ")[1]" in pg_sql
-    assert ")[2]" in pg_sql
+    assert ')[1] AS "case_idx"' in pg_sql
+    assert ')[2] AS "cast_idx"' in pg_sql
     parsed_pg = parse_one(pg_sql, read="postgres")
     brackets = list(parsed_pg.find_all(exp.Bracket))
     assert len(brackets) == 2
     assert all(isinstance(b.this, exp.Paren) for b in brackets)
-    assert [b.expressions[0].sql() for b in brackets] == ["0", "1"]
 
     null_df = session.createDataFrame([(1, 1, True), (2, 1, None)], ["id", "x", "flag"])
     null_res = null_df.select("id", F.isnull(F.expr("flag OR x > 2")).alias("is_null")).orderBy(

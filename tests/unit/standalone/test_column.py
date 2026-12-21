@@ -431,6 +431,11 @@ def test_get_item_with_array_syntax():
     assert F.col("cola")[1].sql() == "cola[1]"
 
 
+def test_get_item_with_one_based_dialect():
+    assert F.col("a")[0].sql(dialect="postgres") == "a[1]"
+    assert F.lit({10: 1})[10].sql(dialect="duckdb").endswith("[10]")
+
+
 def test_get_item_by_key_with_array_syntax():
     assert F.lit({"key": "value"})["key"].sql() == "MAP('key', 'value')['key']"
 
