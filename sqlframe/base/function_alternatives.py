@@ -565,59 +565,62 @@ def hash_from_farm_fingerprint(*cols: ColumnOrName) -> Column:
 SPARK_XXHASH64_UDF_NAME = "SQLFRAME_SPARK_XXHASH64"
 
 
-def xxhash64_from_udf(*cols: ColumnOrName) -> Column:
-    """Spark-compatible ``xxhash64`` via a Python UDF registered on the DuckDB connection.
+def xxhash64_to_udf(node: expression.Expr) -> expression.Expr:
+    """Lower a ``XXHASH64(...)`` call to the Spark-compatible DuckDB UDF; keep other nodes.
+
+    ``xxhash64`` stays a dialect-neutral ``XXHASH64`` call in the expression tree, so DataFrame
+    API, ``F.expr`` and ``session.sql`` produce the same expression and non-DuckDB SQL output
+    remains valid. ``DuckDBSession._to_sql`` applies this transform when generating DuckDB SQL.
 
     DuckDB Python UDFs are neither variadic nor type-generic, so every argument is passed as
     ``ROW(typeof(col), CAST(col AS VARCHAR))`` in one list, which DuckDB casts to the UDF's
     ``STRUCT(t VARCHAR, v VARCHAR)[]`` parameter. The UDF uses the type name to rebuild the bytes
-    Spark hashes for the value (see ``sqlframe.base.util.spark_xxhash64``). The rows are unnamed
-    so that the default output name is derived from the first column, as for other functions.
+    Spark hashes for the value (see ``sqlframe.base.util.spark_xxhash64``).
 
     TIMESTAMP WITH TIME ZONE values are converted to UTC before the cast: DuckDB renders the
     offset in the session time zone and truncates offsets with seconds (e.g. local mean time
     before 1900), so the text would not identify the instant exactly. ``TRY_CAST`` keeps the
     branch bindable for columns of other types.
-
-    Wildcard arguments (``"*"``, ``"alias.*"``) are resolved against the DataFrame schema when the
-    DataFrame normalizes the expression (see ``BaseDataFrame._expand_star_functions``).
     """
-    col_func = get_func_from_session("col")
-    array = get_func_from_session("array")
-    lit = get_func_from_session("lit")
-    typeof = get_func_from_session("typeof")
-    when = get_func_from_session("when")
+    if not (isinstance(node, expression.Anonymous) and node.name.upper() == "XXHASH64"):
+        return node
 
-    columns = [col_func(c) for c in cols]
-    if any(
-        column.column_expression.is_star
-        or any(node.meta.get("expand_star_function") for node in column.expression.walk())
-        for column in columns
-    ):
-        # Nested placeholders are deferred too: the typed rows below reference each argument
-        # several times, and a placeholder cannot be replaced in all of them afterwards.
-        deferred = Column.invoke_anonymous_function(None, SPARK_XXHASH64_UDF_NAME, *columns)
-        deferred.expression.meta["expand_star_function"] = xxhash64_from_udf
-        return deferred
-
-    def _as_text(column: Column) -> Column:
-        utc = Column(
-            expression.AtTimeZone(
-                this=expression.TryCast(
-                    this=column.column_expression, to=expression.DataType.build("TIMESTAMPTZ")
-                ),
-                zone=expression.Literal.string("UTC"),
-            )
+    arguments = [argument.transform(xxhash64_to_udf) for argument in node.expressions]
+    if any(argument.is_star for argument in arguments):
+        raise ValueError(
+            "xxhash64 with a wildcard argument is only supported via the DataFrame API on DuckDB"
         )
-        return when(
-            typeof(column) == lit("TIMESTAMP WITH TIME ZONE"), utc.cast("string")
-        ).otherwise(column.cast("string"))
+
+    def _typeof(argument: expression.Expr) -> expression.Expr:
+        return expression.Anonymous(this="TYPEOF", expressions=[argument.copy()])
+
+    def _as_text(argument: expression.Expr) -> expression.Expr:
+        utc = expression.AtTimeZone(
+            this=expression.TryCast(
+                this=argument.copy(), to=expression.DataType.build("TIMESTAMPTZ")
+            ),
+            zone=expression.Literal.string("UTC"),
+        )
+        return (
+            expression.Case()
+            .when(
+                expression.EQ(
+                    this=_typeof(argument),
+                    expression=expression.Literal.string("TIMESTAMP WITH TIME ZONE"),
+                ),
+                expression.cast(utc, "VARCHAR"),
+                copy=False,
+            )
+            .else_(expression.cast(argument.copy(), "VARCHAR"), copy=False)
+        )
 
     items = [
-        Column.invoke_anonymous_function(typeof(col_func(c)), "ROW", _as_text(col_func(c)))
-        for c in cols
+        expression.Anonymous(this="ROW", expressions=[_typeof(argument), _as_text(argument)])
+        for argument in arguments
     ]
-    return Column.invoke_anonymous_function(array(*items), SPARK_XXHASH64_UDF_NAME)
+    return expression.Anonymous(
+        this=SPARK_XXHASH64_UDF_NAME, expressions=[expression.Array(expressions=items)]
+    )
 
 
 def date_diff_with_subtraction(end: ColumnOrName, start: ColumnOrName) -> Column:

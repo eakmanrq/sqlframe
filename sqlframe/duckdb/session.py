@@ -5,8 +5,9 @@ from functools import cached_property
 
 from sqlglot import exp, parse_one
 from sqlglot.dialects import DuckDB
+from sqlglot.dialects.dialect import Dialect
 
-from sqlframe.base.function_alternatives import SPARK_XXHASH64_UDF_NAME
+from sqlframe.base.function_alternatives import SPARK_XXHASH64_UDF_NAME, xxhash64_to_udf
 from sqlframe.base.session import _BaseSession
 from sqlframe.base.util import soundex, spark_xxhash64
 from sqlframe.duckdb.catalog import DuckDBCatalog
@@ -130,7 +131,14 @@ class DuckDBSession(
 
         duckdb_v2 = tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0)
         dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
-        kwargs.setdefault("dialect", dialect)
+        if kwargs.get("dialect") is None:
+            kwargs["dialect"] = dialect
+        if isinstance(Dialect.get_or_raise(kwargs["dialect"]), DuckDB):
+            # Lower dialect-neutral calls to their DuckDB implementation only for DuckDB SQL,
+            # so that the expression tree and SQL for other dialects stay portable.
+            if isinstance(sql, str):
+                sql = parse_one(sql, dialect=self.input_dialect)
+            sql = sql.transform(xxhash64_to_udf)
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.

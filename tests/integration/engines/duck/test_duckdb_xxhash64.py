@@ -121,6 +121,22 @@ def test_xxhash64_timestamp_with_time_zone_is_independent_of_session_time_zone(
     assert df.select(F.xxhash64("c")).collect()[0][0] == 7477591773727259658
 
 
+@pytest.mark.parametrize(("sql_value", "expected"), SPARK_REFERENCE)
+def test_xxhash64_sql_matches_spark(duckdb_session: DuckDBSession, sql_value, expected):
+    _duckdb_table(duckdb_session, f"SELECT {sql_value} AS c")
+
+    assert duckdb_session.sql("SELECT xxhash64(c) FROM xxhash64_input").collect()[0][0] == expected
+
+
+def test_xxhash64_expr_timestamp_with_time_zone_is_independent_of_session_time_zone(
+    duckdb_session: DuckDBSession,
+):
+    duckdb_session.conf.set("spark.sql.session.timeZone", "America/St_Johns")
+    df = _duckdb_table(duckdb_session, "SELECT TIMESTAMPTZ '2024-01-02 03:04:05.123456+00' AS c")
+
+    assert df.select(F.expr("xxhash64(c)")).collect()[0][0] == 7477591773727259658
+
+
 def test_xxhash64_enum(duckdb_session: DuckDBSession):
     duckdb_session._conn.execute("CREATE TYPE sqlframe_mood AS ENUM ('happy', 'sad')")
     df = _duckdb_table(duckdb_session, "SELECT 'happy'::sqlframe_mood AS c, 'happy' AS s")

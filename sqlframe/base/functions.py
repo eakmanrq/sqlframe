@@ -1666,12 +1666,14 @@ def xxhash64(*cols: ColumnOrName) -> Column:
     |ABC|DEF|3233247871021311208|
     +---+---+-------------------+
     """
-    from sqlframe.base.function_alternatives import xxhash64_from_udf
-
     session = _get_session()
 
-    if session._is_duckdb:
-        return xxhash64_from_udf(*cols)
+    if session._is_duckdb and any(Column.ensure_col(c).column_expression.is_star for c in cols):
+        # DuckDB lowers XXHASH64 to a UDF that needs explicit arguments; the DataFrame expands
+        # the wildcard against its schema (see ``BaseDataFrame._expand_star_functions``).
+        deferred = Column.invoke_anonymous_function(None, "XXHASH64", *cols)
+        deferred.expression.meta["expand_star_function"] = xxhash64
+        return deferred
 
     args = cols[1:] if len(cols) > 1 else []
     return Column.invoke_anonymous_function(cols[0], "XXHASH64", *args)

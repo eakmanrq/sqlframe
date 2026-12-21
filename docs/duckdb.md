@@ -175,6 +175,10 @@ df.select(F.xxhash64("id", "name").alias("key"))
 ```
 
 Wildcards such as `F.xxhash64("*")` are expanded to the DataFrame's columns, as in Spark.
+`xxhash64` in SQL strings (`session.sql(...)`, `F.expr(...)`) uses the same implementation.
+Wildcard arguments are supported only through `F.xxhash64(...)`, not in SQL strings.
+With the default Spark output dialect, `df.sql()` keeps the portable `XXHASH64(...)` call;
+DuckDB SQL generation, including `df.sql(dialect="duckdb")`, lowers it to the UDF.
 
 The values match Spark for `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`,
 `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`,

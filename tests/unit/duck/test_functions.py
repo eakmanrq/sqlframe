@@ -1,8 +1,9 @@
 import math
 
 import pytest
-from sqlglot import exp
+from sqlglot import exp, parse_one
 
+from sqlframe.base.function_alternatives import SPARK_XXHASH64_UDF_NAME
 from sqlframe.duckdb import DuckDBSession, Window
 from sqlframe.duckdb import functions as F
 
@@ -169,9 +170,75 @@ def test_xxhash64_wildcard_inside_enclosing_expressions(session):
 
 @pytest.mark.parametrize("cols", [["cola"], ["cola", "colb"]])
 def test_xxhash64_uses_spark_compatible_udf(session, cols):
-    expression = F.xxhash64(*cols)
+    df = session.createDataFrame([("ABC", "DEF")], ["cola", "colb"])
+    result = df.select(F.xxhash64(*cols))
 
-    sql = expression.column_expression.sql(dialect="duckdb")
-    assert sql.startswith("SQLFRAME_SPARK_XXHASH64([")
-    assert sql.count("ROW(TYPEOF(") == len(cols)
-    assert expression.expression.alias == f"xxhash64__{cols[0]}__"
+    duckdb_sql = result.sql(dialect="duckdb", optimize=False, pretty=False)
+    assert f"{SPARK_XXHASH64_UDF_NAME}(" in duckdb_sql
+    assert "XXHASH64(" not in duckdb_sql.replace(SPARK_XXHASH64_UDF_NAME, "")
+    assert result.columns == [f"xxhash64__{cols[0]}__"]
+
+
+@pytest.mark.parametrize("cols", [["cola"], ["cola", "colb"]])
+def test_xxhash64_output_sql_stays_dialect_neutral(session, cols):
+    df = session.createDataFrame([("ABC", "DEF")], ["cola", "colb"])
+
+    spark_sql = df.select(F.xxhash64(*cols)).sql(optimize=False, pretty=False)
+
+    arguments = ", ".join(f"`{c}`" for c in cols)
+    assert f"XXHASH64({arguments})" in spark_sql
+    assert SPARK_XXHASH64_UDF_NAME not in spark_sql
+    assert "TYPEOF" not in spark_sql
+
+
+def test_xxhash64_wildcard_output_sql_stays_dialect_neutral(session):
+    df = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"])
+
+    result = df.select(F.xxhash64("*"))
+    spark_sql = result.sql(optimize=False, pretty=False)
+
+    assert "XXHASH64(`c1`, `c2`)" in spark_sql
+    assert SPARK_XXHASH64_UDF_NAME not in spark_sql
+    result.sql(dialect="duckdb", optimize=False)
+    assert result.sql(optimize=False, pretty=False) == spark_sql
+
+
+def test_xxhash64_from_sql_expression(session):
+    df = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"])
+    df.createOrReplaceTempView("xxhash64_input")
+
+    expr_row = df.select(
+        F.expr("xxhash64(c1)").alias("one"), F.expr("XXHash64(c1, c2)").alias("two")
+    ).collect()[0]
+    sql_row = session.sql(
+        "SELECT xxhash64(c1) AS one, xxhash64(c1, c2) AS two FROM xxhash64_input"
+    ).collect()[0]
+
+    assert tuple(expr_row) == tuple(sql_row) == (4105715581806190027, 3233247871021311208)
+
+
+@pytest.mark.parametrize("wildcard", ["*", "input.*"])
+def test_xxhash64_sql_wildcard_is_rejected(session, wildcard):
+    df = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"])
+    df.createOrReplaceTempView("xxhash64_input")
+
+    with pytest.raises(ValueError, match="wildcard argument"):
+        session.sql(f"SELECT xxhash64({wildcard}) FROM xxhash64_input AS input").collect()
+
+
+@pytest.mark.parametrize("wildcard", ["*", "input.*"])
+def test_xxhash64_expr_wildcard_is_rejected(session, wildcard):
+    df = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"]).alias("input")
+
+    with pytest.raises(ValueError, match="wildcard argument"):
+        df.select(F.expr(f"xxhash64({wildcard})")).collect()
+
+
+@pytest.mark.parametrize("as_string", [False, True])
+def test_xxhash64_explicit_none_dialect_uses_duckdb(session, as_string):
+    sql = "SELECT xxhash64('ABC') AS h"
+    expression = sql if as_string else parse_one(sql, dialect="spark")
+
+    generated_sql = session._to_sql(expression, dialect=None)
+
+    assert session._conn.execute(generated_sql).fetchone() == (4105715581806190027,)
