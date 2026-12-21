@@ -12,8 +12,10 @@ from sqlglot import expressions as exp
 from sqlglot.expressions import paren
 from sqlglot.helper import flatten, is_iterable
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.schema import MappingSchema
 
 from sqlframe.base.exceptions import UnsupportedOperationError
+from sqlframe.base.transforms import ContainerTypeAnnotator
 from sqlframe.base.types import DataType
 from sqlframe.base.util import get_func_from_session, quote_preserving_alias_or_name
 
@@ -376,7 +378,13 @@ class Column:
         from sqlframe.base.session import _BaseSession
 
         sql_kwargs: t.Dict[str, t.Any] = {"dialect": _BaseSession().input_dialect, **kwargs}
-        return self.expression.sql(**sql_kwargs)
+        expression = self.expression
+        dialect = Dialect.get_or_raise(sql_kwargs["dialect"])
+        if dialect.INDEX_OFFSET and expression.find(exp.Bracket):
+            expression = ContainerTypeAnnotator(
+                schema=MappingSchema(), overwrite_types=False
+            ).annotate(expression.copy())
+        return expression.sql(**sql_kwargs)
 
     def alias(self, name: str, *names: str) -> Column:
         from sqlframe.base.session import _BaseSession

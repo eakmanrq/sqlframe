@@ -35,6 +35,18 @@ class NoCachePersistSupportMixin(BaseDataFrame, t.Generic[SESSION, WRITER, NA, S
         logger.warning("This engine does not support persist. Ignoring persist() call.")
         return self
 
+    def checkpoint(self, eager: bool = True) -> Self:
+        logger.warning("This engine does not support checkpoint. Ignoring checkpoint() call.")
+        return self
+
+    def localCheckpoint(
+        self, eager: bool = True, storageLevel: t.Optional["StorageLevel"] = None
+    ) -> Self:
+        logger.warning(
+            "This engine does not support localCheckpoint. Ignoring localCheckpoint() call."
+        )
+        return self
+
 
 class TypedColumnsFromTempViewMixin(
     BaseDataFrame, t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]

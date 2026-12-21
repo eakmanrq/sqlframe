@@ -135,7 +135,8 @@ the two styles, even for different tables, is unsupported.
 
 Write statements passed to `spark.sql()` remain unsupported. File readers and writers,
 catalog listing APIs, UDF registration, and table mutation or merge APIs are
-also unsupported. `cache()` and `persist()` are unsupported for this engine.
+also unsupported. `cache()`, `persist()`, `checkpoint()`, and `localCheckpoint()`
+are ignored with a warning and return the DataFrame unchanged.
 `array_sort()` supports its default ascending order; a custom comparator is
 unsupported.
 For left, right, and full outer joins, SQLFrame adds `join_use_nulls=1` to the
