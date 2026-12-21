@@ -44,6 +44,7 @@ from sqlframe.base.functions import bitwise_not as bitwise_not
 from sqlframe.base.functions import bitwiseNOT as bitwiseNOT
 from sqlframe.base.functions import bool_and as bool_and
 from sqlframe.base.functions import bool_or as bool_or
+from sqlframe.base.functions import broadcast as broadcast
 from sqlframe.base.functions import btrim as btrim
 from sqlframe.base.functions import call_function as call_function
 from sqlframe.base.functions import cbrt as cbrt
@@ -153,6 +154,7 @@ from sqlframe.base.functions import lower as lower
 from sqlframe.base.functions import lpad as lpad
 from sqlframe.base.functions import ltrim as ltrim
 from sqlframe.base.functions import make_date as make_date
+from sqlframe.base.functions import make_timestamp as make_timestamp
 from sqlframe.base.functions import map_entries as map_entries
 from sqlframe.base.functions import map_from_arrays as map_from_arrays
 from sqlframe.base.functions import map_from_entries as map_from_entries

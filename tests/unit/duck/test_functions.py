@@ -95,6 +95,18 @@ def test_percentile_matches_spark_continuous_interpolation(session):
     assert math.isclose(result.z, 7.6)
 
 
+def test_broadcast_is_noop(session):
+    left = session.createDataFrame([(1, "a"), (2, "b")], ["id", "l"])
+    right = session.createDataFrame([(1, "x")], ["id", "r"])
+
+    df = left.join(F.broadcast(right), "id")
+
+    # broadcast() adds a regular join hint; sqlglot's DuckDB generator drops it
+    # (QUERY_HINTS = False), so DuckDB never receives it.
+    assert "BROADCAST" not in df.sql(dialect="duckdb").upper()
+    assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
+
+
 def test_monotonically_increasing_id(session):
     df = session.range(5).withColumn("mid", F.monotonically_increasing_id())
 

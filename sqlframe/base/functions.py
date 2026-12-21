@@ -147,7 +147,7 @@ def desc(col: ColumnOrName):
     return Column.ensure_col(col).desc()
 
 
-@meta(unsupported_engines="*")
+@meta(unsupported_engines=["bigquery", "clickhouse", "postgres", "redshift", "snowflake"])
 def broadcast(df: DF) -> DF:
     return df.hint("broadcast")
 
@@ -4444,7 +4444,7 @@ def make_dt_interval(
     return Column.invoke_anonymous_function(_days, "make_dt_interval", _hours, _mins, _secs)
 
 
-@meta(unsupported_engines=["duckdb", "postgres"])
+@meta(unsupported_engines=["postgres"])
 def make_timestamp(
     years: ColumnOrName,
     months: ColumnOrName,
