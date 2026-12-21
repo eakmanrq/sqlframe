@@ -8,7 +8,7 @@ vectors come from the xxHash specification.
 import duckdb
 import pytest
 
-from sqlframe.base.util import xxh64
+from sqlframe.base.util import spark_xxhash64, xxh64
 from sqlframe.duckdb import DuckDBSession
 from sqlframe.duckdb import functions as F
 
@@ -146,12 +146,32 @@ def test_xxhash64_enum(duckdb_session: DuckDBSession):
     assert result[0][0] == result[0][1] == 3044319753066043397
 
 
-@pytest.mark.parametrize("sql_value", ["[1, 2]", "{'x': 1}", "MAP {'a': 1}", "1::UINTEGER"])
+@pytest.mark.parametrize(
+    "sql_value",
+    [
+        "[1, 2]",
+        "{'x': 1}",
+        "MAP {'a': 1}",
+        "1::UINTEGER",
+        "['happy']::ENUM('happy', 'sad')[]",
+    ],
+)
 def test_xxhash64_unsupported_type(duckdb_session: DuckDBSession, sql_value):
     df = _duckdb_table(duckdb_session, f"SELECT {sql_value} AS c")
 
     with pytest.raises(duckdb.InvalidInputException, match="xxhash64 cannot hash values of type"):
         df.select(F.xxhash64("c")).collect()
+
+
+def test_spark_xxhash64_rejects_fixed_size_enum_array(duckdb_session: DuckDBSession):
+    # Not reachable via the DataFrame API: sqlglot cannot parse the catalog type of ENUM arrays.
+    type_name, value = duckdb_session._conn.execute(
+        "SELECT typeof(c), CAST(c AS VARCHAR) FROM (SELECT ['happy']::ENUM('happy', 'sad')[1] AS c)"
+    ).fetchone()
+
+    assert type_name.startswith("ENUM(") and type_name.endswith("[1]")
+    with pytest.raises(TypeError, match="xxhash64 cannot hash values of type"):
+        spark_xxhash64([{"t": type_name, "v": value}])
 
 
 @pytest.mark.parametrize("time_zone", ["UTC", "Europe/Amsterdam", "Asia/Kolkata"])

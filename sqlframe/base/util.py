@@ -463,7 +463,8 @@ def _spark_hash_bytes(type_name: str, value: str) -> bytes:
         return struct.pack("<i", _spark_float_bits(value))
     if type_name == "DOUBLE":
         return struct.pack("<q", _spark_double_bits(value))
-    if type_name == "VARCHAR" or type_name.startswith("ENUM("):
+    # Enum lists/arrays (ENUM(...)[] / ENUM(...)[N]) also start with "ENUM(".
+    if type_name == "VARCHAR" or (type_name.startswith("ENUM(") and type_name.endswith(")")):
         return value.encode("utf-8")
     if type_name == "BLOB":
         # DuckDB writes non-printable bytes and backslashes as \xNN escapes.
