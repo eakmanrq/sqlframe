@@ -174,6 +174,8 @@ between Spark and DuckDB:
 df.select(F.xxhash64("id", "name").alias("key"))
 ```
 
+Wildcards such as `F.xxhash64("*")` are expanded to the DataFrame's columns, as in Spark.
+
 The values match Spark for `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`,
 `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`,
 `VARCHAR` (including `ENUM`) and `BLOB` columns. Arrays, structs, maps and types without

@@ -106,6 +106,67 @@ def test_broadcast_is_noop(session):
     assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
 
 
+@pytest.mark.parametrize("wildcard", ["*", "input.*"])
+@pytest.mark.parametrize("method", ["select", "withColumn"])
+def test_xxhash64_expands_wildcard(session, wildcard, method):
+    df = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"]).alias("input")
+    hash_column = F.xxhash64(wildcard)
+
+    if method == "select":
+        result = df.select(hash_column.alias("h"))
+    else:
+        result = df.withColumn("h", hash_column)
+
+    assert result.collect()[0]["h"] == 3233247871021311208
+
+
+def test_xxhash64_wildcard_preserves_argument_order(session):
+    df = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"])
+
+    row = df.select(
+        F.xxhash64("c2", "*", "c1").alias("wildcard"),
+        F.xxhash64("c2", "c1", "c2", "c1").alias("explicit"),
+    ).collect()[0]
+
+    assert row["wildcard"] == row["explicit"]
+
+
+def test_xxhash64_wildcard_uses_projected_schema(session):
+    df = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"]).select("c2", "c1")
+
+    row = df.select(
+        F.xxhash64("*").alias("wildcard"), F.xxhash64("c2", "c1").alias("explicit")
+    ).collect()[0]
+
+    assert row["wildcard"] == row["explicit"]
+
+
+def test_xxhash64_wildcard_column_is_reusable_across_schemas(session):
+    hash_column = F.xxhash64("*").alias("h")
+    df_two = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"])
+    df_three = session.createDataFrame([("ABC", "DEF", "GHI")], ["c1", "c2", "c3"])
+
+    assert df_two.select(hash_column).collect()[0]["h"] == 3233247871021311208
+    assert (
+        df_three.select(hash_column).collect()[0]["h"]
+        == df_three.select(F.xxhash64("c1", "c2", "c3").alias("h")).collect()[0]["h"]
+    )
+
+
+def test_xxhash64_wildcard_inside_enclosing_expressions(session):
+    df = session.createDataFrame([("ABC", "DEF")], ["c1", "c2"])
+
+    row = df.select(
+        (F.xxhash64("*") + 1).alias("arithmetic"),
+        (F.xxhash64("c1", "c2") + 1).alias("arithmetic_explicit"),
+        F.xxhash64(F.xxhash64("*")).alias("nested"),
+        F.xxhash64(F.xxhash64("c1", "c2")).alias("nested_explicit"),
+    ).collect()[0]
+
+    assert row["arithmetic"] == row["arithmetic_explicit"]
+    assert row["nested"] == row["nested_explicit"]
+
+
 @pytest.mark.parametrize("cols", [["cola"], ["cola", "colb"]])
 def test_xxhash64_uses_spark_compatible_udf(session, cols):
     expression = F.xxhash64(*cols)

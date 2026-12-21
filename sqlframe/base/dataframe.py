@@ -536,6 +536,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             cols,
             remove_identifier_if_possible=remove_identifier_if_possible,
         )
+        cols = self._expand_star_functions(cols)
         if not skip_star_expansion:
             cols = list(flatten([self._expand_star(col) for col in cols]))
         self._resolve_ambiguous_columns(cols)
@@ -547,6 +548,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
         col = Column.ensure_col(col)
         normalize(self.session, self.expression, [col])
+        col = self._expand_star_functions_in_col(col)
         self._resolve_ambiguous_columns(col)
         return col
 
@@ -775,6 +777,39 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         expression_select_pair = (type(self.output_expression_container), main_select)
         select_expressions.append(expression_select_pair)  # type: ignore
         return select_expressions
+
+    def _expand_star_functions(self, cols: t.List[Column]) -> t.List[Column]:
+        """Resolve functions whose wildcard arguments must be expanded against this schema.
+
+        A function that cannot be built from ``*`` returns a placeholder node carrying
+        ``meta["expand_star_function"]``; it is rebuilt here by calling that function with the
+        expanded arguments.
+        """
+        return [self._expand_star_functions_in_col(col) for col in cols]
+
+    def _expand_star_functions_in_col(self, col: Column) -> Column:
+        from sqlframe.base.column import Column
+
+        if not any(node.meta.get("expand_star_function") for node in col.expression.walk()):
+            return col
+        # Copy so that a column reused on DataFrames with different schemas keeps its wildcard.
+        expression = col.expression.copy()
+        # Resolve innermost functions first, preserving enclosing aliases/expressions.
+        for node in reversed(list(expression.walk())):
+            function = node.meta.get("expand_star_function")
+            if function is None:
+                continue
+            arguments = [
+                expanded
+                for argument in node.expressions
+                for expanded in self._expand_star(Column(argument))
+            ]
+            resolved = function(*arguments).column_expression
+            if node is expression:
+                expression = resolved
+            else:
+                node.replace(resolved)
+        return Column(expression)
 
     def _expand_star(self, col: Column) -> t.List[Column]:
         from sqlframe.base.column import Column

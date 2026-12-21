@@ -578,12 +578,27 @@ def xxhash64_from_udf(*cols: ColumnOrName) -> Column:
     offset in the session time zone and truncates offsets with seconds (e.g. local mean time
     before 1900), so the text would not identify the instant exactly. ``TRY_CAST`` keeps the
     branch bindable for columns of other types.
+
+    Wildcard arguments (``"*"``, ``"alias.*"``) are resolved against the DataFrame schema when the
+    DataFrame normalizes the expression (see ``BaseDataFrame._expand_star_functions``).
     """
     col_func = get_func_from_session("col")
     array = get_func_from_session("array")
     lit = get_func_from_session("lit")
     typeof = get_func_from_session("typeof")
     when = get_func_from_session("when")
+
+    columns = [col_func(c) for c in cols]
+    if any(
+        column.column_expression.is_star
+        or any(node.meta.get("expand_star_function") for node in column.expression.walk())
+        for column in columns
+    ):
+        # Nested placeholders are deferred too: the typed rows below reference each argument
+        # several times, and a placeholder cannot be replaced in all of them afterwards.
+        deferred = Column.invoke_anonymous_function(None, SPARK_XXHASH64_UDF_NAME, *columns)
+        deferred.expression.meta["expand_star_function"] = xxhash64_from_udf
+        return deferred
 
     def _as_text(column: Column) -> Column:
         utc = Column(
