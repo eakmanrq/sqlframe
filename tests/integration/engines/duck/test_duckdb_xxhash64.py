@@ -11,6 +11,7 @@ import pytest
 from sqlframe.base.util import spark_xxhash64, xxh64
 from sqlframe.duckdb import DuckDBSession
 from sqlframe.duckdb import functions as F
+from sqlframe.standalone import StandaloneSession
 
 pytest_plugins = ["tests.integration.fixtures"]
 pytestmark = [pytest.mark.duckdb, pytest.mark.local]
@@ -78,6 +79,28 @@ def test_xxhash64_matches_spark(duckdb_session: DuckDBSession, sql_value, expect
     df = _duckdb_table(duckdb_session, f"SELECT {sql_value} AS c")
 
     assert df.select(F.xxhash64("c")).collect()[0][0] == expected
+
+
+def test_xxhash64_registers_when_soundex_already_exists():
+    with duckdb.connect() as conn:
+        conn.create_function("SOUNDEX", lambda value: "existing", return_type="VARCHAR")
+
+        session = DuckDBSession(conn=conn)
+        df = session.createDataFrame([("ABC",)], ["c"])
+
+        assert conn.execute("SELECT SOUNDEX('Robert')").fetchone() == ("existing",)
+        assert df.select(F.xxhash64("c")).collect()[0][0] == 4105715581806190027
+
+
+def test_xxhash64_registers_when_connection_is_reused():
+    with duckdb.connect() as conn:
+        DuckDBSession(conn=conn)
+        StandaloneSession()  # replaces the singleton, so the next session registers UDFs again
+
+        session = DuckDBSession(conn=conn)
+        df = session.createDataFrame([("ABC",)], ["c"])
+
+        assert df.select(F.xxhash64("c")).collect()[0][0] == 4105715581806190027
 
 
 def test_xxhash64_multiple_columns(duckdb_session: DuckDBSession):

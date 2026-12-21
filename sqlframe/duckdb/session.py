@@ -77,7 +77,7 @@ class DuckDBSession(
         **kwargs,
     ):
         import duckdb
-        from duckdb import InvalidInputException
+        from duckdb import CatalogException, InvalidInputException
 
         if eager_validation is not None and not isinstance(eager_validation, bool):
             raise ValueError("sqlframe.eager_validation must be a boolean")
@@ -91,18 +91,24 @@ class DuckDBSession(
 
         if not hasattr(self, "_conn"):
             conn = conn or duckdb.connect()
-            try:
-                self._udf_conn = conn.cursor()
-                self._udf_conn.create_function("SOUNDEX", lambda x: soundex(x), return_type=VARCHAR)
-                self._udf_conn.create_function(
-                    SPARK_XXHASH64_UDF_NAME,
-                    spark_xxhash64,
-                    parameters=["STRUCT(t VARCHAR, v VARCHAR)[]"],
-                    return_type="BIGINT",
-                    null_handling="special",
-                )
-            except (ImportError, InvalidInputException):
-                pass
+            self._udf_conn = conn.cursor()
+
+            def register_udf(name: str, function: t.Callable, **options: t.Any) -> None:
+                # Registered independently: a supplied connection may already define a UDF (e.g.
+                # from an earlier session), in which case the existing definition is kept.
+                try:
+                    self._udf_conn.create_function(name, function, **options)
+                except (ImportError, InvalidInputException, CatalogException):
+                    pass
+
+            register_udf("SOUNDEX", lambda x: soundex(x), return_type=VARCHAR)
+            register_udf(
+                SPARK_XXHASH64_UDF_NAME,
+                spark_xxhash64,
+                parameters=["STRUCT(t VARCHAR, v VARCHAR)[]"],
+                return_type="BIGINT",
+                null_handling="special",
+            )
 
             super().__init__(conn, *args, **kwargs)
             self._last_result = None
