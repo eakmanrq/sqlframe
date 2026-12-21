@@ -303,7 +303,7 @@ See something that you would like to see supported? [Open an issue](https://gith
 * [mode](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.mode.html)
 * [monotonically_increasing_id](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.monotonically_increasing_id.html)
     * IDs are consecutive and start at 0 (`ROW_NUMBER() OVER () - 1`)
-    * IDs follow the current row order, which is not guaranteed after `groupBy` or `join`
+    * The function is non-deterministic: no stable row-to-ID mapping or correspondence with an `orderBy` sort order is guaranteed
     * Cannot be used directly in `filter`/`where` or inside aggregates; add it with `withColumn` first
 * [month](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.month.html)
 * [monthname](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.monthname.html)
