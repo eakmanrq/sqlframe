@@ -204,6 +204,12 @@ class ContainerTypeAnnotator(TypeAnnotator):
             value_type = seq_get(container_type.expressions, 1)
             self._set_type(expression, value_type.copy() if value_type else None)
             return expression
+        # SQLGlot 30.41 stopped shifting integer subscripts on unknown containers.
+        # Preserve the array fallback for functions whose return type isn't known.
+        if expression.this.is_type(exp.DataType.Type.UNKNOWN) and expression.expressions[0].is_type(
+            *exp.DataType.INTEGER_TYPES
+        ):
+            self._set_type(expression.this, exp.DataType.Type.ARRAY)
         super()._annotate_bracket(expression)
         if expression.type and expression.type.parent is not None:
             self._set_type(expression, expression.type.copy())
