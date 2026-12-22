@@ -529,13 +529,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     ) -> t.List[Column]:
         from sqlframe.base.normalize import normalize
 
-        cols = self._ensure_list_of_columns(cols)
+        cols = [self._copy_if_star_function(col) for col in self._ensure_list_of_columns(cols)]
         normalize(
             self.session,
             expression or self.expression,
             cols,
             remove_identifier_if_possible=remove_identifier_if_possible,
         )
+        cols = [self._bind_staged_columns(col) for col in cols]
         cols = self._expand_star_functions(cols)
         if not skip_star_expansion:
             cols = list(flatten([self._expand_star(col) for col in cols]))
@@ -546,10 +547,24 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         from sqlframe.base.column import Column
         from sqlframe.base.normalize import normalize
 
-        col = Column.ensure_col(col)
+        col = self._copy_if_star_function(Column.ensure_col(col))
         normalize(self.session, self.expression, [col])
+        col = self._bind_staged_columns(col)
         col = self._expand_star_functions_in_col(col)
         self._resolve_ambiguous_columns(col)
+        return col
+
+    @staticmethod
+    def _copy_if_star_function(col: Column) -> Column:
+        """Copy a column with a deferred wildcard function before normalize mutates it.
+
+        normalize rewrites qualifiers in place: ``F.xxhash64("t.*")`` reused on another
+        DataFrame aliased ``t`` would otherwise refer to the first DataFrame's CTE. Other
+        columns are left as they are, because join column resolution currently relies on
+        repeated normalization of the same object.
+        """
+        if any(node.meta.get("expand_star_function") for node in col.expression.walk()):
+            return col.copy()
         return col
 
     def _convert_leaf_to_cte(
@@ -778,6 +793,104 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         select_expressions.append(expression_select_pair)  # type: ignore
         return select_expressions
 
+    def _bind_staged_columns(self, col: Column) -> Column:
+        """Resolve named references against the staged slots, which only carry internal names.
+
+        Only unqualified references or references to the stage itself are rebound; ambiguous
+        duplicate names are left for the engine to reject, as Spark does.
+        """
+        if not self.expression.meta.get("star_function_staged"):
+            return col
+        stage_name = self.expression.expressions[0].unalias().table
+        projections: t.Dict[str, t.List[exp.Expr]] = {}
+        for item in self.expression.expressions:
+            projections.setdefault(item.alias_or_name, []).append(item.unalias())
+
+        def bind(node: exp.Expr) -> exp.Expr:
+            if isinstance(node, exp.Column) and not node.is_star and node.table in ("", stage_name):
+                matches = projections.get(node.name, [])
+                if len(matches) == 1:
+                    return matches[0].copy()
+            return node
+
+        col.expression = col.expression.transform(bind, copy=False)
+        return col
+
+    def _prepare_operation(
+        self, op: Operation, args: t.Tuple[t.Any, ...], kwargs: t.Dict[str, t.Any]
+    ) -> Self:
+        """Prepare operation inputs before the decorator introduces a CTE boundary."""
+        if op == Operation.SELECT:
+            return self._stage_star_function_input((args, kwargs))
+        return self
+
+    def _stage_star_function_input(self, values: object) -> Self:
+        """Keep duplicate projection names addressable by position for a function wildcard.
+
+        The CTE that ``operation`` wraps around a previous SELECT exposes its columns by name,
+        so ``F.xxhash64("*")`` over ``x, x`` would hash the first ``x`` twice. Instead, the
+        projection is wrapped with unique internal column names and re-exposed under its
+        display names. Only DuckDB needs this (other engines expand ``*`` natively), and only
+        when the wrap would happen and names are duplicated.
+        """
+        from sqlframe.base.column import Column
+
+        def needs_stage(value: object) -> bool:
+            if isinstance(value, Column):
+                return any(
+                    node.meta.get("expand_star_function")
+                    and any(isinstance(argument, exp.Star) for argument in node.expressions)
+                    for node in value.expression.walk()
+                )
+            if isinstance(value, dict):
+                return any(needs_stage(item) for item in value.values())
+            if isinstance(value, (list, tuple)):
+                return any(needs_stage(item) for item in value)
+            return False
+
+        names = [item.alias_or_name for item in self.expression.expressions]
+        if (
+            not self.session._is_duckdb
+            or self.last_op < Operation.SELECT
+            or self.expression.meta.get("star_function_staged")
+            or len(names) == len(set(names))
+            or not needs_stage(values)
+        ):
+            return self
+        projection = self.expression.copy()
+        if any(item.is_star for item in projection.expressions):
+            projection = qualify(
+                projection,
+                dialect=self.session.input_dialect,
+                schema=self.session.catalog._schema,
+                validate_qualify_columns=False,
+            )
+        reserved = {item.alias_or_name for item in projection.expressions}
+        aliases = []
+        for index in range(len(projection.expressions)):
+            alias = f"__sqlframe_star_{index}"
+            while alias in reserved:
+                alias += "_"
+            reserved.add(alias)
+            aliases.append(exp.to_identifier(alias))
+        cte, name = self._create_cte_from_expression(projection, self.branch_id, self.sequence_id)
+        cte.args["alias"].set("columns", aliases)
+        expression = self._add_ctes_to_expression(exp.Select(), projection.ctes + [cte]).from_(
+            name, copy=False
+        )
+        expression.set(
+            "expressions",
+            [
+                exp.alias_(
+                    exp.column(alias.name, name),
+                    quote_preserving_alias_or_name(item),
+                )
+                for alias, item in zip(aliases, projection.expressions)
+            ],
+        )
+        expression.meta["star_function_staged"] = True
+        return self.copy(expression=expression, last_op=Operation.NO_OP)
+
     def _expand_star_functions(self, cols: t.List[Column]) -> t.List[Column]:
         """Resolve functions whose wildcard arguments must be expanded against this schema.
 
@@ -802,7 +915,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             arguments = [
                 expanded
                 for argument in node.expressions
-                for expanded in self._expand_star(Column(argument))
+                for expanded in (
+                    self._projection_slots()
+                    if isinstance(argument, exp.Star)
+                    else self._expand_star(Column(argument))
+                )
             ]
             resolved = function(*arguments).column_expression
             if node is expression:
@@ -811,10 +928,28 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 node.replace(resolved)
         return Column(expression)
 
+    def _projection_slots(self) -> t.List[Column]:
+        """Return the visible projection by position, for a function wildcard argument.
+
+        After a join or staging the projection values themselves are hashed: expanding to
+        names would resolve duplicates (``id, id``) to the first table and lose the
+        ``COALESCE`` key of a full join on column names.
+        """
+        from sqlframe.base.column import Column
+
+        items = self.expression.expressions
+        if (
+            self.expression.meta.get("star_function_staged") or self.expression.args.get("joins")
+        ) and not any(item.is_star for item in items):
+            return [Column(item.unalias().copy()) for item in items]
+        return self._expand_star(Column(exp.Star()))
+
     def _expand_star(self, col: Column) -> t.List[Column]:
         from sqlframe.base.column import Column
 
         if isinstance(col.column_expression, exp.Star):
+            if self.expression.meta.get("star_function_staged"):
+                return [Column(item.copy()) for item in self.expression.expressions]
             return self._get_outer_select_columns(self.expression)
         elif (
             isinstance(col.column_expression, exp.Column)
@@ -1209,6 +1344,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         expression = _copy_sharing_ctes(self.expression).select(
             *[x.expression for x in columns], copy=False, **kwargs
         )
+        expression.meta.pop("star_function_staged", None)
         return self.copy(expression=expression, **kwargs)
 
     @operation(Operation.NO_OP)
@@ -2003,7 +2139,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             self._ensure_and_normalize_col(k): (self._ensure_and_normalize_col(v), k)
             for k, v in colsMap[0].items()
         }
-        existing_cols = self._get_outer_select_columns(self.expression)
+        if self.expression.meta.get("star_function_staged"):
+            from sqlframe.base.column import Column
+
+            existing_cols = [Column(item.copy()) for item in self.expression.expressions]
+        else:
+            existing_cols = self._get_outer_select_columns(self.expression)
         existing_col_names = [x.alias_or_name for x in existing_cols]
         select_columns = existing_cols
         for col, (col_value, display_name) in col_map.items():

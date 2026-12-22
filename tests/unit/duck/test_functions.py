@@ -1,5 +1,6 @@
 import math
 
+import duckdb
 import pytest
 from sqlglot import exp, parse_one
 
@@ -242,3 +243,146 @@ def test_xxhash64_explicit_none_dialect_uses_duckdb(session, as_string):
     generated_sql = session._to_sql(expression, dialect=None)
 
     assert session._conn.execute(generated_sql).fetchone() == (4105715581806190027,)
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("method", ["select", "withColumn"])
+def test_xxhash64_duplicate_projection_slots(session, optimize, method):
+    df = session.createDataFrame([("ABC", "DEF")], ["a", "b"]).select(
+        F.col("a").alias("x"), F.col("b").alias("x")
+    )
+    result = (
+        df.select(F.xxhash64("*").alias("h"))
+        if method == "select"
+        else df.withColumn("h", F.xxhash64("*"))
+    )
+
+    expected = (
+        [(3233247871021311208,)] if method == "select" else [("ABC", "DEF", 3233247871021311208)]
+    )
+    assert [tuple(row) for row in result.collect()] == expected
+    assert (
+        session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall()
+        == expected
+    )
+    assert result.columns == (["h"] if method == "select" else ["x", "x", "h"])
+    assert [tuple(row) for row in df.collect()] == [("ABC", "DEF")]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_xxhash64_full_join_hashes_coalesced_key(session, optimize):
+    left = session.createDataFrame([(1,), (3,)], ["id"])
+    right = session.createDataFrame([(2,), (3,)], ["id"])
+    df = left.join(right, "id", "full")
+    # Spark: xxhash64(1L), xxhash64(2L), xxhash64(3L); the right-only key must not hash NULL.
+    expected = {-7001672635703045582, -3341702809300393011, 3188756510806108107}
+
+    with_hash = df.withColumn("h", F.xxhash64("*"))
+    assert {row["h"] for row in with_hash.collect()} == expected
+    sql = with_hash.sql(dialect="duckdb", optimize=optimize)
+    assert {row[-1] for row in session._conn.execute(sql).fetchall()} == expected
+
+    # Side-qualified columns keep their own values next to the wildcard hash.
+    qualified = df.select(left.id, right.id, F.xxhash64("*").alias("h"))
+    assert {tuple(row) for row in qualified.collect()} == {
+        (1, None, -7001672635703045582),
+        (None, 2, -3341702809300393011),
+        (3, 3, 3188756510806108107),
+    }
+
+
+def test_xxhash64_expression_join_keeps_qualified_columns(session):
+    left = session.createDataFrame([(1, "a")], ["id", "v"])
+    right = session.createDataFrame([(1, "b")], ["id", "v"])
+    df = left.join(right, left.id == right.id)
+
+    # Spark hashes all four join slots: (1, 'a', 1, 'b').
+    assert [tuple(row) for row in df.select(left.v, right.v, F.xxhash64("*")).collect()] == [
+        ("a", "b", 7491435799198739297)
+    ]
+
+
+@pytest.mark.parametrize("method", ["select", "withColumn"])
+def test_xxhash64_qualified_wildcard_reuse_does_not_mutate_column(session, method):
+    hash_column = F.xxhash64("t.*").alias("h")
+    original = hash_column.expression.copy()
+    for data, names, expected in [
+        ([("ABC",)], ["a"], 4105715581806190027),
+        ([("ABC", "DEF")], ["b", "c"], 3233247871021311208),
+    ]:
+        df = session.createDataFrame(data, names).alias("t")
+        result = df.select(hash_column) if method == "select" else df.withColumn("h", hash_column)
+        assert result.collect()[0]["h"] == expected
+        assert hash_column.expression == original
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_xxhash64_repeated_wildcard_uses_updated_projection(session, optimize):
+    df = session.createDataFrame([("ABC", "DEF")], ["a", "b"]).select(
+        F.col("a").alias("x"), F.col("b").alias("x")
+    )
+    result = df.withColumn("h", F.xxhash64("*")).select(F.xxhash64("*").alias("next_hash"))
+
+    # Spark: xxhash64('ABC', 'DEF', 3233247871021311208L)
+    assert session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        (-5512648656670390159,)
+    ]
+
+
+def test_optimized_xxhash64_preserves_inferred_double(session):
+    df = session.createDataFrame([(3.25,)], ["x"]).select(F.xxhash64("x"))
+    expected = -8073554725560254556  # Spark: xxhash64(3.25D); the DECIMAL hash differs
+
+    assert df.collect()[0][0] == expected
+    assert session._conn.execute(df.sql(dialect="duckdb")).fetchone()[0] == expected
+    # Portable Spark SQL (default output dialect) must keep the DOUBLE type as well.
+    assert session.sql(df.sql()).collect()[0][0] == expected
+
+
+@pytest.mark.parametrize(
+    "call, expected",
+    [
+        ("custom.xxhash64(1)", 101),
+        ("custom.xxhash64(xxhash64(CAST(1 AS INT)))", -6698625589789238899),
+        ("xxhash64(1).x", None),
+    ],
+)
+def test_lowering_skips_only_schema_qualified_calls(session, call, expected):
+    session._conn.execute("CREATE SCHEMA custom")
+    session._conn.execute("CREATE MACRO custom.xxhash64(x) AS x + 100")
+    lowered = parse_one(session._to_sql(parse_one(f"SELECT {call}", dialect="spark")), "duckdb")
+
+    qualified = [dot.expression.name.lower() for dot in lowered.find_all(exp.Dot)]
+    lowered_calls = [
+        function
+        for function in lowered.find_all(exp.Anonymous)
+        if function.name.upper() == SPARK_XXHASH64_UDF_NAME
+    ]
+    assert len(lowered_calls) == call.count("xxhash64") - call.count("custom.")
+    if call.startswith("custom."):
+        assert qualified == ["xxhash64"]
+        assert session.sql(f"SELECT {call}").collect()[0][0] == expected
+        assert (
+            session.createDataFrame([(1,)], ["x"]).select(F.expr(call)).collect()[0][0] == expected
+        )
+
+
+@pytest.mark.parametrize("registered_name", ["xxhash64", "XxHaSh64"])
+def test_registered_xxhash64_overrides_builtin_for_all_entry_points(session, registered_name):
+    session.udf.register(registered_name, lambda value: 123, "BIGINT")
+
+    df = session.createDataFrame([(1,)], ["x"])
+    for expression in [F.xxhash64("x"), F.expr("xxhash64(x)"), F.expr("XXHASH64(x)")]:
+        selected = df.select(expression)
+        assert SPARK_XXHASH64_UDF_NAME not in selected.sql(dialect="duckdb")
+        assert selected.collect()[0][0] == 123
+    assert session.sql("SELECT xxhash64(1)").collect()[0][0] == 123
+    assert session.sql("SELECT XXHASH64(1)").collect()[0][0] == 123
+    assert session.sql("SELECT xxhash64(xxhash64(1))").collect()[0][0] == 123
+
+
+def test_failed_registration_does_not_override_builtin(session):
+    with pytest.raises((duckdb.InvalidInputException, duckdb.CatalogException)):
+        session.udf.register("XXHASH64", lambda value: 123, "NOT_A_TYPE")
+
+    assert session.sql("SELECT xxhash64(CAST(1 AS INT))").collect()[0][0] == -6698625589789238999

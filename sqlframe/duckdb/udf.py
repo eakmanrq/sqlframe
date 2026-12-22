@@ -23,4 +23,6 @@ class DuckDBUDFRegistration(_BaseUDFRegistration["DuckDBSession"]):
         if isinstance(returnType, DataType):
             returnType = spark_to_sqlglot(returnType).sql(dialect="duckdb")
         self.sparkSession._conn.create_function(name, f, return_type=returnType)
+        # Record only successful registrations; DuckDB resolves function names case-insensitively.
+        self.sparkSession._registered_udf_names.add(name.casefold())
         return f  # type: ignore[return-value]

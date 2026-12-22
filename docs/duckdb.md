@@ -179,6 +179,15 @@ Wildcards such as `F.xxhash64("*")` are expanded to the DataFrame's columns, as 
 Wildcard arguments are supported only through `F.xxhash64(...)`, not in SQL strings.
 With the default Spark output dialect, `df.sql()` keeps the portable `XXHASH64(...)` call;
 DuckDB SQL generation, including `df.sql(dialect="duckdb")`, lowers it to the UDF.
+Only unqualified built-in calls are lowered; schema-qualified functions and an
+`xxhash64` function registered through `session.udf.register` keep their own implementation.
+Optimized SQL retains type-sensitive casts because changing a value's type can change its hash.
+
+In `select`/`withColumn`, an unqualified `F.xxhash64("*")` hashes the visible columns in
+order, including duplicate column names and the coalesced key of a full join on column
+names. Elsewhere (`where`, `orderBy`, `agg`) and for qualified wildcards such as
+`F.xxhash64("t.*")`, columns are resolved by name, so duplicate names are not
+distinguished. Give those columns unique names, or hash them in a `select` first.
 
 The values match Spark for `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`,
 `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`,

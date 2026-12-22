@@ -89,6 +89,8 @@ def operation(
         def wrapper(self: DF, *args, **kwargs) -> T:
             from sqlframe.base.dataframe import BaseDataFrame
 
+            if isinstance(self, BaseDataFrame):
+                self = self._prepare_operation(op, args, kwargs)
             if self.last_op == Operation.INIT:
                 self = self._convert_leaf_to_cte()
                 self.last_op = Operation.NO_OP

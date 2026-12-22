@@ -565,6 +565,19 @@ def hash_from_farm_fingerprint(*cols: ColumnOrName) -> Column:
 SPARK_XXHASH64_UDF_NAME = "SQLFRAME_SPARK_XXHASH64"
 
 
+def is_unqualified_xxhash64(node: expression.Expr) -> bool:
+    """Identify the built-in hash call without matching schema-qualified functions.
+
+    ``custom.xxhash64(...)`` parses as the right-hand side of a ``Dot``; field access on the
+    result (``xxhash64(...).field``) keeps the call on the left-hand side and is still built-in.
+    """
+    return (
+        isinstance(node, expression.Anonymous)
+        and node.name.upper() == "XXHASH64"
+        and not (isinstance(node.parent, expression.Dot) and node.arg_key == "expression")
+    )
+
+
 def xxhash64_to_udf(node: expression.Expr) -> expression.Expr:
     """Lower a ``XXHASH64(...)`` call to the Spark-compatible DuckDB UDF; keep other nodes.
 
@@ -582,7 +595,7 @@ def xxhash64_to_udf(node: expression.Expr) -> expression.Expr:
     before 1900), so the text would not identify the instant exactly. ``TRY_CAST`` keeps the
     branch bindable for columns of other types.
     """
-    if not (isinstance(node, expression.Anonymous) and node.name.upper() == "XXHASH64"):
+    if not is_unqualified_xxhash64(node):
         return node
 
     arguments = [argument.transform(xxhash64_to_udf) for argument in node.expressions]

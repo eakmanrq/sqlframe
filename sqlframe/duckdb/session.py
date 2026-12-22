@@ -6,8 +6,13 @@ from functools import cached_property
 from sqlglot import exp, parse_one
 from sqlglot.dialects import DuckDB
 from sqlglot.dialects.dialect import Dialect
+from sqlglot.optimizer.canonicalize import canonicalize
 
-from sqlframe.base.function_alternatives import SPARK_XXHASH64_UDF_NAME, xxhash64_to_udf
+from sqlframe.base.function_alternatives import (
+    SPARK_XXHASH64_UDF_NAME,
+    is_unqualified_xxhash64,
+    xxhash64_to_udf,
+)
 from sqlframe.base.session import _BaseSession
 from sqlframe.base.util import soundex, spark_xxhash64
 from sqlframe.duckdb.catalog import DuckDBCatalog
@@ -90,6 +95,7 @@ class DuckDBSession(
             from duckdb.typing import VARCHAR
 
         if not hasattr(self, "_conn"):
+            self._registered_udf_names: t.Set[str] = set()
             conn = conn or duckdb.connect()
             self._udf_conn = conn.cursor()
 
@@ -132,6 +138,19 @@ class DuckDBSession(
     def _execute(self, sql: str) -> None:
         self._last_result = self._cur.execute(sql)
 
+    def _get_optimizer_rules(self, expression: exp.Expr) -> t.List[t.Callable[..., exp.Expr]]:
+        excluded_rules = set()
+        if "xxhash64" not in self._registered_udf_names and any(
+            is_unqualified_xxhash64(node) for node in expression.walk()
+        ):
+            # Canonicalization removes casts considered redundant by SQLGlot's inferred types.
+            # DuckDB can infer a decimal for a literal typed DOUBLE by Spark, changing hash bytes.
+            # Keep the types intact, including portable Spark SQL output.
+            excluded_rules.add(canonicalize)
+        return [
+            rule for rule in super()._get_optimizer_rules(expression) if rule not in excluded_rules
+        ]
+
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
         import duckdb
 
@@ -139,7 +158,10 @@ class DuckDBSession(
         dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
         if kwargs.get("dialect") is None:
             kwargs["dialect"] = dialect
-        if isinstance(Dialect.get_or_raise(kwargs["dialect"]), DuckDB):
+        if (
+            isinstance(Dialect.get_or_raise(kwargs["dialect"]), DuckDB)
+            and "xxhash64" not in self._registered_udf_names
+        ):
             # Lower dialect-neutral calls to their DuckDB implementation only for DuckDB SQL,
             # so that the expression tree and SQL for other dialects stay portable.
             if isinstance(sql, str):
