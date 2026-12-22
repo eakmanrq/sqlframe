@@ -26,6 +26,7 @@ from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
+from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
@@ -821,6 +822,17 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     for alias, display_name in zip(column.expression.aliases, display_names)
                 )
 
+    def _update_display_name_mapping_for_select(self, cols: t.Sequence[ColumnOrName]) -> None:
+        # Star columns are expanded later and carry no user display name.
+        user_cols = [
+            col
+            for col in cols
+            if "*" not in (col if isinstance(col, str) else col.alias_or_name)  # type: ignore
+        ]
+        self._update_display_name_mapping(
+            self._ensure_and_normalize_cols(user_cols, skip_star_expansion=True), user_cols
+        )
+
     def _set_display_names(self, select_expression: exp.Select) -> None:
         for index, column in enumerate(select_expression.expressions):
             if isinstance(column, exp.Aliases):
@@ -1135,6 +1147,114 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 if cte:
                     ambiguous_col.set("table", exp.to_identifier(cte.alias_or_name))
 
+    def _select_generators_before_windows(
+        self, cols: t.Sequence[ColumnOrName], **kwargs
+    ) -> t.Optional[Self]:
+        """Split a DuckDB projection that mixes generators (explode/posexplode) and window functions.
+
+        DuckDB evaluates window functions before UNNEST expands the rows when both share a
+        projection, so e.g. `monotonically_increasing_id()` assigns the same value to every row
+        produced from one input row. Spark evaluates the window over the expanded rows. To match
+        Spark, the generators are evaluated in an inner select and the remaining columns, including
+        window functions, in an outer select over the expanded rows. Windows inside a generator
+        are evaluated before the expansion in Spark as well, so they stay in the inner select and
+        do not trigger a split on their own. Generators depending on same-select scalar aliases are
+        rejected because they need an additional evaluation stage.
+
+        Returns None if no split is needed.
+        """
+        from sqlframe.base.column import Column
+
+        generator_types = (exp.Explode, exp.Posexplode)
+        expressions = [Column.ensure_col(col).expression for col in cols]
+        if not any(expr.find(*generator_types) for expr in expressions) or not any(
+            expr.find(exp.Window) for expr in expressions if not expr.find(*generator_types)
+        ):
+            return None
+
+        # Expand stars against the original input, before introducing any helper columns.
+        columns = self._ensure_and_normalize_cols(cols)
+        if "skip_update_display_name_mapping" not in kwargs:
+            self._update_display_name_mapping_for_select(cols)
+        input_columns = self._ensure_and_normalize_cols([Column(exp.Star())])
+        input_names = {col.expression.alias_or_name for col in input_columns}
+        scalar_aliases = {
+            col.expression.alias_or_name
+            for col in columns
+            if isinstance(col.expression, exp.Alias) and not col.expression.find(*generator_types)
+        }
+        occupied_names = {
+            identifier.name.lower()
+            for expression in [self.expression, *[col.expression for col in columns]]
+            for identifier in expression.find_all(exp.Identifier)
+        }
+
+        next_index = 0
+
+        def temporary_name() -> str:
+            nonlocal next_index
+            while True:
+                name = f"__sqlframe_generator_{next_index}"
+                next_index += 1
+                if name.lower() not in occupied_names:
+                    occupied_names.add(name.lower())
+                    return name
+
+        inner_columns: t.List[Column] = []
+        generated_columns: t.Dict[str, str] = {}
+        outer_columns: t.List[Column] = []
+        for col in columns:
+            if not col.expression.find(*generator_types):
+                outer_columns.append(col.copy())
+                continue
+            if any(
+                not ref.table and ref.name in scalar_aliases - input_names
+                for ref in col.expression.find_all(exp.Column)
+            ):
+                raise UnsupportedOperationError(
+                    "SQLFrame's DuckDB implementation does not support a generator referencing "
+                    "a same-select scalar alias alongside a window function. Add the scalar "
+                    "column with withColumn first."
+                )
+            if isinstance(col.expression, exp.Aliases):
+                names = [alias.name for alias in col.expression.aliases]
+                generator_expression = col.expression.this.copy()
+            else:
+                names = [col.expression.alias_or_name]
+                generator_expression = col.expression.unalias().copy()
+            temp_names = [temporary_name() for _ in names]
+            inner_columns.append(Column(generator_expression).alias(*temp_names))
+            for name, temp_name in zip(names, temp_names):
+                generated_columns[name] = temp_name
+                outer_columns.append(Column(exp.column(temp_name)).alias(name))
+
+        # Transport input references individually: an inner star would lose the identities of
+        # equally named columns from different join inputs at the CTE boundary.
+        input_references: t.Dict[exp.Column, str] = {}
+        for col in outer_columns:
+            if isinstance(col.expression, (exp.Column, exp.Cast)) and col.expression.alias_or_name:
+                col.expression = exp.alias_(col.expression, col.expression.alias_or_name)
+            for ref in list(col.expression.find_all(exp.Column)):
+                if ref.name in generated_columns and not ref.table and ref.name not in input_names:
+                    replacement = generated_columns[ref.name]
+                elif ref.name in generated_columns.values() or (
+                    not ref.table and ref.name in scalar_aliases - input_names
+                ):
+                    continue
+                else:
+                    key = ref.copy()
+                    if key not in input_references:
+                        input_references[key] = temporary_name()
+                        inner_columns.append(Column(key.copy()).alias(input_references[key]))
+                    replacement = input_references[key]
+                ref.replace(exp.column(replacement))
+
+        inner_df = self.select.__wrapped__(  # type: ignore
+            self, *inner_columns, skip_update_display_name_mapping=True
+        )._convert_leaf_to_cte()
+        kwargs["skip_update_display_name_mapping"] = True
+        return inner_df.select.__wrapped__(inner_df, *outer_columns, **kwargs)  # type: ignore
+
     @operation(Operation.SELECT)
     def select(self, *cols, **kwargs) -> Self:
         from sqlframe.base.column import Column
@@ -1151,18 +1271,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 else col
                 for col in cols
             ]
+            split_df = self._select_generators_before_windows(cols, **kwargs)
+            if split_df is not None:
+                return split_df
         columns = self._ensure_and_normalize_cols(cols)
         if "skip_update_display_name_mapping" not in kwargs:
-            unexpanded_columns = self._ensure_and_normalize_cols(cols, skip_star_expansion=True)
-            user_cols = list(cols)
-            star_columns = []
-            for index, user_col in enumerate(cols):
-                if "*" in (user_col if isinstance(user_col, str) else user_col.alias_or_name):
-                    star_columns.append(index)
-            for index in star_columns:
-                unexpanded_columns.pop(index)
-                user_cols.pop(index)
-            self._update_display_name_mapping(unexpanded_columns, user_cols)
+            self._update_display_name_mapping_for_select(cols)
         kwargs["append"] = kwargs.get("append", False)
         # If an expression is `CAST(x AS DATETYPE)` then we want to alias so that `x` is the result column name
         columns = [

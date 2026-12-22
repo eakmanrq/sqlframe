@@ -756,16 +756,17 @@ def monotonically_increasing_id() -> Column:
     Notes
     -----
     The function is non-deterministic because its result depends on the physical layout of
-    the data.
+    the data: no stable row-to-ID mapping or correspondence with an ``orderBy`` sort order is
+    guaranteed.
 
     The generated values are engine specific. On Spark the current implementation puts the
     partition ID in the upper 31 bits and the record number within each partition in the lower
     33 bits, assuming fewer than 1 billion partitions with fewer than 8 billion records each.
     On DuckDB the values are computed as ``ROW_NUMBER() OVER () - 1`` and are therefore
-    consecutive and start at 0. The function is non-deterministic: no stable row-to-ID mapping
-    or correspondence with an ``orderBy`` sort order is guaranteed. DuckDB does not allow window
-    functions in ``WHERE`` clauses or inside aggregates, so add the column with ``withColumn``
-    first and filter or aggregate on the resulting column afterwards.
+    consecutive and start at 0. DuckDB does not allow window functions in ``WHERE`` clauses or
+    inside aggregates, so add the column with ``withColumn`` first and filter or aggregate on the
+    resulting column afterwards. See the DuckDB ``select`` notes for combining it with
+    ``explode``/``posexplode``.
 
     Examples
     --------

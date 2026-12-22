@@ -147,3 +147,79 @@ def test_monotonically_increasing_id_not_allowed_in_filter(session):
         duckdb.BinderException, match="WHERE clause cannot contain window functions"
     ):
         df.collect()
+
+
+@pytest.mark.parametrize(
+    "build, columns",
+    [
+        pytest.param(
+            lambda df, arr, mid: df.select("id", F.explode(arr).alias("item"), mid.alias("mid")),
+            ["id", "item", "mid"],
+            id="select",
+        ),
+        pytest.param(
+            lambda df, arr, mid: df.select(
+                "id", F.explode(arr).alias("item"), (mid + F.lit(0)).alias("mid")
+            ),
+            ["id", "item", "mid"],
+            id="nested_expression",
+        ),
+        pytest.param(
+            lambda df, arr, mid: df.withColumns({"item": F.explode(arr), "mid": mid}),
+            ["id", "item", "mid"],
+            id="with_columns",
+        ),
+        pytest.param(
+            lambda df, arr, mid: df.select(F.posexplode(arr).alias("Pos", "Val"), mid.alias("mid")),
+            ["Pos", "Val", "mid"],
+            id="posexplode",
+        ),
+    ],
+)
+def test_monotonically_increasing_id_unique_with_explode(session, build, columns):
+    df = build(session.range(2), F.array(F.lit(1), F.lit(2)), F.monotonically_increasing_id())
+
+    assert df.columns == columns
+    ids = [row["mid"] for row in df.collect()]
+    # Every exploded row gets its own ID, as in Spark
+    assert len(ids) == 4
+    assert len(set(ids)) == 4
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda s: s.range(3).agg(F.lit(1).alias("x")), id="no_aggregate_function"),
+        pytest.param(
+            lambda s: s.range(2).agg(F.monotonically_increasing_id().alias("m")),
+            id="monotonically_increasing_id",
+        ),
+        pytest.param(
+            lambda s: s.createDataFrame([], "id bigint").agg(
+                F.monotonically_increasing_id().alias("m")
+            ),
+            id="empty_input",
+        ),
+        pytest.param(
+            lambda s: s.range(2).agg(
+                F.monotonically_increasing_id().alias("m"), F.max("id").alias("mx")
+            ),
+            id="with_aggregate_function",
+        ),
+    ],
+)
+def test_global_agg_returns_one_row(session, build):
+    # Spark returns exactly one row for a global aggregation, even without an aggregate function
+    assert len(build(session).collect()) == 1
+
+
+def test_monotonically_increasing_id_in_grouped_agg(session):
+    df = (
+        session.range(4)
+        .groupBy((F.col("id") % 2).alias("g"))
+        .agg(F.monotonically_increasing_id().alias("m"))
+    )
+
+    rows = df.collect()
+    assert sorted(row["g"] for row in rows) == [0, 1]
+    assert sorted(row["m"] for row in rows) == [0, 1]

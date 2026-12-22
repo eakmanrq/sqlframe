@@ -106,6 +106,7 @@ See something that you would like to see supported? [Open an issue](https://gith
 * [replace](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.replace.html)
 * [schema](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.schema.html)
 * [select](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.select.html)
+    * When generators (`explode`/`posexplode`) and window functions share a `select`, a generator cannot reference a scalar alias defined in that same `select`; add the scalar column with `withColumn` first
 * [show](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.show.html)
     * Vertical Argument is not Supported
 * [sort](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.sort.html)
@@ -302,9 +303,8 @@ See something that you would like to see supported? [Open an issue](https://gith
 * [minute](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.minute.html)
 * [mode](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.mode.html)
 * [monotonically_increasing_id](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.monotonically_increasing_id.html)
-    * IDs are consecutive and start at 0 (`ROW_NUMBER() OVER () - 1`)
-    * The function is non-deterministic: no stable row-to-ID mapping or correspondence with an `orderBy` sort order is guaranteed
-    * Cannot be used directly in `filter`/`where` or inside aggregates; add it with `withColumn` first
+    * IDs are consecutive and start at 0, rather than using Spark's partition-dependent numbering; do not expect the same IDs as Spark for the same data
+    * Cannot be used directly in `filter`/`where` or as an argument to an aggregate function; add it with `withColumn` first, then filter or aggregate the resulting column
 * [month](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.month.html)
 * [monthname](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.monthname.html)
 * [months_between](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.months_between.html)
