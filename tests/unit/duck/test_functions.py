@@ -106,7 +106,15 @@ def test_broadcast_is_noop(session):
     assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
 
 
-@pytest.mark.parametrize("index", [2**31 - 1, 2**63 - 1, -(2**63)])
+@pytest.mark.parametrize(
+    "index",
+    [
+        2**31 - 1,
+        2**32 + 1,
+        2**63 - 1,
+        -(2**63),
+    ],
+)
 def test_get_extreme_indices_return_null(session, index):
     df = session.createDataFrame([(["a", "b", "c"], index)], ["data", "idx"])
 
@@ -127,3 +135,35 @@ def test_get_null_and_empty_inputs_return_null(session):
     result = df.select(F.get("data", "idx").alias("v")).collect()
 
     assert [tuple(row) for row in result] == [(None,)] * 4
+
+
+@pytest.mark.parametrize(
+    "index_type, array_type, index",
+    [
+        ("tinyint", "TINYINT", 2**7 - 1),
+        ("smallint", "SMALLINT", 2**15 - 1),
+    ],
+)
+def test_get_max_index_of_narrow_integer_type_does_not_overflow(
+    session, index_type, array_type, index
+):
+    df = session.createDataFrame(
+        [(list(range(index + 1)), index)],
+        f"data ARRAY<{array_type}>, idx {array_type}",
+    )
+
+    result = df.select(
+        F.get("data", F.lit(index).cast(index_type)).alias("literal_index"),
+        F.get("data", "idx").alias("column_index"),
+    ).collect()
+
+    assert [tuple(row) for row in result] == [(index, index)]
+
+
+def test_get_evaluates_index_expression_once(session):
+    df = session.createDataFrame([(["a", "b", "c"], i) for i in range(500)], ["data", "id"])
+    index = F.when(F.rand() < 0.5, -2).otherwise(0)
+    projected = df.select(F.get("data", index).alias("v"))
+
+    assert projected.sql(dialect="duckdb").upper().count("RANDOM()") == 1
+    assert {row.v for row in projected.collect()} <= {"a", None}

@@ -251,6 +251,7 @@ See something that you would like to see supported? [Open an issue](https://gith
 * [format_string](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.format_string.html)
 * [from_unixtime](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.from_unixtime.html)
 * [get](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.get.html)
+    * Out-of-bounds indices return NULL, including large BIGINT indices. Spark casts the index to INT, so an index such as `2**32 + 1` raises `CAST_OVERFLOW` in ANSI mode and, with ANSI mode off, wraps around and reads index 1.
 * [get_json_object](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.get_json_object.html)
     * Values are returned quoted while Spark strips the quotes
 * [greatest](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.greatest.html)

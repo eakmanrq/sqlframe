@@ -941,18 +941,28 @@ def slice_with_brackets(
 def get_with_list_extract(col: ColumnOrName, index: ColumnOrName) -> Column:
     """Spark ``get`` (0-based, NULL when out of bounds) via DuckDB's 1-based ``LIST_EXTRACT``.
 
-    DuckDB treats negative indices as "from the end"; Spark returns NULL, hence the CASE.
+    The index is referenced exactly once so non-deterministic index expressions are evaluated
+    once. It is widened to HUGEINT before adding one, so the maximum TINYINT/SMALLINT/INTEGER/
+    BIGINT values cannot overflow. TRY_CAST maps shifted indices outside the BIGINT range to
+    NULL. Negative indices are clamped to 0 because DuckDB would otherwise count them from
+    the end; LIST_EXTRACT returns NULL for 0 and for indices past the end.
     """
     col_func = get_func_from_session("col")
     lit = get_func_from_session("lit")
-    size = get_func_from_session("size")
-    when = get_func_from_session("when")
+    greatest = get_func_from_session("greatest")
 
     index_col = index if isinstance(index, Column) else col_func(index)
-    # Guard the addition itself so an out-of-bounds BIGINT index cannot overflow.
-    valid_index = (index_col >= lit(0)) & (index_col < size(col))
-    one_based_index = when(valid_index, index_col) + lit(1)
-    return Column.invoke_anonymous_function(col, "LIST_EXTRACT", one_based_index)
+    widened_index = Column(
+        expression.cast(
+            index_col.column_expression, expression.DataType.build("HUGEINT", dialect="duckdb")
+        )
+    ) + lit(1)
+    one_based_index = Column(
+        expression.TryCast(
+            this=widened_index.column_expression, to=expression.DataType.build("BIGINT")
+        )
+    )
+    return Column.invoke_anonymous_function(col, "LIST_EXTRACT", greatest(one_based_index, lit(0)))
 
 
 def arrays_overlap_as_plural(col1: ColumnOrName, col2: ColumnOrName) -> Column:
