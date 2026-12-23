@@ -782,6 +782,23 @@ def test_row_number(get_session_and_func, get_window):
     ]
 
 
+def test_row_number_null_order(get_session_and_func, get_window):
+    session, row_number = get_session_and_func("row_number")
+    df = session.createDataFrame([(1, 20), (2, None), (3, 10)], "id int, value int")
+    Window = get_window(session)
+
+    def row_numbers(*cols):
+        window = Window.orderBy(*cols)
+        rows = df.select("id", row_number().over(window).alias("rn")).collect()
+        return {row["id"]: row["rn"] for row in rows}
+
+    assert row_numbers("value") == {2: 1, 3: 2, 1: 3}
+    assert row_numbers(["value", "id"]) == {2: 1, 3: 2, 1: 3}
+    assert row_numbers(df.value) == {2: 1, 3: 2, 1: 3}
+    assert row_numbers(df.value.asc_nulls_last()) == {3: 1, 1: 2, 2: 3}
+    assert row_numbers(df.value.desc()) == {1: 1, 3: 2, 2: 3}
+
+
 def test_dense_rank(get_session_and_func, get_window):
     session, dense_rank = get_session_and_func("dense_rank")
     df = session.createDataFrame([1, 1, 2, 3, 3, 4], "int")
