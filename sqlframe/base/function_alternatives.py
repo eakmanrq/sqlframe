@@ -562,6 +562,80 @@ def hash_from_farm_fingerprint(*cols: ColumnOrName) -> Column:
     )
 
 
+SPARK_XXHASH64_UDF_NAME = "SQLFRAME_SPARK_XXHASH64"
+
+
+def is_unqualified_xxhash64(node: expression.Expr) -> bool:
+    """Identify the built-in hash call without matching schema-qualified functions.
+
+    ``custom.xxhash64(...)`` parses as the right-hand side of a ``Dot``; field access on the
+    result (``xxhash64(...).field``) keeps the call on the left-hand side and is still built-in.
+    """
+    return (
+        isinstance(node, expression.Anonymous)
+        and node.name.upper() == "XXHASH64"
+        and not (isinstance(node.parent, expression.Dot) and node.arg_key == "expression")
+    )
+
+
+def xxhash64_to_udf(node: expression.Expr) -> expression.Expr:
+    """Lower a ``XXHASH64(...)`` call to the Spark-compatible DuckDB UDF; keep other nodes.
+
+    ``xxhash64`` stays a dialect-neutral ``XXHASH64`` call in the expression tree, so DataFrame
+    API, ``F.expr`` and ``session.sql`` produce the same expression and non-DuckDB SQL output
+    remains valid. ``DuckDBSession._to_sql`` applies this transform when generating DuckDB SQL.
+
+    DuckDB Python UDFs are neither variadic nor type-generic, so every argument is passed as
+    ``ROW(typeof(col), CAST(col AS VARCHAR))`` in one list, which DuckDB casts to the UDF's
+    ``STRUCT(t VARCHAR, v VARCHAR)[]`` parameter. The UDF uses the type name to rebuild the bytes
+    Spark hashes for the value (see ``sqlframe.base.util.spark_xxhash64``).
+
+    TIMESTAMP WITH TIME ZONE values are converted to UTC before the cast: DuckDB renders the
+    offset in the session time zone and truncates offsets with seconds (e.g. local mean time
+    before 1900), so the text would not identify the instant exactly. ``TRY_CAST`` keeps the
+    branch bindable for columns of other types.
+    """
+    if not is_unqualified_xxhash64(node):
+        return node
+
+    arguments = [argument.transform(xxhash64_to_udf) for argument in node.expressions]
+    if any(argument.is_star for argument in arguments):
+        raise ValueError(
+            "xxhash64 with a wildcard argument is only supported via the DataFrame API on DuckDB"
+        )
+
+    def _typeof(argument: expression.Expr) -> expression.Expr:
+        return expression.Anonymous(this="TYPEOF", expressions=[argument.copy()])
+
+    def _as_text(argument: expression.Expr) -> expression.Expr:
+        utc = expression.AtTimeZone(
+            this=expression.TryCast(
+                this=argument.copy(), to=expression.DataType.build("TIMESTAMPTZ")
+            ),
+            zone=expression.Literal.string("UTC"),
+        )
+        return (
+            expression.Case()
+            .when(
+                expression.EQ(
+                    this=_typeof(argument),
+                    expression=expression.Literal.string("TIMESTAMP WITH TIME ZONE"),
+                ),
+                expression.cast(utc, "VARCHAR"),
+                copy=False,
+            )
+            .else_(expression.cast(argument.copy(), "VARCHAR"), copy=False)
+        )
+
+    items = [
+        expression.Anonymous(this="ROW", expressions=[_typeof(argument), _as_text(argument)])
+        for argument in arguments
+    ]
+    return expression.Anonymous(
+        this=SPARK_XXHASH64_UDF_NAME, expressions=[expression.Array(expressions=items)]
+    )
+
+
 def date_diff_with_subtraction(end: ColumnOrName, start: ColumnOrName) -> Column:
     col_func = get_func_from_session("col")
 

@@ -163,6 +163,41 @@ Python annotations. Update existing registrations that relied on inference to
 pass an explicit return type. SQLFrame scalar types and nested array, map, and
 struct types are converted to DuckDB types during registration.
 
+## Spark-compatible `xxhash64`
+
+DuckDB has no built-in equivalent of Spark's `xxhash64`, and DuckDB's own `hash` uses a
+different algorithm. SQLFrame therefore registers a Python UDF on the session's connection
+that reproduces Spark's results, so hash-based keys and partitioning stay identical
+between Spark and DuckDB:
+
+```python
+df.select(F.xxhash64("id", "name").alias("key"))
+```
+
+Wildcards such as `F.xxhash64("*")` are expanded to the DataFrame's columns, as in Spark.
+`xxhash64` in SQL strings (`session.sql(...)`, `F.expr(...)`) uses the same implementation.
+Wildcard arguments are supported only through `F.xxhash64(...)`, not in SQL strings.
+With the default Spark output dialect, `df.sql()` keeps the portable `XXHASH64(...)` call;
+DuckDB SQL generation, including `df.sql(dialect="duckdb")`, lowers it to the UDF.
+Only unqualified built-in calls are lowered; schema-qualified functions and an
+`xxhash64` function registered through `session.udf.register` keep their own implementation.
+Optimized SQL retains type-sensitive casts because changing a value's type can change its hash.
+
+In `select`/`withColumn`, an unqualified `F.xxhash64("*")` hashes the visible columns in
+order, including duplicate column names and the coalesced key of a full join on column
+names. Elsewhere (`where`, `orderBy`, `agg`) and for qualified wildcards such as
+`F.xxhash64("t.*")`, columns are resolved by name, so duplicate names are not
+distinguished. Give those columns unique names, or hash them in a `select` first.
+
+The values match Spark for `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`,
+`FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`,
+`VARCHAR` (including `ENUM`) and `BLOB` columns. Arrays, structs, maps and types without
+a Spark equivalent (for example unsigned integers or `UUID`) raise an error when the
+query runs. Note that Spark hashes `DECIMAL` values differently depending on their
+precision (up to 18 digits or more), so cast to the same `DECIMAL(p, s)` as in Spark
+when comparing results. The UDF runs row by row in Python and is noticeably slower than
+native DuckDB functions.
+
 ## Using DuckDB Unique Functions
 
 DuckDB may have a function that isn't represented within the PySpark API. 
