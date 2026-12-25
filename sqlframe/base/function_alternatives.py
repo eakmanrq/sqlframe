@@ -910,10 +910,16 @@ def slice_as_list_slice(
     x: ColumnOrName, start: t.Union[ColumnOrName, int], length: t.Union[ColumnOrName, int]
 ) -> Column:
     lit = get_func_from_session("lit")
+    when = get_func_from_session("when")
 
     start_col = start if isinstance(start, Column) else lit(start)
     length_col = length if isinstance(length, Column) else lit(length)
-    return Column.invoke_anonymous_function(x, "LIST_SLICE", start_col, start_col + length_col)
+    # LIST_SLICE includes its end. A negative start whose slice reaches the last
+    # element would get a non-negative end, which counts from the front, so it ends at -1.
+    end_col = when((start_col < lit(0)) & (start_col + length_col >= lit(0)), lit(-1)).otherwise(
+        start_col + length_col - lit(1)
+    )
+    return Column.invoke_anonymous_function(x, "LIST_SLICE", start_col, end_col)
 
 
 def slice_with_brackets(

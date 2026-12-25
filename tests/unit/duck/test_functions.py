@@ -104,3 +104,25 @@ def test_broadcast_is_noop(session):
     # (QUERY_HINTS = False), so DuckDB never receives it.
     assert "BROADCAST" not in df.sql(dialect="duckdb").upper()
     assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
+
+
+@pytest.mark.parametrize(
+    "start, length, expected",
+    [
+        (1, 1, [1]),
+        (2, 2, [2, 3]),
+        (3, 5, [3, 4]),
+        (-2, 2, [3, 4]),
+        (-3, 1, [2]),
+        (-1, 5, [4]),
+    ],
+)
+def test_slice_takes_length_elements(session, start, length, expected):
+    df = session.createDataFrame([([1, 2, 3, 4], start, length)], ["x", "start", "length"])
+
+    literal, column = df.select(
+        F.slice("x", start, length), F.slice("x", F.col("start"), F.col("length"))
+    ).collect()[0]
+
+    assert literal == expected
+    assert column == expected
