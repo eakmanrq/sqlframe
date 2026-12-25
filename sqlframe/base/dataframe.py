@@ -1147,7 +1147,45 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 if cte:
                     ambiguous_col.set("table", exp.to_identifier(cte.alias_or_name))
 
-    def _select_generators_before_windows(
+    @staticmethod
+    def _has_projection_node(expression: exp.Expr, types) -> bool:
+        # Subqueries have their own generators, aggregates, and windows.
+        return any(
+            isinstance(node, types)
+            for node in expression.walk(prune=lambda node: isinstance(node, exp.Query))
+        )
+
+    def _generator_input_refs(
+        self, expression: exp.Expr, bound: t.FrozenSet[str] = frozenset()
+    ) -> t.Iterator[exp.Column]:
+        """Yield references bound to the staged select's input, excluding local scopes."""
+        from sqlglot.optimizer.scope import traverse_scope
+
+        if isinstance(expression, exp.Query):
+            # Subqueries stay opaque. Qualified outer references are rejected here; unqualified
+            # ones fail in DuckDB's binder because staged input columns are all renamed.
+            scopes = traverse_scope(expression)
+            sources = {name for scope in scopes for name in scope.sources}
+            if any(
+                column.table and column.table not in sources
+                for scope in scopes
+                for column in scope.external_columns
+            ):
+                raise UnsupportedOperationError(
+                    "SQLFrame's DuckDB implementation does not support a correlated subquery "
+                    "alongside explode/posexplode. Project it in a separate select first."
+                )
+            return
+        if isinstance(expression, exp.Lambda):
+            bound = bound | frozenset(parameter.name for parameter in expression.expressions)
+        if isinstance(expression, exp.Column):
+            if expression.parts[0].name not in bound:
+                yield expression
+            return
+        for child in expression.iter_expressions():
+            yield from self._generator_input_refs(child, bound)
+
+    def _stage_duckdb_generators(
         self, cols: t.Sequence[ColumnOrName], **kwargs
     ) -> t.Optional[Self]:
         """Stage DuckDB generators and windows in Spark evaluation order.
@@ -1155,23 +1193,18 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         DuckDB evaluates window functions before UNNEST expands the rows, and zips multiple
         UNNESTs of one projection. Spark evaluates outer windows over the expanded rows and
         expands each generator separately (cartesian product). Generators are therefore
-        expanded in CTEs, one per generator, and the remaining columns are evaluated over the
-        expanded rows. Aggregate projections are left to DuckDB: it evaluates windows after
-        the aggregation and before UNNEST, as Spark does. Shapes whose bindings or evaluation
+        expanded in CTEs, one per generator, with each argument evaluated at its expansion
+        stage. Windows inside generator arguments are evaluated on the original input; outer
+        windows and scalar projections see the expanded rows. Aggregate projections are left
+        to DuckDB: it evaluates windows after the aggregation and before UNNEST, as Spark does.
+        Shapes whose bindings or evaluation
         order cannot be preserved are rejected. Returns None if no staging is needed.
         """
-        from sqlglot.optimizer.scope import traverse_scope
-
         from sqlframe.base.column import Column
 
         generator_types = (exp.Explode, exp.Posexplode)
-
-        def projection_nodes(expression: exp.Expr) -> t.Iterator[exp.Expr]:
-            # A subquery has its own generators, aggregates, and windows.
-            return expression.walk(prune=lambda node: isinstance(node, exp.Query))
-
-        def has_node(expression: exp.Expr, types) -> bool:
-            return any(isinstance(node, types) for node in projection_nodes(expression))
+        has_node = self._has_projection_node
+        input_refs = self._generator_input_refs
 
         def has_plain_aggregate(expression: exp.Expr) -> bool:
             return any(
@@ -1181,36 +1214,6 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 )
             )
 
-        def input_refs(
-            expression: exp.Expr, bound: t.FrozenSet[str] = frozenset()
-        ) -> t.Iterator[exp.Column]:
-            """Yield the column references of `expression` that bind to the select's input."""
-            if isinstance(expression, exp.Query):
-                # Subqueries are opaque: their columns bind to their own sources. An outer
-                # reference cannot be transported into the staged CTEs, so reject the
-                # recognizable ones. Other unqualified outer references fail in DuckDB's binder
-                # rather than binding silently, since all staged columns are renamed.
-                scopes = traverse_scope(expression)
-                sources = {name for scope in scopes for name in scope.sources}
-                if any(
-                    column.table and column.table not in sources
-                    for scope in scopes
-                    for column in scope.external_columns
-                ):
-                    raise UnsupportedOperationError(
-                        "SQLFrame's DuckDB implementation does not support a correlated subquery "
-                        "alongside explode/posexplode. Project it in a separate select first."
-                    )
-                return
-            if isinstance(expression, exp.Lambda):
-                bound = bound | frozenset(parameter.name for parameter in expression.expressions)
-            if isinstance(expression, exp.Column):
-                if expression.parts[0].name not in bound:
-                    yield expression
-                return
-            for child in expression.iter_expressions():
-                yield from input_refs(child, bound)
-
         expressions = [Column.ensure_col(col).expression for col in cols]
         generator_count = 0
         for expression in expressions:
@@ -1219,9 +1222,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             generator = (
                 expression.this if isinstance(expression, exp.Aliases) else expression.unalias()
             )
-            if not isinstance(generator, generator_types) or any(
-                node is not generator and isinstance(node, generator_types)
-                for node in projection_nodes(generator)
+            if not isinstance(generator, generator_types) or has_node(
+                generator.this, generator_types
             ):
                 raise UnsupportedOperationError(
                     "SQLFrame's DuckDB implementation does not support a nested generator. "
@@ -1285,8 +1287,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             scalar_aliases | {name for col in generator_cols for name in generator_parts(col)[0]}
         ) - input_names
 
-        # The base select evaluates the generator inputs, including windows inside them, before
-        # any expansion; each later select expands a single generator.
+        # Windows inside generator arguments need the unexpanded input. Other arguments stay
+        # in their generator's projection so volatile expressions run once per row at that stage.
         base_columns: t.List[Column] = []
         generator_columns: t.List[Column] = []
         generated_columns: t.Dict[str, str] = {}
@@ -1306,10 +1308,17 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     "a same-select scalar alias or generator alias alongside a window function or "
                     "another generator. Add the referenced column in a separate select first."
                 )
-            argument_name = temporary_name()
-            base_columns.append(Column(generator.this.copy()).alias(argument_name))
             staged_generator = generator.copy()
-            staged_generator.set("this", exp.column(argument_name))
+            for window in [
+                node
+                for node in staged_generator.this.walk(
+                    prune=lambda node: isinstance(node, (exp.Query, exp.Window))
+                )
+                if isinstance(node, exp.Window)
+            ]:
+                argument_name = temporary_name()
+                base_columns.append(Column(window.copy()).alias(argument_name))
+                window.replace(exp.column(argument_name))
             temp_names = [temporary_name() for _ in names]
             generator_outputs.update(temp_names)
             generator_columns.append(Column(staged_generator).alias(*temp_names))
@@ -1322,6 +1331,21 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         # Transport input references individually: a star would lose the identities of equally
         # named columns from different join inputs at the CTE boundary.
         input_references: t.Dict[exp.Column, str] = {}
+
+        def transport_input(ref: exp.Column) -> str:
+            key = ref.copy()
+            if key not in input_references:
+                input_references[key] = temporary_name()
+                base_columns.append(Column(key.copy()).alias(input_references[key]))
+            return input_references[key]
+
+        window_inputs = {col.expression.alias_or_name for col in base_columns}
+        for col in generator_columns:
+            for ref in list(input_refs(col.expression)):
+                if not ref.table and ref.name in window_inputs:
+                    continue
+                ref.replace(exp.column(transport_input(ref)))
+
         for col in outer_columns:
             if isinstance(col.expression, (exp.Column, exp.Cast)) and col.expression.alias_or_name:
                 col.expression = exp.alias_(col.expression, col.expression.alias_or_name)
@@ -1338,13 +1362,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 ):
                     continue
                 else:
-                    key = ref.copy()
-                    if key not in input_references:
-                        input_references[key] = temporary_name()
-                        base_columns.append(Column(key.copy()).alias(input_references[key]))
-                    replacement = input_references[key]
+                    replacement = transport_input(ref)
                 ref.replace(exp.column(replacement))
 
+        if not base_columns:
+            # Constant-only generators still need one carrier row per original input row.
+            base_columns.append(Column(exp.Literal.number(1)).alias(temporary_name()))
+        # The outer select already tracks the user operation. Internal selects bypass the
+        # decorator because CTE boundaries are placed explicitly by this rewrite.
         staged_df = self.select.__wrapped__(  # type: ignore
             self, *base_columns, skip_update_display_name_mapping=True
         )._convert_leaf_to_cte()
@@ -1372,7 +1397,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 else col
                 for col in cols
             ]
-            split_df = self._select_generators_before_windows(cols, **kwargs)
+            split_df = self._stage_duckdb_generators(cols, **kwargs)
             if split_df is not None:
                 return split_df
         columns = self._ensure_and_normalize_cols(cols)

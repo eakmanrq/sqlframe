@@ -54,11 +54,15 @@ def test_generator_with_window_does_not_shadow_input_columns(name):
         F.explode("arr").alias("item"),
         F.monotonically_increasing_id().alias("mid"),
         F.col(name).alias("original"),
+        F.row_number().over(Window.orderBy(F.col(name), "item")).alias("rn"),
     )
 
-    assert result.columns == ["item", "mid", "original"]
+    assert result.columns == ["item", "mid", "original", "rn"]
     rows = result.collect()
-    assert sorted((row["item"], row["original"]) for row in rows) == [(1, 99), (2, 99)]
+    assert sorted((row["item"], row["original"], row["rn"]) for row in rows) == [
+        (1, 99, 1),
+        (2, 99, 2),
+    ]
     assert sorted(row["mid"] for row in rows) == [0, 1]
 
 
@@ -158,7 +162,10 @@ def test_generator_with_window_resolves_quoted_generator_alias():
         F.row_number().over(Window.orderBy(F.col("`Item`"))).alias("rn"),
     )
 
+    # SQLFrame normalizes alias case; quoted downstream references still resolve.
+    assert result.columns == ["item", "rn"]
     assert sorted(tuple(row) for row in result.collect()) == [(10, 1), (20, 2)]
+    assert result.filter(F.col("`Item`") > 10).select("`Item`", "rn").collect() == [(20, 2)]
 
 
 def test_generator_with_window_numbers_only_expanded_rows():
@@ -264,23 +271,30 @@ def test_aggregate_with_multiple_generators_is_rejected():
 
 @pytest.mark.parametrize("with_window", [False, True])
 def test_multiple_generators_expand_independently(with_window):
-    df = DuckDBSession().range(2)
-    array = F.array(F.lit(1), F.lit(2))
-    columns = [F.explode(array).alias("x"), F.explode(array).alias("y")]
+    df = DuckDBSession().createDataFrame(
+        [(1, [10, 20], [100]), (2, [30], [200, 300, 400]), (3, [], [500]), (4, [40], None)],
+        "id int, a array<int>, b array<int>",
+    )
+    columns = [F.col("id"), F.explode("a").alias("x"), F.explode("b").alias("y")]
     if with_window:
         columns.append(F.monotonically_increasing_id().alias("mid"))
     result = df.select(*columns)
     rows = result.collect()
 
-    assert result.columns == ["x", "y", "mid"][: len(columns)]
-    assert sorted((row["x"], row["y"]) for row in rows) == sorted(
-        [(1, 1), (1, 2), (2, 1), (2, 2)] * 2
-    )
+    assert result.columns == ["id", "x", "y", "mid"][: len(columns)]
+    assert sorted((row["id"], row["x"], row["y"]) for row in rows) == [
+        (1, 10, 100),
+        (1, 20, 100),
+        (2, 30, 200),
+        (2, 30, 300),
+        (2, 30, 400),
+    ]
     if with_window:
-        assert sorted(row["mid"] for row in rows) == list(range(8))
+        assert sorted(row["mid"] for row in rows) == list(range(5))
 
 
-def test_multiple_generators_allow_duplicate_names_unless_referenced():
+@pytest.mark.parametrize("with_window", [False, True])
+def test_multiple_generators_allow_duplicate_names_unless_referenced(with_window):
     df = DuckDBSession().range(1)
     array = F.array(F.lit(1), F.lit(2))
 
@@ -293,8 +307,9 @@ def test_multiple_generators_allow_duplicate_names_unless_referenced():
         (1, 2, 1, 2),
     ]
 
+    reference = F.row_number().over(Window.orderBy("x")) if with_window else F.col("x") + 1
     with pytest.raises(UnsupportedOperationError, match="ambiguous"):
-        df.select(F.explode(array).alias("x"), F.explode(array).alias("x"), F.col("x") + 1)
+        df.select(F.explode(array).alias("x"), F.explode(array).alias("x"), reference)
 
 
 def test_generator_referencing_other_generator_is_rejected():
@@ -338,3 +353,65 @@ def test_generator_referencing_same_select_scalar_alias_with_window_is_rejected(
         F.monotonically_increasing_id().alias("mid"),
     )
     assert sorted((row["n"], row["item"]) for row in result.collect()) == [(1, 1), (2, 2)]
+
+
+@pytest.mark.parametrize("with_window", [False, True])
+@pytest.mark.parametrize("with_inner_window", [False, True])
+def test_later_generator_argument_is_evaluated_once_per_expanded_row(
+    with_window, with_inner_window
+):
+    with duckdb.connect() as conn:
+        conn.execute("CREATE SEQUENCE generator_calls START 1")
+        df = DuckDBSession(conn=conn).createDataFrame(
+            [(1, [10, 20]), (2, [30]), (3, [])], "id int, arr array<int>"
+        )
+        call = F.expr("nextval('generator_calls')")
+        if with_inner_window:
+            # Only the window is evaluated on the original three input rows; the volatile
+            # expression surrounding it still runs after the first generator expands.
+            call = call + F.count("*").over(Window.partitionBy())
+        columns = [
+            F.col("id"),
+            F.explode("arr").alias("x"),
+            F.explode(F.array(call)).alias("call"),
+        ]
+        if with_window:
+            columns.append(F.monotonically_increasing_id().alias("mid"))
+        rows = df.select(*columns).collect()
+
+        assert sorted((row["id"], row["x"]) for row in rows) == [(1, 10), (1, 20), (2, 30)]
+        assert sorted(row["call"] for row in rows) == (
+            [4, 5, 6] if with_inner_window else [1, 2, 3]
+        )
+        assert conn.execute("SELECT currval('generator_calls')").fetchone() == (3,)
+        if with_window:
+            assert sorted(row["mid"] for row in rows) == [0, 1, 2]
+
+
+def test_generator_with_window_lambda_captures_outer_input():
+    df = DuckDBSession().createDataFrame([(7, [10, 20]), (9, [30])], "id int, arr array<int>")
+    rows = df.select(
+        "id",
+        F.explode("arr").alias("item"),
+        F.expr("transform(array(1, 2), x -> x + id)").alias("vals"),
+        F.count("*").over(Window.partitionBy()).alias("n"),
+    ).collect()
+
+    assert sorted((row["id"], row["item"], row["vals"], row["n"]) for row in rows) == [
+        (7, 10, [8, 9], 3),
+        (7, 20, [8, 9], 3),
+        (9, 30, [10, 11], 3),
+    ]
+
+
+def test_generator_with_window_unqualified_correlation_is_rejected_by_binder():
+    with duckdb.connect() as conn:
+        conn.execute("CREATE TABLE tbl AS SELECT range AS k FROM range(3)")
+        df = DuckDBSession(conn=conn).range(2)
+        # The staged query does not transport implicit subquery-only outer references.
+        with pytest.raises(duckdb.BinderException, match="not found"):
+            df.select(
+                F.explode(F.array(F.lit(1), F.lit(2))).alias("x"),
+                F.expr("(SELECT max(k) FROM tbl WHERE tbl.k = id)").alias("c"),
+                F.count("*").over(Window.partitionBy()).alias("n"),
+            ).collect()

@@ -6,6 +6,7 @@ from sqlglot import exp
 
 from sqlframe.duckdb import DuckDBSession, Window
 from sqlframe.duckdb import functions as F
+from sqlframe.duckdb.types import LongType
 
 
 @pytest.fixture
@@ -110,9 +111,14 @@ def test_broadcast_is_noop(session):
 def test_monotonically_increasing_id(session):
     df = session.range(5).withColumn("mid", F.monotonically_increasing_id())
 
-    assert df.collect() == [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]
-    # DuckDB rejects window functions in WHERE and aggregates, so these need the column in a CTE
-    assert df.filter(F.col("mid") > 2).collect() == [(3, 3), (4, 4)]
+    rows = df.collect()
+    assert sorted(row["id"] for row in rows) == list(range(5))
+    assert sorted(row["mid"] for row in rows) == list(range(5))
+    assert isinstance(
+        next(field for field in df.schema.fields if field.name == "mid").dataType, LongType
+    )
+    # Referencing the projected ID must materialize it before filtering or aggregation.
+    assert sorted(row["mid"] for row in df.filter(F.col("mid") > 2).collect()) == [3, 4]
     assert df.agg(F.max("mid").alias("max_mid")).collect() == [(4,)]
 
 
@@ -123,8 +129,23 @@ def test_monotonically_increasing_id_after_filter(session):
         .withColumn("mid", F.monotonically_increasing_id())
     )
 
-    # IDs are assigned after the filter, gapless and in the original row order
-    assert df.collect() == [(1, 0), (3, 1), (5, 2), (7, 3), (9, 4)]
+    rows = df.collect()
+    assert sorted(row["id"] for row in rows) == [1, 3, 5, 7, 9]
+    assert sorted(row["mid"] for row in rows) == list(range(5))
+
+
+def test_monotonically_increasing_id_empty_input(session):
+    df = session.createDataFrame([], "id bigint").withColumn("mid", F.monotonically_increasing_id())
+
+    assert df.collect() == []
+    assert isinstance(
+        next(field for field in df.schema.fields if field.name == "mid").dataType, LongType
+    )
+
+
+def test_monotonically_increasing_id_not_allowed_inside_aggregate(session):
+    with pytest.raises(duckdb.BinderException, match="aggregate.*window"):
+        session.range(3).agg(F.max(F.monotonically_increasing_id())).collect()
 
 
 def test_monotonically_increasing_id_after_group_by(session):
@@ -165,6 +186,11 @@ def test_monotonically_increasing_id_not_allowed_in_filter(session):
             id="nested_expression",
         ),
         pytest.param(
+            lambda df, arr, mid: df.withColumn("item", F.explode(arr)).withColumn("mid", mid),
+            ["id", "item", "mid"],
+            id="with_column",
+        ),
+        pytest.param(
             lambda df, arr, mid: df.withColumns({"item": F.explode(arr), "mid": mid}),
             ["id", "item", "mid"],
             id="with_columns",
@@ -180,37 +206,52 @@ def test_monotonically_increasing_id_unique_with_explode(session, build, columns
     df = build(session.range(2), F.array(F.lit(1), F.lit(2)), F.monotonically_increasing_id())
 
     assert df.columns == columns
-    ids = [row["mid"] for row in df.collect()]
-    # Every exploded row gets its own ID, as in Spark
-    assert len(ids) == 4
-    assert len(set(ids)) == 4
+    rows = df.collect()
+    if "Pos" in columns:
+        assert sorted((row["Pos"], row["Val"]) for row in rows) == [(0, 1), (0, 1), (1, 2), (1, 2)]
+    else:
+        assert sorted((row["id"], row["item"]) for row in rows) == [(0, 1), (0, 2), (1, 1), (1, 2)]
+    # Every expanded row receives a distinct, gapless ID; its assignment is not ordered.
+    assert sorted(row["mid"] for row in rows) == list(range(4))
 
 
 @pytest.mark.parametrize(
-    "build",
+    "build, expected",
     [
-        pytest.param(lambda s: s.range(3).agg(F.lit(1).alias("x")), id="no_aggregate_function"),
+        pytest.param(
+            lambda s: s.range(3).agg(F.lit(1).alias("x")), [(1,)], id="no_aggregate_function"
+        ),
         pytest.param(
             lambda s: s.range(2).agg(F.monotonically_increasing_id().alias("m")),
+            [(0,)],
             id="monotonically_increasing_id",
         ),
         pytest.param(
             lambda s: s.createDataFrame([], "id bigint").agg(
                 F.monotonically_increasing_id().alias("m")
             ),
+            [(0,)],
             id="empty_input",
         ),
         pytest.param(
             lambda s: s.range(2).agg(
                 F.monotonically_increasing_id().alias("m"), F.max("id").alias("mx")
             ),
+            [(0, 1)],
             id="with_aggregate_function",
+        ),
+        pytest.param(
+            lambda s: s.createDataFrame([], "id bigint").agg(
+                F.monotonically_increasing_id().alias("m"), F.count("*").alias("n")
+            ),
+            [(0, 0)],
+            id="count_empty_input",
         ),
     ],
 )
-def test_global_agg_returns_one_row(session, build):
-    # Spark returns exactly one row for a global aggregation, even without an aggregate function
-    assert len(build(session).collect()) == 1
+def test_global_agg_returns_one_row(session, build, expected):
+    # Spark returns exactly one row for a global aggregation, even without an aggregate function.
+    assert [tuple(row) for row in build(session).collect()] == expected
 
 
 def test_monotonically_increasing_id_in_grouped_agg(session):
