@@ -1075,13 +1075,6 @@ def array_min_from_subquery(col: ColumnOrName) -> Column:
     return Column(expression.Subquery(this=select)).alias(col_func(col).alias_or_name)
 
 
-def array_max_from_sort(col: ColumnOrName) -> Column:
-    element_at = get_func_from_session("element_at")
-    array_sort = get_func_from_session("array_sort")
-
-    return element_at(array_sort(col), -1)
-
-
 def array_max_from_subquery(col: ColumnOrName) -> Column:
     col_func = get_func_from_session("col")
 

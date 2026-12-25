@@ -2613,12 +2613,9 @@ def array_min(col: ColumnOrName) -> Column:
 
 @meta()
 def array_max(col: ColumnOrName) -> Column:
-    from sqlframe.base.function_alternatives import array_max_from_sort, array_max_from_subquery
+    from sqlframe.base.function_alternatives import array_max_from_subquery
 
     session = _get_session()
-
-    if session._is_duckdb:
-        return array_max_from_sort(col)
 
     if session._is_postgres:
         return array_max_from_subquery(col)
