@@ -821,6 +821,15 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     for alias, display_name in zip(column.expression.aliases, display_names)
                 )
 
+    def _update_display_name_mapping_for_select(self, cols: t.Sequence[ColumnOrName]) -> None:
+        # Star columns are expanded later and carry no user display name.
+        user_cols = [
+            col for col in cols if "*" not in (col if isinstance(col, str) else col.alias_or_name)
+        ]
+        self._update_display_name_mapping(
+            self._ensure_and_normalize_cols(user_cols, skip_star_expansion=True), user_cols
+        )
+
     def _set_display_names(self, select_expression: exp.Select) -> None:
         for index, column in enumerate(select_expression.expressions):
             if isinstance(column, exp.Aliases):
@@ -1135,6 +1144,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 if cte:
                     ambiguous_col.set("table", exp.to_identifier(cte.alias_or_name))
 
+    def _rewrite_select(self, cols: t.Sequence[ColumnOrName], **kwargs) -> t.Optional[Self]:
+        """Engine hook: return a replacement for `select(*cols)`, or None to use the default."""
+        return None
+
     @operation(Operation.SELECT)
     def select(self, *cols, **kwargs) -> Self:
         from sqlframe.base.column import Column
@@ -1151,18 +1164,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 else col
                 for col in cols
             ]
+        rewritten_df = self._rewrite_select(cols, **kwargs)
+        if rewritten_df is not None:
+            return rewritten_df
         columns = self._ensure_and_normalize_cols(cols)
         if "skip_update_display_name_mapping" not in kwargs:
-            unexpanded_columns = self._ensure_and_normalize_cols(cols, skip_star_expansion=True)
-            user_cols = list(cols)
-            star_columns = []
-            for index, user_col in enumerate(cols):
-                if "*" in (user_col if isinstance(user_col, str) else user_col.alias_or_name):
-                    star_columns.append(index)
-            for index in star_columns:
-                unexpanded_columns.pop(index)
-                user_cols.pop(index)
-            self._update_display_name_mapping(unexpanded_columns, user_cols)
+            self._update_display_name_mapping_for_select(cols)
         kwargs["append"] = kwargs.get("append", False)
         # If an expression is `CAST(x AS DATETYPE)` then we want to alias so that `x` is the result column name
         columns = [

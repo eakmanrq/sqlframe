@@ -4495,6 +4495,16 @@ def test_mode(get_session_and_func, get_func):
     ]
 
 
+def test_monotonically_increasing_id(get_session_and_func):
+    session, monotonically_increasing_id = get_session_and_func("monotonically_increasing_id")
+    df = session.range(5).withColumn("mid", monotonically_increasing_id())
+    # Values are engine specific; only uniqueness, sign and type are portable.
+    ids = [row["mid"] for row in df.collect()]
+    assert len(set(ids)) == 5
+    assert all(i >= 0 for i in ids)
+    assert df.schema.fields[-1].dataType.simpleString() == "bigint"
+
+
 def test_named_struct(get_session_and_func, get_func):
     session, named_struct = get_session_and_func("named_struct")
     lit = get_func("lit", session)

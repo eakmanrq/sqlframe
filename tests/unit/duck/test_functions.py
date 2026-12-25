@@ -1,10 +1,12 @@
 import math
 
+import duckdb
 import pytest
 from sqlglot import exp
 
 from sqlframe.duckdb import DuckDBSession, Window
 from sqlframe.duckdb import functions as F
+from sqlframe.duckdb.types import LongType
 
 
 @pytest.fixture
@@ -104,3 +106,111 @@ def test_broadcast_is_noop(session):
     # (QUERY_HINTS = False), so DuckDB never receives it.
     assert "BROADCAST" not in df.sql(dialect="duckdb").upper()
     assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
+
+
+@pytest.mark.parametrize("count", [0, 5])
+def test_monotonically_increasing_id(session, count):
+    df = session.createDataFrame([(i,) for i in range(count)], "id bigint").withColumn(
+        "mid", F.monotonically_increasing_id()
+    )
+
+    rows = df.collect()
+    assert sorted(row["id"] for row in rows) == list(range(count))
+    assert sorted(row["mid"] for row in rows) == list(range(count))
+    assert isinstance(
+        next(field for field in df.schema.fields if field.name == "mid").dataType, LongType
+    )
+    # Referencing the projected ID must materialize it before filtering or aggregation.
+    assert sorted(row["mid"] for row in df.filter(F.col("mid") > 2).collect()) == [3, 4][:count]
+    assert df.agg(F.max("mid").alias("max_mid")).collect() == [(4 if count else None,)]
+
+
+def test_monotonically_increasing_id_unaliased(session):
+    df = session.range(2).select("id", F.monotonically_increasing_id())
+
+    assert len(df.columns) == 2
+    assert sorted(tuple(row) for row in df.collect()) == [(0, 0), (1, 1)]
+
+
+def test_monotonically_increasing_id_after_filter(session):
+    df = (
+        session.range(10)
+        .filter(F.col("id") % 2 == 1)
+        .withColumn("mid", F.monotonically_increasing_id())
+    )
+
+    rows = df.collect()
+    assert sorted(row["id"] for row in rows) == [1, 3, 5, 7, 9]
+    assert sorted(row["mid"] for row in rows) == list(range(5))
+
+
+def test_monotonically_increasing_id_after_group_by(session):
+    df = (
+        session.range(10)
+        .groupBy((F.col("id") % 3).alias("g"))
+        .agg(F.count("*").alias("c"))
+        .withColumn("mid", F.monotonically_increasing_id())
+    )
+
+    # GROUP BY does not preserve row order in DuckDB, so only uniqueness is checked
+    assert sorted(row["mid"] for row in df.collect()) == [0, 1, 2]
+
+
+@pytest.mark.xfail(
+    raises=duckdb.BinderException,
+    strict=True,
+    reason="Documented limitation: DuckDB does not allow window functions in WHERE",
+)
+def test_monotonically_increasing_id_in_filter(session):
+    df = session.range(3).filter(F.monotonically_increasing_id() > 0)
+
+    assert sorted(row["id"] for row in df.collect()) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "build, expected",
+    [
+        pytest.param(
+            lambda df, arr, mid: df.select(
+                "id", F.explode(arr).alias("item"), (mid + F.lit(0)).alias("mid")
+            ),
+            [(0, 1), (0, 2), (1, 1), (1, 2)],
+            id="nested_expression",
+        ),
+        pytest.param(
+            lambda df, arr, mid: df.withColumn("item", F.explode(arr)).withColumn("mid", mid),
+            [(0, 1), (0, 2), (1, 1), (1, 2)],
+            id="with_column",
+        ),
+        pytest.param(
+            lambda df, arr, mid: df.withColumns({"item": F.explode(arr), "mid": mid}),
+            [(0, 1), (0, 2), (1, 1), (1, 2)],
+            id="with_columns",
+        ),
+        pytest.param(
+            lambda df, arr, mid: df.select(F.posexplode(arr).alias("Pos", "Val"), mid.alias("mid")),
+            [(0, 1), (0, 1), (1, 2), (1, 2)],
+            id="posexplode",
+        ),
+    ],
+)
+def test_monotonically_increasing_id_unique_with_explode(session, build, expected):
+    df = build(session.range(2), F.array(F.lit(1), F.lit(2)), F.monotonically_increasing_id())
+
+    assert df.columns[-1] == "mid"
+    rows = df.collect()
+    assert sorted((row[0], row[1]) for row in rows) == expected
+    # Every expanded row receives a distinct, gapless ID; its assignment is not ordered.
+    assert sorted(row["mid"] for row in rows) == list(range(4))
+
+
+def test_monotonically_increasing_id_in_grouped_agg(session):
+    df = (
+        session.range(4)
+        .groupBy((F.col("id") % 2).alias("g"))
+        .agg(F.monotonically_increasing_id().alias("m"))
+    )
+
+    rows = df.collect()
+    assert sorted(row["g"] for row in rows) == [0, 1]
+    assert sorted(row["m"] for row in rows) == [0, 1]
