@@ -106,7 +106,7 @@ See something that you would like to see supported? [Open an issue](https://gith
 * [replace](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.replace.html)
 * [schema](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.schema.html)
 * [select](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.select.html)
-    * When generators (`explode`/`posexplode`) and window functions share a `select`, a generator cannot reference a scalar alias defined in that same `select`; add the scalar column with `withColumn` first
+    * When generators (`explode`/`posexplode`) share a `select` with window functions or other generators, a generator cannot reference a scalar or generator alias defined in that same `select` (add the column with `withColumn` first), and correlated subqueries are not supported
 * [show](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.show.html)
     * Vertical Argument is not Supported
 * [sort](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.sort.html)

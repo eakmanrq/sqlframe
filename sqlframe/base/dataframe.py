@@ -1152,23 +1152,67 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     ) -> t.Optional[Self]:
         """Stage DuckDB generators and windows in Spark evaluation order.
 
-        Ordinary generators expand separately before outer windows. For a global aggregate-fed
-        generator, windows operate on the aggregate row before expansion. Reject shapes whose
-        bindings or evaluation order cannot be preserved. Returns None if no staging is needed.
+        DuckDB evaluates window functions before UNNEST expands the rows, and zips multiple
+        UNNESTs of one projection. Spark evaluates outer windows over the expanded rows and
+        expands each generator separately (cartesian product). Generators are therefore
+        expanded in CTEs, one per generator, and the remaining columns are evaluated over the
+        expanded rows. Aggregate projections are left to DuckDB: it evaluates windows after
+        the aggregation and before UNNEST, as Spark does. Shapes whose bindings or evaluation
+        order cannot be preserved are rejected. Returns None if no staging is needed.
         """
+        from sqlglot.optimizer.scope import traverse_scope
+
         from sqlframe.base.column import Column
 
         generator_types = (exp.Explode, exp.Posexplode)
 
         def projection_nodes(expression: exp.Expr) -> t.Iterator[exp.Expr]:
-            # A nested query has its own generators, aggregates, and windows.
+            # A subquery has its own generators, aggregates, and windows.
             return expression.walk(prune=lambda node: isinstance(node, exp.Query))
 
         def has_node(expression: exp.Expr, types) -> bool:
             return any(isinstance(node, types) for node in projection_nodes(expression))
 
+        def has_plain_aggregate(expression: exp.Expr) -> bool:
+            return any(
+                isinstance(node, exp.AggFunc)
+                for node in expression.walk(
+                    prune=lambda node: isinstance(node, (exp.Query, exp.Window))
+                )
+            )
+
+        def input_refs(
+            expression: exp.Expr, bound: t.FrozenSet[str] = frozenset()
+        ) -> t.Iterator[exp.Column]:
+            """Yield the column references of `expression` that bind to the select's input."""
+            if isinstance(expression, exp.Query):
+                # Subqueries are opaque: their columns bind to their own sources. An outer
+                # reference cannot be transported into the staged CTEs, so reject the
+                # recognizable ones. Other unqualified outer references fail in DuckDB's binder
+                # rather than binding silently, since all staged columns are renamed.
+                scopes = traverse_scope(expression)
+                sources = {name for scope in scopes for name in scope.sources}
+                if any(
+                    column.table and column.table not in sources
+                    for scope in scopes
+                    for column in scope.external_columns
+                ):
+                    raise UnsupportedOperationError(
+                        "SQLFrame's DuckDB implementation does not support a correlated subquery "
+                        "alongside explode/posexplode. Project it in a separate select first."
+                    )
+                return
+            if isinstance(expression, exp.Lambda):
+                bound = bound | frozenset(parameter.name for parameter in expression.expressions)
+            if isinstance(expression, exp.Column):
+                if expression.parts[0].name not in bound:
+                    yield expression
+                return
+            for child in expression.iter_expressions():
+                yield from input_refs(child, bound)
+
         expressions = [Column.ensure_col(col).expression for col in cols]
-        generators = []
+        generator_count = 0
         for expression in expressions:
             if not has_node(expression, generator_types):
                 continue
@@ -1183,65 +1227,24 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     "SQLFrame's DuckDB implementation does not support a nested generator. "
                     "Project each explode/posexplode directly in a separate select."
                 )
-            generators.append(generator)
-        if not generators:
+            generator_count += 1
+        if not generator_count:
+            return None
+        if any(has_plain_aggregate(expression) for expression in expressions):
+            if generator_count > 1:
+                raise UnsupportedOperationError(
+                    "SQLFrame's DuckDB implementation does not support multiple generators in an "
+                    "aggregate select. Aggregate in a separate select first."
+                )
+            # DuckDB evaluates windows after the aggregation and before UNNEST, as Spark does.
             return None
         has_outer_window = any(
-            has_node(expr, exp.Window)
-            for expr in expressions
-            if not has_node(expr, generator_types)
+            has_node(expression, exp.Window)
+            for expression in expressions
+            if not has_node(expression, generator_types)
         )
-        if not has_outer_window and len(generators) == 1:
+        if not has_outer_window and generator_count == 1:
             return None
-
-        def input_refs(
-            expression: exp.Expr, bound: t.FrozenSet[str] = frozenset()
-        ) -> t.Iterator[exp.Column]:
-            if isinstance(expression, exp.Query):
-                # Qualify only self-contained subqueries; unresolved correlations cannot be
-                # safely transported through the generated CTEs.
-                from sqlglot.optimizer.qualify import qualify
-                from sqlglot.optimizer.scope import traverse_scope
-
-                try:
-                    query = qualify(expression.copy(), dialect=self.session.input_dialect)
-                    if any(scope.external_columns for scope in traverse_scope(query)):
-                        raise ValueError("correlated subquery")
-                except (sqlglot.errors.OptimizeError, ValueError) as error:
-                    raise UnsupportedOperationError(
-                        "SQLFrame's DuckDB generator rewrite does not support an unresolved "
-                        "or correlated subquery. Project it in a separate select first."
-                    ) from error
-                return
-            if isinstance(expression, exp.Lambda):
-                bound = bound | frozenset(parameter.name for parameter in expression.expressions)
-            if isinstance(expression, exp.Column):
-                root = expression.parts[0].name
-                if root not in bound:
-                    yield expression
-                return
-            for child in expression.iter_expressions():
-                yield from input_refs(child, bound)
-
-        def plain_aggregates(expression: exp.Expr) -> t.Iterator[exp.AggFunc]:
-            for node in projection_nodes(expression):
-                if isinstance(node, exp.Filter) and has_node(node, exp.AggFunc):
-                    raise UnsupportedOperationError(
-                        "SQLFrame's DuckDB generator rewrite does not support filtered aggregates. "
-                        "Stage the aggregation first."
-                    )
-                if isinstance(node, exp.Window) and any(
-                    has_node(child, exp.AggFunc) for child in node.this.iter_expressions()
-                ):
-                    raise UnsupportedOperationError(
-                        "SQLFrame's DuckDB generator rewrite does not support aggregate arguments "
-                        "inside windows. Stage the aggregation first."
-                    )
-            for node in expression.walk(
-                prune=lambda node: isinstance(node, (exp.Query, exp.Window))
-            ):
-                if isinstance(node, exp.AggFunc):
-                    yield node
 
         # Expand stars against the original input, before introducing any helper columns.
         columns = self._ensure_and_normalize_cols(cols)
@@ -1272,90 +1275,65 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     occupied_names.add(name.lower())
                     return name
 
-        if any(list(plain_aggregates(col.expression)) for col in columns):
-            if len(generators) != 1 or any(
-                list(plain_aggregates(col.expression))
-                for col in columns
-                if not has_node(col.expression, generator_types)
-            ):
-                raise UnsupportedOperationError(
-                    "SQLFrame's DuckDB generator rewrite does not support mixed aggregate "
-                    "projections or multiple aggregate-fed generators. Stage the aggregation first."
-                )
-            aggregate_columns: t.List[Column] = []
-            staged_columns = [col.copy() for col in columns]
-            for col in staged_columns:
-                for aggregate in list(plain_aggregates(col.expression)):
-                    name = temporary_name()
-                    aggregate_columns.append(Column(aggregate.copy()).alias(name))
-                    aggregate.replace(exp.column(name))
-            aggregate_names = {col.expression.alias_or_name for col in aggregate_columns}
-            if any(
-                ref.name not in aggregate_names
-                for col in staged_columns
-                for ref in input_refs(col.expression)
-            ) or any(has_node(generator, exp.Window) for generator in generators):
-                raise UnsupportedOperationError(
-                    "SQLFrame's DuckDB aggregate generator rewrite cannot preserve this input "
-                    "dependency. Stage the aggregation and window in separate selects first."
-                )
-            aggregate_df = self.select.__wrapped__(  # type: ignore
-                self, *aggregate_columns, skip_update_display_name_mapping=True
-            )._convert_leaf_to_cte()
-            kwargs["skip_update_display_name_mapping"] = True
-            # DuckDB evaluates these windows on the aggregate row before the UNNEST.
-            return aggregate_df.select.__wrapped__(
-                aggregate_df, *staged_columns, _skip_generator_staging=True, **kwargs
-            )
+        def generator_parts(col: Column) -> t.Tuple[t.List[str], exp.Expr]:
+            if isinstance(col.expression, exp.Aliases):
+                return [alias.name for alias in col.expression.aliases], col.expression.this
+            return [col.expression.alias_or_name], col.expression.unalias()
 
-        if len(generators) > 1 and any(has_node(generator, exp.Window) for generator in generators):
-            raise UnsupportedOperationError(
-                "SQLFrame's DuckDB rewrite does not support windows inside multiple generators. "
-                "Materialize the generator inputs before expanding them."
-            )
+        generator_cols = [col for col in columns if has_node(col.expression, generator_types)]
+        same_select_aliases = (
+            scalar_aliases | {name for col in generator_cols for name in generator_parts(col)[0]}
+        ) - input_names
 
-        inner_columns: t.List[Column] = []
+        # The base select evaluates the generator inputs, including windows inside them, before
+        # any expansion; each later select expands a single generator.
+        base_columns: t.List[Column] = []
+        generator_columns: t.List[Column] = []
         generated_columns: t.Dict[str, str] = {}
+        generator_outputs: t.Set[str] = set()
+        ambiguous_names: t.Set[str] = set()
         outer_columns: t.List[Column] = []
         for col in columns:
             if not has_node(col.expression, generator_types):
                 outer_columns.append(col.copy())
                 continue
+            names, generator = generator_parts(col)
             if any(
-                not ref.table and ref.name in scalar_aliases - input_names
-                for ref in input_refs(col.expression)
+                not ref.table and ref.name in same_select_aliases for ref in input_refs(generator)
             ):
                 raise UnsupportedOperationError(
                     "SQLFrame's DuckDB implementation does not support a generator referencing "
-                    "a same-select scalar alias alongside a window function. Add the scalar "
-                    "column with withColumn first."
+                    "a same-select scalar alias or generator alias alongside a window function or "
+                    "another generator. Add the referenced column in a separate select first."
                 )
-            if isinstance(col.expression, exp.Aliases):
-                names = [alias.name for alias in col.expression.aliases]
-                generator_expression = col.expression.this.copy()
-            else:
-                names = [col.expression.alias_or_name]
-                generator_expression = col.expression.unalias().copy()
+            argument_name = temporary_name()
+            base_columns.append(Column(generator.this.copy()).alias(argument_name))
+            staged_generator = generator.copy()
+            staged_generator.set("this", exp.column(argument_name))
             temp_names = [temporary_name() for _ in names]
-            inner_columns.append(Column(generator_expression).alias(*temp_names))
+            generator_outputs.update(temp_names)
+            generator_columns.append(Column(staged_generator).alias(*temp_names))
             for name, temp_name in zip(names, temp_names):
                 if name in generated_columns:
-                    raise UnsupportedOperationError(
-                        "SQLFrame's DuckDB generator rewrite requires distinct generator aliases."
-                    )
+                    ambiguous_names.add(name)
                 generated_columns[name] = temp_name
                 outer_columns.append(Column(exp.column(temp_name)).alias(name))
 
-        # Transport input references individually: an inner star would lose the identities of
-        # equally named columns from different join inputs at the CTE boundary.
+        # Transport input references individually: a star would lose the identities of equally
+        # named columns from different join inputs at the CTE boundary.
         input_references: t.Dict[exp.Column, str] = {}
         for col in outer_columns:
             if isinstance(col.expression, (exp.Column, exp.Cast)) and col.expression.alias_or_name:
                 col.expression = exp.alias_(col.expression, col.expression.alias_or_name)
             for ref in list(input_refs(col.expression)):
                 if ref.name in generated_columns and not ref.table and ref.name not in input_names:
+                    if ref.name in ambiguous_names:
+                        raise UnsupportedOperationError(
+                            f"Reference '{ref.name}' is ambiguous: multiple generators in this "
+                            "select produce a column with that name."
+                        )
                     replacement = generated_columns[ref.name]
-                elif ref.name in generated_columns.values() or (
+                elif ref.name in generator_outputs or (
                     not ref.table and ref.name in scalar_aliases - input_names
                 ):
                     continue
@@ -1363,48 +1341,20 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     key = ref.copy()
                     if key not in input_references:
                         input_references[key] = temporary_name()
-                        inner_columns.append(Column(key.copy()).alias(input_references[key]))
+                        base_columns.append(Column(key.copy()).alias(input_references[key]))
                     replacement = input_references[key]
                 ref.replace(exp.column(replacement))
 
-        if len(generators) == 1:
-            inner_df = self.select.__wrapped__(  # type: ignore
-                self, *inner_columns, skip_update_display_name_mapping=True
+        staged_df = self.select.__wrapped__(  # type: ignore
+            self, *base_columns, skip_update_display_name_mapping=True
+        )._convert_leaf_to_cte()
+        # One UNNEST per projection: DuckDB zips UNNESTs that share a projection.
+        for col in generator_columns:
+            staged_df = staged_df.select.__wrapped__(
+                staged_df, "*", col, skip_update_display_name_mapping=True
             )._convert_leaf_to_cte()
-        else:
-            generator_columns = inner_columns[: len(generators)]
-            transported_columns = inner_columns[len(generators) :]
-            for col in generator_columns:
-                for ref in list(input_refs(col.expression)):
-                    if (
-                        not ref.table
-                        and ref.name in generated_columns
-                        and ref.name not in input_names
-                    ):
-                        raise UnsupportedOperationError(
-                            "SQLFrame's DuckDB rewrite does not support dependencies between "
-                            "same-select generators. Expand them in separate selects first."
-                        )
-                    key = ref.copy()
-                    if key not in input_references:
-                        input_references[key] = temporary_name()
-                        transported_columns.append(Column(key.copy()).alias(input_references[key]))
-                    ref.replace(exp.column(input_references[key]))
-            # Never put two UNNESTs in the same projection: DuckDB would zip them.
-            inner_df = self.select.__wrapped__(  # type: ignore
-                self,
-                *(transported_columns or [Column(exp.Literal.number(1)).alias(temporary_name())]),
-                skip_update_display_name_mapping=True,
-            )._convert_leaf_to_cte()
-            for col in generator_columns:
-                inner_df = inner_df.select.__wrapped__(
-                    inner_df,
-                    "*",
-                    col,
-                    skip_update_display_name_mapping=True,
-                )._convert_leaf_to_cte()
         kwargs["skip_update_display_name_mapping"] = True
-        return inner_df.select.__wrapped__(inner_df, *outer_columns, **kwargs)
+        return staged_df.select.__wrapped__(staged_df, *outer_columns, **kwargs)
 
     @operation(Operation.SELECT)
     def select(self, *cols, **kwargs) -> Self:
@@ -1415,8 +1365,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
         if isinstance(cols[0], list):
             cols = cols[0]
-        skip_generator_staging = kwargs.pop("_skip_generator_staging", False)
-        if self.session._is_duckdb and not skip_generator_staging:
+        if self.session._is_duckdb:
             cols = [
                 col.alias("pos", "col")
                 if isinstance(col, Column) and isinstance(col.expression, exp.Posexplode)
