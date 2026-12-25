@@ -6,7 +6,7 @@ import re
 import typing as t
 
 from sqlglot import exp as expression
-from sqlglot.helper import ensure_list
+from sqlglot.helper import ensure_list, flatten
 
 from sqlframe.base.column import Column
 from sqlframe.base.util import (

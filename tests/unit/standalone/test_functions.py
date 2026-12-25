@@ -2895,6 +2895,7 @@ def test_arrays_zip(expression, expected):
         (SF.map_concat("cola", "colb"), "MAP_CONCAT(cola, colb)"),
         (SF.map_concat(SF.col("cola"), SF.col("colb")), "MAP_CONCAT(cola, colb)"),
         (SF.map_concat("cola"), "MAP_CONCAT(cola)"),
+        (SF.map_concat(["cola", SF.col("colb")]), "MAP_CONCAT(cola, colb)"),
     ],
 )
 def test_map_concat(expression, expected):

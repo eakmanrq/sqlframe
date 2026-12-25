@@ -2737,7 +2737,7 @@ def map_concat(*cols: t.Union[ColumnOrName, t.Iterable[ColumnOrName]]) -> Column
     if session._is_snowflake:
         return map_concat_using_map_cat(*cols)
 
-    columns = list(flatten(cols)) if not isinstance(cols[0], (str, Column)) else cols  # type: ignore
+    columns = list(_flatten(cols)) if not isinstance(cols[0], (str, Column)) else cols  # type: ignore
     if len(columns) == 1:
         return Column.invoke_anonymous_function(columns[0], "MAP_CONCAT")  # type: ignore
     return Column.invoke_anonymous_function(columns[0], "MAP_CONCAT", *columns[1:])  # type: ignore
