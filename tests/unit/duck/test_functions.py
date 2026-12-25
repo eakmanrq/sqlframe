@@ -138,19 +138,14 @@ def test_get_null_and_empty_inputs_return_null(session):
 
 
 @pytest.mark.parametrize(
-    "index_type, array_type, index",
+    "index_type, index",
     [
-        ("tinyint", "TINYINT", 2**7 - 1),
-        ("smallint", "SMALLINT", 2**15 - 1),
+        ("TINYINT", 2**7 - 1),
+        ("SMALLINT", 2**15 - 1),
     ],
 )
-def test_get_max_index_of_narrow_integer_type_does_not_overflow(
-    session, index_type, array_type, index
-):
-    df = session.createDataFrame(
-        [(list(range(index + 1)), index)],
-        f"data ARRAY<{array_type}>, idx {array_type}",
-    )
+def test_get_max_index_of_narrow_integer_type_does_not_overflow(session, index_type, index):
+    df = session.sql(f"SELECT sequence(0, {index}) AS data, CAST({index} AS {index_type}) AS idx")
 
     result = df.select(
         F.get("data", F.lit(index).cast(index_type)).alias("literal_index"),
@@ -174,6 +169,23 @@ def test_get_preserves_map_element_type(session, optimize, aliased):
     ]
 
 
+@pytest.mark.parametrize("optimize", [True, False])
+def test_get_preserves_nested_array_indexing(session, optimize):
+    df = session.sql("SELECT array(array(10, 20)) AS a")
+    result = df.select(F.get("a", 0)[0].alias("v"))
+
+    assert session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        (10,)
+    ]
+
+
+@pytest.mark.parametrize("index", ["NaN", "Infinity", "-Infinity"])
+def test_get_nonfinite_index_columns_return_null(session, index):
+    df = session.sql(f"SELECT ['a', 'b', 'c'] AS data, CAST('{index}' AS DOUBLE) AS idx")
+
+    assert [row.v for row in df.select(F.get("data", "idx").alias("v")).collect()] == [None]
+
+
 @pytest.mark.parametrize("index_type", ["DOUBLE", "DECIMAL(2, 1)"])
 @pytest.mark.parametrize("index, expected", [(1.8, "b"), (-0.8, "a")])
 def test_get_truncates_fractional_index_columns(session, index_type, index, expected):
@@ -182,16 +194,22 @@ def test_get_truncates_fractional_index_columns(session, index_type, index, expe
     assert [row.v for row in df.select(F.get("data", "idx").alias("v")).collect()] == [expected]
 
 
-def test_get_accepts_string_index_column(session):
-    df = session.sql("SELECT ['a', 'b', 'c'] AS data, '1' AS idx")
+@pytest.mark.parametrize("index, expected", [("1", "b"), ("1.8", "b"), ("NaN", None)])
+def test_get_accepts_string_index_column(session, index, expected):
+    df = session.sql(f"SELECT ['a', 'b', 'c'] AS data, '{index}' AS idx")
 
-    assert [row.v for row in df.select(F.get("data", "idx").alias("v")).collect()] == ["b"]
+    assert [row.v for row in df.select(F.get("data", "idx").alias("v")).collect()] == [expected]
 
 
-def test_get_evaluates_index_expression_once(session):
-    df = session.createDataFrame([(["a", "b", "c"], i) for i in range(500)], ["data", "id"])
+@pytest.mark.parametrize("optimize", [True, False])
+def test_get_evaluates_index_expression_once(session, optimize):
+    df = session.createDataFrame([(["a", "b", "c"], i) for i in range(20)], ["data", "id"])
     index = F.when(F.rand() < 0.5, -2).otherwise(0)
     projected = df.select(F.get("data", index).alias("v"))
+    sql = projected.sql(dialect="duckdb", optimize=optimize)
 
-    assert projected.sql(dialect="duckdb").upper().count("RANDOM()") == 1
-    assert {row.v for row in projected.collect()} <= {"a", None}
+    # Repeated references can evaluate rand() independently in the guard and lookup.
+    assert sql.upper().count("RANDOM()") == 1
+    rows = session._conn.execute(sql).fetchall()
+    assert len(rows) == 20
+    assert {row[0] for row in rows} <= {"a", None}

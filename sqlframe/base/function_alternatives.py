@@ -942,10 +942,11 @@ def get_with_list_extract(col: ColumnOrName, index: ColumnOrName) -> Column:
     """Spark ``get`` (0-based, NULL when out of bounds) via DuckDB's 1-based ``LIST_EXTRACT``.
 
     The index is referenced exactly once so non-deterministic index expressions are evaluated
-    once. It is cast to DOUBLE and truncated toward zero, matching Spark's integer cast of
-    fractional and string indices; DOUBLE also keeps adding one from overflowing narrow integer
-    types. TRY_CAST maps shifted indices outside the BIGINT range (including NaN and infinity)
-    to NULL. Negative indices are clamped to 0 because DuckDB would otherwise count them from
+    once. Casting to DOUBLE accepts numeric strings and widens narrow integers before adding
+    one; TRUNC avoids DuckDB's rounding integer cast for fractional indices. This conversion
+    can lose decimal precision and does not emulate Spark's ANSI cast errors or INT wrapping.
+    TRY_CAST maps shifted indices outside the BIGINT range (including NaN and infinity) to
+    NULL. Negative indices are clamped to 0 because DuckDB would otherwise count them from
     the end; LIST_EXTRACT returns NULL for 0 and for indices past the end.
     """
     col_func = get_func_from_session("col")

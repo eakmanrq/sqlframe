@@ -251,7 +251,9 @@ See something that you would like to see supported? [Open an issue](https://gith
 * [format_string](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.format_string.html)
 * [from_unixtime](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.from_unixtime.html)
 * [get](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.get.html)
-    * Out-of-bounds indices return NULL, including large BIGINT indices. Spark casts the index to INT, so an index such as `2**32 + 1` raises `CAST_OVERFLOW` in ANSI mode and, with ANSI mode off, wraps around and reads index 1.
+    * Large BIGINT indices return NULL rather than following Spark's INT overflow behavior. For example, `2**32 + 1` raises `CAST_OVERFLOW` in Spark with ANSI mode enabled and selects index 1 with ANSI mode disabled.
+    * Fractional string indices are accepted, and string indices `'NaN'` and `'Infinity'` return NULL; Spark raises cast errors for these inputs with ANSI mode enabled. Malformed numeric strings raise conversion errors rather than returning NULL as Spark does with ANSI mode disabled.
+    * High-precision decimal indices near integer boundaries can select a different element from Spark because of floating-point rounding.
 * [get_json_object](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.get_json_object.html)
     * Values are returned quoted while Spark strips the quotes
 * [greatest](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.greatest.html)
