@@ -3479,9 +3479,35 @@ def first_value(col: ColumnOrName, ignoreNulls: t.Optional[t.Union[bool, Column]
     return column
 
 
-@meta(unsupported_engines="*")
+@meta(unsupported_engines=["bigquery", "clickhouse", "postgres", "redshift", "snowflake"])
 def get(col: ColumnOrName, index: t.Union[ColumnOrName, int]) -> Column:
+    """Returns the array element at a zero-based index.
+
+    Parameters
+    ----------
+    col : Column or str
+        Array column or its name.
+    index : Column, str or int
+        Index expression, index column name, or literal integer index.
+
+    Returns
+    -------
+    Column
+        The selected element, or NULL for a negative or out-of-bounds index,
+        a NULL array, or a NULL index.
+
+    See Also
+    --------
+    element_at : Array access using one-based indices.
+    """
+    from sqlframe.base.function_alternatives import get_with_list_extract
+
     index = lit(index) if isinstance(index, int) else index
+
+    session = _get_session()
+
+    if session._is_duckdb:
+        return get_with_list_extract(col, index)
 
     return Column.invoke_anonymous_function(col, "get", index)
 

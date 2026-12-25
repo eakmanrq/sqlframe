@@ -216,6 +216,17 @@ class ContainerTypeAnnotator(TypeAnnotator):
         return expression
 
     def _annotate_anonymous(self, expression: exp.Anonymous) -> exp.Anonymous:
+        if expression.name.upper() == "LIST_EXTRACT" and len(expression.expressions) == 2:
+            arg_type = expression.expressions[0].type
+            if arg_type and arg_type.is_type(exp.DataType.Type.ARRAY):
+                element_type = seq_get(arg_type.expressions, 0)
+                if isinstance(element_type, exp.DataType):
+                    # Propagate the element type so a chained `[k]` on a map element is a key
+                    # lookup rather than a shifted array subscript. Copy to avoid reparenting
+                    # schema nodes.
+                    self._set_type(expression, element_type.copy())
+                    return expression
+
         if expression.name.upper() == "MAP_ENTRIES" and len(expression.expressions) == 1:
             arg_type = expression.expressions[0].type
             if arg_type and arg_type.is_type(exp.DataType.Type.MAP):
