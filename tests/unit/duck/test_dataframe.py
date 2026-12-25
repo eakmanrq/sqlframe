@@ -175,6 +175,97 @@ def test_generator_with_window_numbers_only_expanded_rows():
     assert sorted(row["mid"] for row in rows) == [0, 1]
 
 
+def test_generator_with_window_preserves_lambda_binding():
+    session = DuckDBSession()
+    array = F.array(F.lit(1), F.lit(2))
+    rows = (
+        session.range(2)
+        .select(
+            F.explode(array).alias("x"),
+            F.transform(array, lambda x: x + 1).alias("vals"),
+            F.count("*").over(Window.partitionBy()).alias("n"),
+        )
+        .collect()
+    )
+
+    assert sorted(row["x"] for row in rows) == [1, 1, 2, 2]
+    assert all(row["vals"] == [2, 3] and row["n"] == 4 for row in rows)
+
+
+def test_generator_with_window_preserves_subquery_binding():
+    rows = (
+        DuckDBSession()
+        .range(2)
+        .select(
+            F.explode(F.array(F.lit(1), F.lit(2))).alias("x"),
+            F.expr("(SELECT id FROM (SELECT 99 AS id) t)").alias("local_id"),
+            F.count("*").over(Window.partitionBy()).alias("n"),
+        )
+        .collect()
+    )
+
+    assert sorted(tuple(row) for row in rows) == [(1, 99, 4)] * 2 + [(2, 99, 4)] * 2
+
+
+def test_aggregate_generator_evaluates_window_before_expansion():
+    rows = (
+        DuckDBSession()
+        .range(2)
+        .select(
+            F.explode(F.collect_list("id")).alias("v"),
+            F.count("*").over(Window.partitionBy()).alias("n"),
+        )
+        .collect()
+    )
+
+    assert sorted(tuple(row) for row in rows) == [(0, 1), (1, 1)]
+
+
+def test_multiple_generators_expand_independently_before_window():
+    session = DuckDBSession()
+    array = F.array(F.lit(1), F.lit(2))
+    result = session.range(2).select(
+        F.explode(array).alias("x"),
+        F.explode(array).alias("y"),
+        F.monotonically_increasing_id().alias("mid"),
+    )
+    rows = result.collect()
+
+    assert result.columns == ["x", "y", "mid"]
+    assert sorted((row["x"], row["y"]) for row in rows) == sorted(
+        [(1, 1), (1, 2), (2, 1), (2, 2)] * 2
+    )
+    assert sorted(row["mid"] for row in rows) == list(range(8))
+
+
+def test_nested_generator_is_rejected():
+    session = DuckDBSession()
+    with pytest.raises(UnsupportedOperationError, match="nested generator"):
+        session.range(2).select(
+            F.struct(
+                F.explode(F.array(F.lit(1), F.lit(2))).alias("x"),
+                F.monotonically_increasing_id().alias("mid"),
+            ).alias("pair")
+        )
+
+
+@pytest.mark.parametrize(
+    "expression, message",
+    [
+        ("explode(collect_list(id) FILTER (WHERE TRUE))", "filtered aggregates"),
+        ("sum(sum(1)) OVER ()", "aggregate arguments"),
+        ("(SELECT id)", "correlated subquery"),
+    ],
+)
+def test_generator_rewrite_rejects_unsafe_expressions(expression, message):
+    session = DuckDBSession()
+    with pytest.raises(UnsupportedOperationError, match=message):
+        columns = [F.expr(expression)]
+        if not expression.startswith("explode"):
+            columns.insert(0, F.explode(F.collect_list("id")).alias("v"))
+        session.range(2).select(*columns, F.count("*").over(Window.partitionBy()))
+
+
 def test_generator_referencing_same_select_scalar_alias_with_window_is_rejected():
     df = DuckDBSession().range(2)
 
