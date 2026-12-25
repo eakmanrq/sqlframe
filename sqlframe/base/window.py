@@ -71,6 +71,12 @@ class WindowSpec:
 
         cols = flatten(cols) if cols and isinstance(cols[0], t.Collection) else cols  # type: ignore
         expressions = [Column.ensure_col(x).expression for x in cols]  # type: ignore
+        # Spark sorts nulls first by default. Other engines need that in the SQL, and SQLGlot only
+        # writes it for an Ordered expression.
+        expressions = [
+            x if isinstance(x, exp.Ordered) else exp.Ordered(this=x, nulls_first=True)
+            for x in expressions
+        ]
         window_spec = self.copy()
         if not expressions:
             return window_spec
