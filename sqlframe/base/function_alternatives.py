@@ -203,9 +203,12 @@ def nanvl_as_case(col1: ColumnOrName, col2: ColumnOrName) -> Column:
 
 
 def monotonically_increasing_id_from_row_number() -> Column:
+    from sqlframe.base.window import Window
+
     lit = get_func_from_session("lit")
-    row_number = Column(expression.Window(this=expression.RowNumber()))
-    return (row_number - lit(1)).cast("bigint")
+    row_number = get_func_from_session("row_number")
+    # The cast gives the unaliased column a name; a bare window expression would have none.
+    return (row_number().over(Window.partitionBy()) - lit(1)).cast("bigint")
 
 
 def percentile_approx_without_accuracy_and_plural(

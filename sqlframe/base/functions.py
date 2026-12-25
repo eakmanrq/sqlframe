@@ -763,10 +763,8 @@ def monotonically_increasing_id() -> Column:
     partition ID in the upper 31 bits and the record number within each partition in the lower
     33 bits, assuming fewer than 1 billion partitions with fewer than 8 billion records each.
     On DuckDB the values are computed as ``ROW_NUMBER() OVER () - 1`` and are therefore
-    consecutive and start at 0. DuckDB does not allow window functions in ``WHERE`` clauses or
-    inside aggregates, so add the column with ``withColumn`` first and filter or aggregate on the
-    resulting column afterwards. See the DuckDB ``select`` notes for combining it with
-    ``explode``/``posexplode``.
+    consecutive and start at 0. DuckDB does not allow window functions in ``WHERE`` clauses, so
+    add the column with ``withColumn`` first and filter on the resulting column afterwards.
 
     Examples
     --------

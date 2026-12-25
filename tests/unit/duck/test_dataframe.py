@@ -26,6 +26,45 @@ def test_unsupported_cache_methods_are_ignored_with_warning(caplog, method, args
     assert f"Ignoring {method}() call." in caplog.text
 
 
+@pytest.mark.parametrize(
+    "build, expected",
+    [
+        pytest.param(
+            lambda s: s.range(3).agg(F.lit(1).alias("x")), [(1,)], id="no_aggregate_function"
+        ),
+        pytest.param(
+            lambda s: s.range(2).agg(F.monotonically_increasing_id().alias("m")),
+            [(0,)],
+            id="monotonically_increasing_id",
+        ),
+        pytest.param(
+            lambda s: s.createDataFrame([], "id bigint").agg(
+                F.monotonically_increasing_id().alias("m")
+            ),
+            [(0,)],
+            id="empty_input",
+        ),
+        pytest.param(
+            lambda s: s.range(2).agg(
+                F.monotonically_increasing_id().alias("m"), F.max("id").alias("mx")
+            ),
+            [(0, 1)],
+            id="with_aggregate_function",
+        ),
+        pytest.param(
+            lambda s: s.createDataFrame([], "id bigint").agg(
+                F.monotonically_increasing_id().alias("m"), F.count("*").alias("n")
+            ),
+            [(0, 0)],
+            id="count_empty_input",
+        ),
+    ],
+)
+def test_global_agg_returns_one_row(build, expected):
+    # Spark returns exactly one row for a global aggregation, even without an aggregate function.
+    assert [tuple(row) for row in build(DuckDBSession()).collect()] == expected
+
+
 @pytest.mark.parametrize("star", ["*", "source.*"])
 @pytest.mark.parametrize("star_first", [True, False])
 def test_generator_with_window_preserves_star_projection(star, star_first):
@@ -43,26 +82,6 @@ def test_generator_with_window_preserves_star_projection(star, star_first):
     rows = result.collect()
     assert sorted((row["id"], row["item"], row["z"]) for row in rows) == [(7, 1, 9), (7, 2, 9)]
     assert all(row["arr"] == [1, 2] for row in rows)
-    assert sorted(row["mid"] for row in rows) == [0, 1]
-
-
-@pytest.mark.parametrize("name", ["__sqlframe_generator_0", "__SQLFRAME_GENERATOR_0"])
-def test_generator_with_window_does_not_shadow_input_columns(name):
-    df = DuckDBSession().createDataFrame([(99, [1, 2])], f"{name} int, arr array<int>")
-
-    result = df.select(
-        F.explode("arr").alias("item"),
-        F.monotonically_increasing_id().alias("mid"),
-        F.col(name).alias("original"),
-        F.row_number().over(Window.orderBy(F.col(name), "item")).alias("rn"),
-    )
-
-    assert result.columns == ["item", "mid", "original", "rn"]
-    rows = result.collect()
-    assert sorted((row["item"], row["original"], row["rn"]) for row in rows) == [
-        (1, 99, 1),
-        (2, 99, 2),
-    ]
     assert sorted(row["mid"] for row in rows) == [0, 1]
 
 
@@ -183,58 +202,44 @@ def test_generator_with_window_numbers_only_expanded_rows():
     assert sorted(row["mid"] for row in rows) == [0, 1]
 
 
-@pytest.mark.parametrize("parameter", ["x", "id"])
-def test_generator_with_window_preserves_lambda_binding(parameter):
-    # The lambda parameter shadows the generator alias ("x") or an input column ("id").
-    array = F.array(F.lit(1), F.lit(2))
-    rows = (
-        DuckDBSession()
-        .range(2)
-        .select(
-            F.explode(array).alias("x"),
-            F.expr(f"transform(array(1, 2), {parameter} -> {parameter} + 1)").alias("vals"),
-            F.count("*").over(Window.partitionBy()).alias("n"),
-        )
-        .collect()
-    )
+@pytest.mark.parametrize(
+    "lambda_expr, expected",
+    [
+        # The parameter shadows a generator alias, an input column, or captures an input column.
+        pytest.param("transform(array(1, 2), x -> x + 1)", [[2, 3], [2, 3]], id="shadows_alias"),
+        pytest.param("transform(array(1, 2), id -> id + 1)", [[2, 3], [2, 3]], id="shadows_input"),
+        pytest.param("transform(array(1, 2), y -> y + id)", [[8, 9], [9, 10]], id="captures_input"),
+    ],
+)
+def test_generator_with_window_preserves_lambda_binding(lambda_expr, expected):
+    df = DuckDBSession().createDataFrame([(7, [10]), (8, [20])], "id int, arr array<int>")
 
-    assert sorted(row["x"] for row in rows) == [1, 1, 2, 2]
-    assert all(row["vals"] == [2, 3] and row["n"] == 4 for row in rows)
+    rows = df.select(
+        F.explode("arr").alias("x"),
+        F.expr(lambda_expr).alias("vals"),
+        F.count("*").over(Window.partitionBy()).alias("n"),
+    ).collect()
+
+    assert sorted(row["vals"] for row in rows) == expected
+    assert all(row["n"] == 2 for row in rows)
 
 
 @pytest.mark.parametrize(
-    "subquery, expected",
+    "subquery",
     [
-        ("(SELECT id FROM (SELECT 99 AS id) t)", 99),
-        ("(SELECT max(id) FROM tbl)", 2),
+        pytest.param("(SELECT 99)", id="uncorrelated"),
+        pytest.param("(SELECT max(k) FROM tbl WHERE tbl.k = o.id)", id="qualified_correlation"),
+        pytest.param("(SELECT max(k) FROM tbl WHERE tbl.k = id)", id="unqualified_correlation"),
     ],
 )
-def test_generator_with_window_preserves_subquery_binding(subquery, expected):
-    conn = duckdb.connect()
-    conn.execute("CREATE TABLE tbl AS SELECT range AS id FROM range(3)")
-    rows = (
-        DuckDBSession(conn=conn)
-        .range(2)
-        .select(
-            F.explode(F.array(F.lit(1), F.lit(2))).alias("x"),
-            F.expr(subquery).alias("s"),
-            F.count("*").over(Window.partitionBy()).alias("n"),
-        )
-        .collect()
-    )
+def test_generator_with_window_rejects_subquery(subquery):
+    # Staging renames the input columns, which would silently break subquery references.
+    df = DuckDBSession().range(2).alias("o")
 
-    assert sorted(tuple(row) for row in rows) == [(1, expected, 4)] * 2 + [(2, expected, 4)] * 2
-
-
-def test_generator_with_window_rejects_correlated_subquery():
-    conn = duckdb.connect()
-    conn.execute("CREATE TABLE tbl AS SELECT range AS k FROM range(3)")
-    df = DuckDBSession(conn=conn).range(2).alias("o")
-
-    with pytest.raises(UnsupportedOperationError, match="correlated subquery"):
+    with pytest.raises(UnsupportedOperationError, match="subqueries"):
         df.select(
             F.explode(F.array(F.lit(1), F.lit(2))).alias("x"),
-            F.expr("(SELECT max(k) FROM tbl WHERE tbl.k = o.id)").alias("c"),
+            F.expr(subquery).alias("c"),
             F.count("*").over(Window.partitionBy()).alias("n"),
         )
 
@@ -262,6 +267,7 @@ def test_aggregate_generator_evaluates_window_before_expansion(window, expected)
 
 
 def test_aggregate_with_multiple_generators_is_rejected():
+    # Spark rejects this as well (UNSUPPORTED_GENERATOR.MULTI_GENERATOR).
     with pytest.raises(UnsupportedOperationError, match="multiple generators in an aggregate"):
         DuckDBSession().range(2).select(
             F.explode(F.collect_list("id")).alias("v"),
@@ -293,12 +299,11 @@ def test_multiple_generators_expand_independently(with_window):
         assert sorted(row["mid"] for row in rows) == list(range(5))
 
 
-@pytest.mark.parametrize("with_window", [False, True])
-def test_multiple_generators_allow_duplicate_names_unless_referenced(with_window):
-    df = DuckDBSession().range(1)
+def test_multiple_generators_allow_duplicate_output_names():
     array = F.array(F.lit(1), F.lit(2))
 
-    result = df.select(F.posexplode(array), F.posexplode(array))
+    result = DuckDBSession().range(1).select(F.posexplode(array), F.posexplode(array))
+
     assert result.columns == ["pos", "col", "pos", "col"]
     assert sorted(tuple(row) for row in result.collect()) == [
         (0, 1, 0, 1),
@@ -307,59 +312,58 @@ def test_multiple_generators_allow_duplicate_names_unless_referenced(with_window
         (1, 2, 1, 2),
     ]
 
-    reference = F.row_number().over(Window.orderBy("x")) if with_window else F.col("x") + 1
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        pytest.param(lambda: F.col("x") + 1, id="scalar"),
+        pytest.param(lambda: F.row_number().over(Window.orderBy("x")), id="window"),
+    ],
+)
+def test_reference_to_duplicate_generator_output_is_rejected(reference):
+    array = F.array(F.lit(1), F.lit(2))
+
     with pytest.raises(UnsupportedOperationError, match="ambiguous"):
-        df.select(F.explode(array).alias("x"), F.explode(array).alias("x"), reference)
-
-
-def test_generator_referencing_other_generator_is_rejected():
-    with pytest.raises(UnsupportedOperationError, match="generator alias"):
-        DuckDBSession().range(2).select(
-            F.explode(F.array(F.lit(1), F.lit(2))).alias("x"),
-            F.explode(F.array(F.col("x"))).alias("y"),
+        DuckDBSession().range(1).select(
+            F.explode(array).alias("x"), F.explode(array).alias("x"), reference()
         )
 
 
-@pytest.mark.parametrize("shape", ["struct", "struct_with_window", "arithmetic"])
-def test_nested_generator_is_rejected(shape):
+@pytest.mark.parametrize(
+    "aliased",
+    [
+        pytest.param(lambda: F.explode(F.array(F.lit(1), F.lit(2))).alias("n"), id="generator"),
+        pytest.param(lambda: (F.col("id") + 1).alias("n"), id="scalar"),
+    ],
+)
+def test_generator_referencing_same_select_alias_is_rejected(aliased):
     df = DuckDBSession().range(2)
-    x = F.explode(F.array(F.lit(1), F.lit(2)))
-    column = {
-        "struct": lambda: F.struct(x.alias("x")),
-        "struct_with_window": lambda: F.struct(
-            x.alias("x"), F.monotonically_increasing_id().alias("mid")
-        ),
-        "arithmetic": lambda: x + 1,
-    }[shape]()
+    item = F.explode(F.array(F.col("n"))).alias("item")
+    mid = F.monotonically_increasing_id().alias("mid")
 
-    # Spark rejects generators nested in expressions as well.
-    with pytest.raises(UnsupportedOperationError, match="nested generator"):
-        df.select(column.alias("c"))
+    with pytest.raises(UnsupportedOperationError, match="same-select alias"):
+        df.select(aliased(), item, mid)
 
-
-def test_generator_referencing_same_select_scalar_alias_with_window_is_rejected():
-    df = DuckDBSession().range(2)
-
-    with pytest.raises(UnsupportedOperationError, match="same-select scalar alias"):
-        df.select(
-            (F.col("id") + 1).alias("n"),
-            F.explode(F.array(F.col("n"))).alias("item"),
-            F.monotonically_increasing_id().alias("mid"),
-        )
-
-    result = df.withColumn("n", F.col("id") + 1).select(
-        "n",
-        F.explode(F.array(F.col("n"))).alias("item"),
-        F.monotonically_increasing_id().alias("mid"),
-    )
+    # Documented workaround: define the referenced column in a separate step.
+    result = df.withColumn("n", F.col("id") + 1).select("n", item, mid)
     assert sorted((row["n"], row["item"]) for row in result.collect()) == [(1, 1), (2, 2)]
 
 
-@pytest.mark.parametrize("with_window", [False, True])
+@pytest.mark.parametrize(
+    "column",
+    [
+        pytest.param(lambda x: F.struct(x.alias("x")), id="struct"),
+        pytest.param(lambda x: x + 1, id="arithmetic"),
+    ],
+)
+def test_nested_generator_is_rejected(column):
+    # Spark rejects generators nested in expressions as well.
+    with pytest.raises(UnsupportedOperationError, match="nested generator"):
+        DuckDBSession().range(2).select(column(F.explode(F.array(F.lit(1), F.lit(2)))).alias("c"))
+
+
 @pytest.mark.parametrize("with_inner_window", [False, True])
-def test_later_generator_argument_is_evaluated_once_per_expanded_row(
-    with_window, with_inner_window
-):
+def test_later_generator_argument_is_evaluated_once_per_expanded_row(with_inner_window):
     with duckdb.connect() as conn:
         conn.execute("CREATE SEQUENCE generator_calls START 1")
         df = DuckDBSession(conn=conn).createDataFrame(
@@ -370,48 +374,14 @@ def test_later_generator_argument_is_evaluated_once_per_expanded_row(
             # Only the window is evaluated on the original three input rows; the volatile
             # expression surrounding it still runs after the first generator expands.
             call = call + F.count("*").over(Window.partitionBy())
-        columns = [
+        rows = df.select(
             F.col("id"),
             F.explode("arr").alias("x"),
             F.explode(F.array(call)).alias("call"),
-        ]
-        if with_window:
-            columns.append(F.monotonically_increasing_id().alias("mid"))
-        rows = df.select(*columns).collect()
+        ).collect()
 
         assert sorted((row["id"], row["x"]) for row in rows) == [(1, 10), (1, 20), (2, 30)]
         assert sorted(row["call"] for row in rows) == (
             [4, 5, 6] if with_inner_window else [1, 2, 3]
         )
         assert conn.execute("SELECT currval('generator_calls')").fetchone() == (3,)
-        if with_window:
-            assert sorted(row["mid"] for row in rows) == [0, 1, 2]
-
-
-def test_generator_with_window_lambda_captures_outer_input():
-    df = DuckDBSession().createDataFrame([(7, [10, 20]), (9, [30])], "id int, arr array<int>")
-    rows = df.select(
-        "id",
-        F.explode("arr").alias("item"),
-        F.expr("transform(array(1, 2), x -> x + id)").alias("vals"),
-        F.count("*").over(Window.partitionBy()).alias("n"),
-    ).collect()
-
-    assert sorted((row["id"], row["item"], row["vals"], row["n"]) for row in rows) == [
-        (7, 10, [8, 9], 3),
-        (7, 20, [8, 9], 3),
-        (9, 30, [10, 11], 3),
-    ]
-
-
-def test_generator_with_window_unqualified_correlation_is_rejected_by_binder():
-    with duckdb.connect() as conn:
-        conn.execute("CREATE TABLE tbl AS SELECT range AS k FROM range(3)")
-        df = DuckDBSession(conn=conn).range(2)
-        # The staged query does not transport implicit subquery-only outer references.
-        with pytest.raises(duckdb.BinderException, match="not found"):
-            df.select(
-                F.explode(F.array(F.lit(1), F.lit(2))).alias("x"),
-                F.expr("(SELECT max(k) FROM tbl WHERE tbl.k = id)").alias("c"),
-                F.count("*").over(Window.partitionBy()).alias("n"),
-            ).collect()

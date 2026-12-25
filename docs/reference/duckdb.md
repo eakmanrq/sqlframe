@@ -106,9 +106,8 @@ See something that you would like to see supported? [Open an issue](https://gith
 * [replace](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.replace.html)
 * [schema](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.schema.html)
 * [select](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.select.html)
-    * When `explode`/`posexplode` share a `select` with window functions or other generators, a generator cannot reference an alias defined in that same `select`; add the referenced column with `withColumn` first
-    * Correlated subqueries are not supported in these combined projections; project the subquery in a separate `select` first
-    * Multiple generators in an aggregate projection are not supported; aggregate in a separate `select` before expanding the results
+    * A generator (`explode`/`posexplode`) cannot reference the alias of another generator in the same `select` if the `select` also contains a window function or another generator; add the generator in a separate `select` first
+    * Subqueries cannot be combined with a generator and a window function (or a second generator) in the same `select`; project the subquery in a separate `select` first
 * [show](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.show.html)
     * Vertical Argument is not Supported
 * [sort](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.sort.html)
@@ -305,8 +304,8 @@ See something that you would like to see supported? [Open an issue](https://gith
 * [minute](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.minute.html)
 * [mode](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.mode.html)
 * [monotonically_increasing_id](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.monotonically_increasing_id.html)
-    * IDs are consecutive and start at 0, rather than using Spark's partition-dependent numbering; do not expect the same IDs as Spark for the same data
-    * Cannot be used directly in `filter`/`where` or as an argument to an aggregate function; add it with `withColumn` first, then filter or aggregate the resulting column
+    * Returns consecutive IDs starting at 0 instead of Spark's partition-based values
+    * Cannot be used directly in `filter`/`where`; add it with `withColumn` first
 * [month](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.month.html)
 * [monthname](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.monthname.html)
 * [months_between](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.months_between.html)
