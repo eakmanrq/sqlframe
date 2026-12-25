@@ -160,6 +160,34 @@ def test_get_max_index_of_narrow_integer_type_does_not_overflow(
     assert [tuple(row) for row in result] == [(index, index)]
 
 
+@pytest.mark.parametrize("optimize", [True, False])
+@pytest.mark.parametrize("aliased", [True, False])
+def test_get_preserves_map_element_type(session, optimize, aliased):
+    df = session.sql("SELECT array(map(0, 10, 1, 20)) AS a")
+    if aliased:
+        result = df.select(F.get("a", 0).alias("m")).select(F.col("m")[0].alias("v"))
+    else:
+        result = df.select(F.get("a", 0)[0].alias("v"))
+
+    assert session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        (10,)
+    ]
+
+
+@pytest.mark.parametrize("index_type", ["DOUBLE", "DECIMAL(2, 1)"])
+@pytest.mark.parametrize("index, expected", [(1.8, "b"), (-0.8, "a")])
+def test_get_truncates_fractional_index_columns(session, index_type, index, expected):
+    df = session.sql(f"SELECT ['a', 'b', 'c'] AS data, CAST({index} AS {index_type}) AS idx")
+
+    assert [row.v for row in df.select(F.get("data", "idx").alias("v")).collect()] == [expected]
+
+
+def test_get_accepts_string_index_column(session):
+    df = session.sql("SELECT ['a', 'b', 'c'] AS data, '1' AS idx")
+
+    assert [row.v for row in df.select(F.get("data", "idx").alias("v")).collect()] == ["b"]
+
+
 def test_get_evaluates_index_expression_once(session):
     df = session.createDataFrame([(["a", "b", "c"], i) for i in range(500)], ["data", "id"])
     index = F.when(F.rand() < 0.5, -2).otherwise(0)

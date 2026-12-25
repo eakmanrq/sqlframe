@@ -942,9 +942,10 @@ def get_with_list_extract(col: ColumnOrName, index: ColumnOrName) -> Column:
     """Spark ``get`` (0-based, NULL when out of bounds) via DuckDB's 1-based ``LIST_EXTRACT``.
 
     The index is referenced exactly once so non-deterministic index expressions are evaluated
-    once. It is widened to HUGEINT before adding one, so the maximum TINYINT/SMALLINT/INTEGER/
-    BIGINT values cannot overflow. TRY_CAST maps shifted indices outside the BIGINT range to
-    NULL. Negative indices are clamped to 0 because DuckDB would otherwise count them from
+    once. It is cast to DOUBLE and truncated toward zero, matching Spark's integer cast of
+    fractional and string indices; DOUBLE also keeps adding one from overflowing narrow integer
+    types. TRY_CAST maps shifted indices outside the BIGINT range (including NaN and infinity)
+    to NULL. Negative indices are clamped to 0 because DuckDB would otherwise count them from
     the end; LIST_EXTRACT returns NULL for 0 and for indices past the end.
     """
     col_func = get_func_from_session("col")
@@ -953,8 +954,11 @@ def get_with_list_extract(col: ColumnOrName, index: ColumnOrName) -> Column:
 
     index_col = index if isinstance(index, Column) else col_func(index)
     widened_index = Column(
-        expression.cast(
-            index_col.column_expression, expression.DataType.build("HUGEINT", dialect="duckdb")
+        expression.Anonymous(
+            this="TRUNC",
+            expressions=[
+                expression.cast(index_col.column_expression, expression.DataType.build("DOUBLE"))
+            ],
         )
     ) + lit(1)
     one_based_index = Column(
