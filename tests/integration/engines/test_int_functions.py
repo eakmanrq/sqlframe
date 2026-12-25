@@ -2781,10 +2781,7 @@ def test_array_max(get_session_and_func, get_func):
         .collect()
     )
     assert results[0][0] == 3
-    if isinstance(session, DuckDBSession):
-        assert results[0][1] is None
-    else:
-        assert results[0][1] == 10
+    assert results[0][1] == 10
 
 
 def test_sort_array(get_session_and_func, get_func):
