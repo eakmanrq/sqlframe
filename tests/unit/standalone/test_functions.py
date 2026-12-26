@@ -2896,10 +2896,29 @@ def test_arrays_zip(expression, expected):
         (SF.map_concat(SF.col("cola"), SF.col("colb")), "MAP_CONCAT(cola, colb)"),
         (SF.map_concat("cola"), "MAP_CONCAT(cola)"),
         (SF.map_concat(["cola", SF.col("colb")]), "MAP_CONCAT(cola, colb)"),
+        (SF.map_concat(), "MAP_CONCAT()"),
+        (SF.map_concat([]), "MAP_CONCAT()"),
     ],
 )
 def test_map_concat(expression, expected):
     assert expression.column_expression.sql(dialect="spark") == expected
+
+
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        ([], "CAST(OBJECT_CONSTRUCT() AS MAP(VARCHAR, VARCHAR))"),
+        (["cola"], "cola"),
+        (["cola", SF.col("colb")], "MAP_CAT(cola, colb)"),
+        (["cola", SF.col("colb"), "colc"], "MAP_CAT(MAP_CAT(cola, colb), colc)"),
+    ],
+)
+def test_map_concat_snowflake(columns, expected, monkeypatch):
+    from sqlframe.standalone.session import StandaloneSession
+
+    monkeypatch.setattr(StandaloneSession, "_is_snowflake", property(lambda self: True))
+    for expression in (SF.map_concat(*columns), SF.map_concat(columns)):
+        assert expression.column_expression.sql(dialect="snowflake") == expected
 
 
 @pytest.mark.parametrize(

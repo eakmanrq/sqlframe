@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import re
@@ -1134,10 +1135,14 @@ def flatten_using_array_flatten(col: ColumnOrName) -> Column:
 
 
 def map_concat_using_map_cat(*cols: t.Union[ColumnOrName, t.Iterable[ColumnOrName]]) -> Column:
-    columns = list(flatten(cols)) if not isinstance(cols[0], (str, Column)) else cols  # type: ignore
-    if len(columns) == 1:
-        return Column.invoke_anonymous_function(columns[0], "MAP_CAT")  # type: ignore
-    return Column.invoke_anonymous_function(columns[0], "MAP_CAT", *columns[1:])  # type: ignore
+    columns = [Column.ensure_col(col) for col in flatten(cols)]
+    if not columns:
+        empty_map = Column(expression.Anonymous(this="OBJECT_CONSTRUCT"))
+        return empty_map.cast("MAP(VARCHAR, VARCHAR)")
+    # MAP_CAT takes exactly two maps
+    return functools.reduce(
+        lambda left, right: Column.invoke_anonymous_function(left, "MAP_CAT", right), columns
+    )
 
 
 def sequence_from_generate_series(
