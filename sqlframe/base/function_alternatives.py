@@ -759,12 +759,18 @@ def format_string_with_format(format: str, *cols: ColumnOrName) -> Column:
 def format_string_with_pipes(format: str, *cols: ColumnOrName) -> Column:
     lit = get_func_from_session("lit")
     col_func = get_func_from_session("col")
+    coalesce = get_func_from_session("coalesce")
+
+    def value_column(i: int) -> Column:
+        # Spark prints a NULL argument as the string "null", while concatenating it
+        # with `||` would make the whole result NULL instead.
+        return coalesce(col_func(cols[i]).cast("string"), lit("null"))
 
     values = format.replace("%d", "%s").split("%s")
     if len(values) != len(cols) + 1:
         raise ValueError("Number of values and columns do not match")
     result = expression.DPipe(
-        this=lit(values[0]).column_expression, expression=col_func(cols[0]).column_expression
+        this=lit(values[0]).column_expression, expression=value_column(0).column_expression
     )
     for i, value in enumerate(values[1:], start=1):
         if i == len(cols):
@@ -772,7 +778,7 @@ def format_string_with_pipes(format: str, *cols: ColumnOrName) -> Column:
         else:
             result = expression.DPipe(
                 this=expression.DPipe(this=result, expression=lit(value).column_expression),
-                expression=col_func(cols[i]).column_expression,
+                expression=value_column(i).column_expression,
             )
     return Column(result)
 
