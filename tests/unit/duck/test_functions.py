@@ -12,6 +12,22 @@ def session():
     return DuckDBSession()
 
 
+def test_unix_millis_truncates_to_millisecond_boundaries(session):
+    df = session.createDataFrame(
+        [
+            (1, "2024-01-01 00:00:00.125+00:00"),
+            (2, "1970-01-01 00:00:00.999999+00:00"),
+            (3, "1969-12-31 23:59:59.999999+00:00"),
+            (4, "1969-12-31 23:59:59.998999+00:00"),
+            (5, None),
+        ],
+        ["id", "t"],
+    )
+    rows = df.orderBy("id").select(F.unix_millis(F.to_timestamp("t")).alias("ms")).collect()
+
+    assert [row.ms for row in rows] == [1704067200125, 999, -1, -2, None]
+
+
 def test_dayofweek_uses_spark_numbering(session):
     df = session.createDataFrame([("2015-04-05",), ("2015-04-11",), (None,)], ["dt"])
 
