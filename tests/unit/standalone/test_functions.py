@@ -1234,6 +1234,7 @@ def test_lead(expression, expected):
         (SF.nth_value("cola", 3), "NTH_VALUE(cola, 3)"),
         (SF.nth_value(SF.col("cola"), 3), "NTH_VALUE(cola, 3)"),
         (SF.nth_value("cola"), "NTH_VALUE(cola, 1)"),
+        (SF.nth_value("cola", ignoreNulls=False), "NTH_VALUE(cola, 1)"),
         (SF.nth_value("cola", ignoreNulls=True), "NTH_VALUE(cola, 1) IGNORE NULLS"),
     ],
 )

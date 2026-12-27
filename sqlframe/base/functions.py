@@ -964,7 +964,7 @@ def nth_value(
     col: ColumnOrName, offset: t.Optional[int] = 1, ignoreNulls: t.Optional[bool] = None
 ) -> Column:
     this = Column.invoke_expression_over_column(col, expression.NthValue, offset=lit(offset))
-    if ignoreNulls is not None:
+    if ignoreNulls:
         return Column.invoke_expression_over_column(this, expression.IgnoreNulls)
     return this
 
