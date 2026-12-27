@@ -2272,9 +2272,16 @@ def array_contains(col: ColumnOrName, value: ColumnOrLiteral) -> Column:
     if session._is_snowflake:
         value = value.cast("variant")
 
-    return Column.invoke_expression_over_column(
+    result = Column.invoke_expression_over_column(
         col, expression.ArrayContains, expression=value.column_expression
     )
+    if session._is_duckdb:
+        # Spark returns NULL on a miss if the array contains a NULL element.
+        has_null = size(col) > size(array_compact(col))
+        unknown = value.isNull() | (~result & has_null)
+        # Strip the inner alias so @meta names the column after array_contains.
+        return Column(when(unknown, lit_func(None)).otherwise(result).column_expression)
+    return result
 
 
 @meta(unsupported_engines="bigquery")

@@ -104,3 +104,30 @@ def test_broadcast_is_noop(session):
     # (QUERY_HINTS = False), so DuckDB never receives it.
     assert "BROADCAST" not in df.sql(dialect="duckdb").upper()
     assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
+
+
+def test_array_contains_nulls(session):
+    df = session.createDataFrame(
+        [
+            (1, [1, None], 2),
+            (2, [None, 2], 2),
+            (3, [], None),
+            (4, None, 2),
+            (5, [1], 2),
+            (6, [1, 2], 2),
+        ],
+        ["id", "items", "needle"],
+    )
+    found = F.array_contains("items", F.col("needle"))
+    result = df.orderBy("id").select(found)
+    assert result.columns == ["array_contains__items__"]
+    assert [row[0] for row in result.collect()] == [
+        None,
+        True,
+        None,
+        None,
+        False,
+        True,
+    ]
+    missing = df.filter(~F.array_contains("items", 2))
+    assert sorted(row.id for row in missing.collect()) == [3, 5]
