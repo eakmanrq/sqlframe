@@ -91,6 +91,7 @@ def test_lit(expression, expected):
     "expression, expected",
     [
         (SF.col("cola"), "cola"),
+        pytest.param(SF.col("null"), "`null`", marks=pytest.mark.local),
         (SF.col("table.cola"), "table.cola"),
         (SF.col("table.a space in name"), "table.`a space in name`"),
         (SF.col("a space in table.a space in name"), "`a space in table`.`a space in name`"),

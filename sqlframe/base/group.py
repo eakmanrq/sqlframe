@@ -135,7 +135,9 @@ class _BaseGroupedData(t.Generic[DF]):
             # Create the IN clause with pivot values
             in_values = []
             for v in self.pivot_values:
-                if isinstance(v, str):
+                if isinstance(v, exp.Null):
+                    in_values.append(v)
+                elif isinstance(v, str):
                     in_values.append(exp.Literal.string(v))
                 else:
                     in_values.append(exp.Literal.number(v))
@@ -159,7 +161,7 @@ class _BaseGroupedData(t.Generic[DF]):
             final_select_in_values = []
             for col in in_values:
                 for agg_col in cols:
-                    original_name = col.alias_or_name
+                    original_name = "null" if isinstance(col, exp.Null) else col.alias_or_name
                     if self.session._is_snowflake:
                         # Snowflake takes the provided values, like 'Java', and creates the column as "'Java'"
                         # Therefore the user to select the column would need to use "'Java'"
@@ -283,13 +285,14 @@ class _BaseGroupedData(t.Generic[DF]):
 
         if values is None:
             # Eagerly compute distinct values
-            from sqlframe.base.column import Column
+            from sqlglot import exp
 
             with nested_operation():
                 distinct_df = self._df.select(pivot_col).distinct()
             distinct_rows = distinct_df.collect()
-            # Sort to make the results deterministic
-            self.pivot_values = sorted([row[0] for row in distinct_rows])
+            self.pivot_values = sorted(row[0] for row in distinct_rows if row[0] is not None)
+            if len(self.pivot_values) < len(distinct_rows):
+                self.pivot_values.insert(0, exp.Null())
         else:
             self.pivot_values = values
 

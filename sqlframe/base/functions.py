@@ -42,7 +42,7 @@ def col(column_name: t.Union[ColumnOrName, t.Any]) -> Column:
         case_sensitive_expression = expression.to_column(column_name, dialect=dialect)
         if not isinstance(
             case_sensitive_expression,
-            (expression.Column, expression.Star, expression.Literal, expression.Null),
+            (expression.Column, expression.Star, expression.Literal),
         ):
             # Reserved word parsed as a non-Column node (e.g. EndStatement in sqlglot v29).
             # Force a quoted identifier so it is emitted as "end" rather than the keyword END.
@@ -53,7 +53,7 @@ def col(column_name: t.Union[ColumnOrName, t.Any]) -> Column:
             if (
                 not isinstance(
                     case_sensitive_expression,
-                    (expression.Star, expression.Literal, expression.Null),
+                    (expression.Star, expression.Literal),
                 )
                 and case_sensitive_expression.this is not None
             ):

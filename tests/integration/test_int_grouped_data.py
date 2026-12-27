@@ -367,6 +367,31 @@ def test_pivot_without_values(
     compare_frames(df_pivot, dfs_pivot)
 
 
+@pytest.mark.duckdb
+@pytest.mark.local
+@pytest.mark.parametrize(
+    "channel_type, channels",
+    [("string", ["web", None, "app", None]), ("int", [10, None, 2]), ("string", [None])],
+)
+def test_pivot_without_values_with_nulls(pyspark_session, duckdb_session, channel_type, channels):
+    from sqlframe.duckdb import functions as duckdb_functions
+
+    data = [("A", channel, i) for i, channel in enumerate(channels, start=1)]
+    schema = f"team string, channel {channel_type}, amount int"
+
+    def pivot(session):
+        return session.createDataFrame(data, schema).groupBy("team").pivot("channel").sum("amount")
+
+    expected = pivot(pyspark_session)
+    actual = pivot(duckdb_session)
+    assert actual.columns == expected.columns
+    assert [tuple(row) for row in actual.collect()] == [tuple(row) for row in expected.collect()]
+    selected = actual.where(duckdb_functions.col("null") > 0).select("team", "null")
+    assert [tuple(row) for row in selected.collect()] == [
+        tuple(row) for row in expected.select("team", "null").collect()
+    ]
+
+
 def test_pivot_multiple_aggregations(
     pyspark_employee: DataFrame,
     compare_frames: t.Callable,
