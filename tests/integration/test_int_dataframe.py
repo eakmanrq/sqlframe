@@ -2487,6 +2487,53 @@ def test_join_full_outer_no_match(
     compare_frames(df, dfs)
 
 
+@pytest.mark.parametrize("how", ["right", "full"])
+@pytest.mark.parametrize(
+    "use_key",
+    [
+        lambda df, other, F: df.select("id", "other_data"),
+        lambda df, other, F: df.select(F.col("id").cast("string"), (F.col("id") + 1).alias("next")),
+        lambda df, other, F: df.where(F.col("id") > 1),
+        lambda df, other, F: df.groupBy("id").agg(F.count("*").alias("cnt")),
+        lambda df, other, F: df.withColumn("id", F.col("id") * 10),
+        lambda df, other, F: df.orderBy(F.col("id").desc()).limit(1),
+        lambda df, other, F: df.repartition(2, "id").select("id"),
+        lambda df, other, F: df.drop("id"),
+        lambda df, other, F: df.join(other, on="id", how="inner"),
+        lambda df, other, F: df.join(other, on="id", how="full").select("id", "last_data"),
+    ],
+    ids=[
+        "select",
+        "expression",
+        "where",
+        "group_by",
+        "with_column",
+        "order_by",
+        "repartition",
+        "drop",
+        "join",
+        "join_select",
+    ],
+)
+def test_use_key_after_outer_join(
+    pyspark_employee: PySparkDataFrame,
+    get_df: t.Callable[[str], BaseDataFrame],
+    compare_frames: t.Callable,
+    how: str,
+    use_key: t.Callable,
+):
+    def build(session, functions):
+        initial = session.createDataFrame([(1, "a"), (2, "b")], ["id", "data"])
+        for_join = session.createDataFrame([(1, "c"), (3, "d")], ["id", "other_data"])
+        last = session.createDataFrame([(3, "e"), (4, "f")], ["id", "last_data"])
+        return use_key(initial.join(for_join, on="id", how=how), last, functions)
+
+    df = build(pyspark_employee.sparkSession, F)
+    dfs = build(get_df("employee").sparkSession, SF)
+
+    compare_frames(df, dfs, compare_schema=False, sort=True)
+
+
 # https://github.com/eakmanrq/sqlframe/issues/102
 def test_join_with_duplicate_column_name(
     pyspark_employee: PySparkDataFrame,
