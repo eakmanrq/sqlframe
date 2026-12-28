@@ -53,7 +53,6 @@ def test_delete_with_lambda_parameter_named_like_table(session):
     assert "item_1 -> item_1['price'] < item.price" in delete.expression.sql(dialect="spark")
 
 
-@pytest.mark.skipif(duckdb.__version__ < "1.4", reason="MERGE needs DuckDB 1.4")
 @pytest.mark.parametrize(
     "column, value, expected",
     [
@@ -63,6 +62,9 @@ def test_delete_with_lambda_parameter_named_like_table(session):
     ],
 )
 def test_merge_with_lambda(session, monkeypatch, column, value, expected):
+    if duckdb.__version__ < "1.4":
+        pytest.skip("MERGE needs DuckDB 1.4")
+
     class MergeTable(MergeSupportMixin, DuckDBTable):
         _merge_supported_clauses = [WhenMatched]
         _merge_support_star = True
