@@ -15,8 +15,8 @@ def session():
 
 
 @pytest.mark.parametrize("build, expected", CASES)
-def test_lambda_parameter_names(session, build, expected):
-    assert_rows(session, build(session, Functions(session)), expected)
+def test_lambda_parameter_names(request, session, build, expected):
+    assert_rows(session, build(session, Functions(session, request)), expected)
 
 
 def test_initcap_on_table_with_lambda_parameter_names(session):

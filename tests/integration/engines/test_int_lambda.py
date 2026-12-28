@@ -9,9 +9,9 @@ pytest_plugins = ["tests.integration.fixtures"]
 
 
 @pytest.mark.parametrize("build, expected", CASES)
-def test_lambda_parameter_names(get_engine_session_and_spark, build, expected):
+def test_lambda_parameter_names(request, get_engine_session_and_spark, build, expected):
     session = get_engine_session_and_spark()
-    df = build(session, Functions(session))
+    df = build(session, Functions(session, request))
     if isinstance(session, PySparkSession):
         assert rows(df.collect()) == expected
     else:

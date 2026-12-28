@@ -41,10 +41,10 @@ def test_parameter_is_renamed_when_only_the_case_differs(sqlf_sf: StandaloneSess
 @pytest.mark.parametrize(
     "dialect, optimize, expected",
     [
-        ("spark", True, "TRANSFORM(`t`.`a`, `e` -> `e` + `t`.`x`)"),
-        ("spark", False, "TRANSFORM(`a`, `e` -> (`e` + `x`))"),
-        ("oracle", True, 'TRANSFORM("t"."a", "e" -> "e" + "t"."x")'),
-        ("oracle", False, 'TRANSFORM("A", "E" -> ("E" + "X"))'),
+        ("spark", True, "TRANSFORM(`t`.`a`, `e` -> ABS(`e`) + `t`.`x`)"),
+        ("spark", False, "TRANSFORM(`a`, `e` -> (ABS(`e`) + `x`))"),
+        ("oracle", True, 'TRANSFORM("t"."a", "e" -> ABS("e") + "t"."x")'),
+        ("oracle", False, 'TRANSFORM("A", "E" -> (ABS("E") + "X"))'),
     ],
 )
 def test_parameter_is_quoted_like_a_column(
@@ -52,7 +52,69 @@ def test_parameter_is_quoted_like_a_column(
 ):
     standalone_session.catalog.add_table("t", {"x": "BIGINT", "a": "ARRAY<BIGINT>"})
     df = standalone_session.table("t").select(
-        SF.transform("a", lambda e: e + SF.col("x")).alias("r")
+        SF.transform("a", lambda e: SF.abs(e) + SF.col("x")).alias("r")
     )
 
     assert expected in df.sql(dialect=dialect, optimize=optimize, pretty=False)
+
+
+def test_parameter_does_not_change_automatic_names():
+    expression = SF.transform("a", lambda v: SF.struct(SF.greatest(SF.col("b"), v)))
+
+    expected = "TRANSFORM(a, v -> STRUCT(GREATEST(b, v) AS greatest__b__))"
+    assert expression.column_expression.sql(dialect="spark") == expected
+
+
+# The columns `maps` and `map` have maps with whole numbers as keys. `arrays` has arrays.
+INDEXES = {
+    "transform": (lambda: SF.transform("maps", lambda v: v[1]), '"v" -> "v"[1]'),
+    "transform_clash": (lambda: SF.transform("maps", lambda x: x[1]), '"x" -> "x"[1]'),
+    "transform_upper_case": (lambda: SF.transform("maps", lambda V: V[1]), '"v" -> "v"[1]'),
+    "transform_sql": (lambda: SF.expr("transform(maps, v -> v[1])"), '"v" -> "v"[1]'),
+    "filter": (lambda: SF.filter("maps", lambda v: v[1] > "a"), '"v" -> "v"[1] >'),
+    "exists": (lambda: SF.exists("maps", lambda v: v[1] > "a"), '"v" -> "v"[1] >'),
+    "zip_with": (lambda: SF.zip_with("arrays", "maps", lambda v, w: w[1]), '"w") -> "w"[1]'),
+    "array_sort": (lambda: SF.array_sort("maps", lambda v, w: w[1]), '"w") -> "w"[1]'),
+    "transform_values": (lambda: SF.transform_values("map", lambda k, v: v[1]), '-> "v"[1]'),
+    "map_zip_with": (lambda: SF.map_zip_with("map", "map", lambda k, v, w: w[1]), '-> "w"[1]'),
+    "aggregate": (lambda: SF.aggregate("maps", SF.lit(""), lambda v, w: w[1]), '-> "w"[1]'),
+    "outer_parameter": (
+        lambda: SF.transform("maps", lambda v: SF.transform("arrays", lambda w: v[1])),
+        '"w" -> "v"[1]',
+    ),
+    "filtered": (
+        lambda: SF.transform(SF.filter("maps", lambda v: v.isNotNull()), lambda v: v[1]),
+        '"v" -> "v"[1]',
+    ),
+    "concatenated": (
+        lambda: SF.transform(SF.reverse(SF.concat("maps", "maps")), lambda v: v[1]),
+        '"v" -> "v"[1]',
+    ),
+    # Trino counts the positions in an array from 1.
+    "array": (lambda: SF.transform("arrays", lambda v: v[1]), '"v" -> "v"[2]'),
+    "array_clash": (lambda: SF.transform("arrays", lambda x: x[1]), '"x" -> "x"[2]'),
+    "array_zip_with": (lambda: SF.zip_with("maps", "arrays", lambda v, w: w[1]), '-> "w"[2]'),
+    "array_state": (
+        lambda: SF.aggregate("maps", SF.array(SF.lit(0)), lambda v, w: v, lambda v: v[1]),
+        '"v" -> "v"[2]',
+    ),
+}
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+@pytest.mark.parametrize("build, expected", INDEXES.values(), ids=INDEXES)
+def test_index_of_parameter(standalone_session: StandaloneSession, build, expected, optimize):
+    map_type = "MAP<BIGINT, STRING>"
+    columns = {"map": f"MAP<STRING, {map_type}>", "maps": f"ARRAY<{map_type}>"}
+    columns.update({"arrays": "ARRAY<ARRAY<BIGINT>>", "x": "BIGINT"})
+    standalone_session.catalog.add_table("t", columns)
+    df = standalone_session.table("t").select(build().alias("r"))
+
+    assert expected in df.sql(dialect="trino", optimize=optimize, pretty=False)
+
+
+def test_index_of_parameter_in_column_sql():
+    maps = SF.array(SF.create_map(SF.lit(1), SF.lit("a")))
+
+    assert "v -> v[1]" in SF.transform(maps, lambda v: v[1]).sql(dialect="trino")
+    assert "v -> v[2]" in SF.transform(SF.array(maps), lambda v: v[1]).sql(dialect="trino")

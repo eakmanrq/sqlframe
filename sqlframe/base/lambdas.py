@@ -36,7 +36,8 @@ def lambda_parameter(variable: exp.Identifier) -> exp.Pseudocolumn:
     Create the reference to a lambda's variable that is passed to the Python function.
 
     SQLGlot writes a pseudocolumn like any other column, but doesn't look for the table that it
-    belongs to.
+    belongs to. A plain identifier would change automatic names such as `greatest__b__`, because
+    these use the first identifier that a search from the top finds.
     """
     reference = exp.to_identifier(variable.name, quoted=False)
     variable.meta[_PARAMETER] = reference.meta[_PARAMETER] = uuid4().hex
@@ -73,21 +74,19 @@ def rename_ambiguous_parameters(expression: exp.Lambda) -> exp.Lambda:
     return expression
 
 
-def prepare_lambdas(expression: exp.Expr, resolve_names: bool) -> None:
+def prepare_lambdas(expression: exp.Expr) -> None:
     """
     Get the lambdas of a query ready for SQLGlot's optimizer and type annotator. `restore_lambdas`
     reverts this.
 
-    Rules that resolve names also replace references to an alias, such as `v` in
-    `SELECT x AS v, v + 1`. They leave the parameters of a lambda alone when these are plain
-    identifiers, which is how SQLGlot parses them. Other queries keep the pseudocolumns, because
-    newer SQLGlot releases give such an identifier a type, which changes the SQL of `v[1]`.
+    The optimizer also replaces references to an alias, such as `v` in `SELECT x AS v, v + 1`. It
+    leaves the parameters of a lambda alone when these are plain identifiers, which is how SQLGlot
+    parses them.
     """
     for lambda_ in list(expression.find_all(exp.Lambda)):
-        if resolve_names:
-            for column in list(lambda_.this.find_all(exp.Pseudocolumn)):
-                if is_lambda_parameter(column):
-                    column.replace(column.this)
+        for column in list(lambda_.this.find_all(exp.Pseudocolumn)):
+            if is_lambda_parameter(column):
+                column.replace(column.this)
         function = lambda_.parent
         if isinstance(function, exp.Reduce) and not function.args.get("initial"):
             # SQLGlot 30.41 reads the type of the initial value, which DuckDB's aggregate omits.
@@ -105,10 +104,11 @@ def restore_lambdas(expression: exp.Expr) -> None:
         # Columns can have a table name by now, and Spark reads `item.price` as a field of the
         # parameter when that is called `item`.
         rename_ambiguous_parameters(lambda_)
+        variables = {_parameter_id(x): x for x in lambda_.expressions if is_lambda_parameter(x)}
         for identifier in list(lambda_.this.find_all(exp.Identifier)):
-            node = identifier.parent if isinstance(identifier.parent, exp.Column) else identifier
-            declared = isinstance(node.parent, exp.Lambda) and node.arg_key == "expressions"
-            if is_lambda_parameter(identifier) and type(node) is not exp.Column and not declared:
-                column = exp.Column(this=identifier.copy())
-                column.type = node.type
-                node.replace(column)
+            variable = variables.get(_parameter_id(identifier))
+            if variable:
+                # Copy the variable, because the optimizer doesn't quote a function's arguments.
+                column = exp.Column(this=variable.copy())
+                column.type = identifier.type
+                identifier.replace(column)

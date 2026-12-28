@@ -22,14 +22,20 @@ RIGHT_ROW = (10, 20, 30, 40, 50)
 class Functions:
     """The functions of an engine. A case that needs one the engine doesn't have is skipped."""
 
-    def __init__(self, session):
+    def __init__(self, session, request: t.Optional[pytest.FixtureRequest] = None):
         self.session = session
+        self.request = request
 
     def __getattr__(self, name: str) -> t.Callable:
         try:
             return get_func_from_session(name, self.session, fallback=False)
         except AttributeError:
             pytest.skip(f"{type(self.session).__module__} does not support {name}")
+
+    def expect_failure(self, reason: str) -> None:
+        # A mark on the parameter itself would remove the case from `make local-test`.
+        assert self.request
+        self.request.node.add_marker(pytest.mark.xfail(reason=reason, strict=True))
 
 
 def table(session):
@@ -48,6 +54,10 @@ def nested(session):
 
 def zero(F):
     return F.lit(0).cast("bigint")
+
+
+def words(F):
+    return F.create_map(F.lit(1), F.lit("uno"), F.lit(2), F.lit("dos"))
 
 
 # Every parameter below is also a column of both sources.
@@ -119,13 +129,48 @@ FUNCTIONS: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         ),
         [1, 0],
     ),
+    # A whole number is a position in an array, which some engines count from 1, or a map's key
+    "array_position": (lambda F: F.transform(F.array("a", "b"), lambda x: x[0]), [1, 6]),
+    "array_position_without_clash": (
+        lambda F: F.transform(F.array("a", "b"), lambda e: e[0]),
+        [1, 6],
+    ),
+    "map_key": (lambda F: F.transform(F.array(words(F)), lambda x: x[1]), ["uno"]),
+    "map_key_without_clash": (lambda F: F.transform(F.array(words(F)), lambda e: e[1]), ["uno"]),
+    "map_text_key": (lambda F: F.transform(F.array("m", "n"), lambda x: x["p"]), [1, 5]),
+    "map_key_filter": (lambda F: F.size(F.filter(F.array(words(F)), lambda x: x[1] == "uno")), 1),
+    "map_key_nested": (
+        lambda F: F.transform(F.array(F.array(words(F))), lambda x: F.transform(x, lambda y: y[1])),
+        [["uno"]],
+    ),
+    "map_key_of_transformed_array": (
+        lambda F: F.transform(F.transform("a", lambda x: words(F)), lambda x: x[1]),
+        ["uno", "uno"],
+    ),
+    "map_key_of_concatenated_array": (
+        lambda F: F.transform(F.concat(F.array(words(F)), F.array(words(F))), lambda x: x[1]),
+        ["uno", "uno"],
+    ),
+    "map_key_aggregate": (
+        lambda F: F.aggregate(
+            F.array(words(F), words(F)),
+            F.create_map(F.lit(1), F.lit("")),
+            lambda x, y: F.create_map(F.lit(1), F.concat(x[1], y[1])),
+        ),
+        {1: "unouno"},
+    ),
 }
 
-# Engines that differ from Spark in something other than the names
-NOT_SUPPORTED = {
-    "array_sort": ["bigquery", "duckdb", "snowflake"],  # They ignore the comparator
-    "transform_position": ["duckdb"],  # Its positions start at 1
-    "aggregate_finish": ["duckdb"],  # It has no finish function
+# BigQuery and Snowflake ignore the comparator.
+NOT_SUPPORTED = {"array_sort": ["bigquery", "snowflake"]}
+
+# Cases that fail for a reason other than the names
+KNOWN_FAILURES = {
+    "duckdb": {
+        "array_sort": "The comparator is ignored",
+        "transform_position": "Positions start at 1",
+        "aggregate_finish": "The finish function is ignored",
+    }
 }
 
 
@@ -182,6 +227,18 @@ def _parameters_named_like_dataframes(session, F):
     )
 
 
+def _parameters_named_like_joined_dataframes(session, F):
+    # Both names stand for the join here. The optimizer drops one of two conditions that are equal.
+    left = session.createDataFrame([(1, [2, 1])], ["id", "a"]).alias("p")
+    right = session.createDataFrame([(1, 10)], ["k", "z"]).alias("q")
+    df = left.join(right, F.col("p.id") == F.col("q.k")).select("a")
+    return df.select(
+        F.aggregate("a", zero(F), lambda p, q: F.when((p > 1) & (q > 1), p).otherwise(p + q)).alias(
+            "r"
+        )
+    )
+
+
 def _reserved_name(session, F):
     df = session.createDataFrame([(10, [1, 2])], ["end", "a"])
     return df.select(
@@ -207,6 +264,10 @@ QUERIES: t.Dict[str, t.Tuple[t.Callable, t.List[t.Tuple]]] = {
     "with_column": (_with_column, [(1, [11, 12])]),
     "join_condition": (_join_condition, [(2, 20)]),
     "parameters_named_like_dataframes": (_parameters_named_like_dataframes, [(12, [11, 12])]),
+    "parameters_named_like_joined_dataframes": (
+        _parameters_named_like_joined_dataframes,
+        [(3,)],
+    ),
     "reserved_name": (_reserved_name, [([2, 3], [11, 12])]),
     "struct_field": (_struct_field, [([102],)]),
 }
@@ -217,6 +278,8 @@ def _select(name: str, source: t.Callable, function: t.Callable) -> t.Callable:
         engine = getattr(session, "execution_dialect_name", "pyspark")
         if engine in NOT_SUPPORTED.get(name, []):
             pytest.skip(f"{engine} does not support {name}")
+        if reason := KNOWN_FAILURES.get(engine, {}).get(name):
+            F.expect_failure(reason)
         return source(session).select(function(F).alias("r"))
 
     return build

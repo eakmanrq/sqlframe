@@ -151,15 +151,94 @@ class ContainerTypeAnnotator(TypeAnnotator):
             exp.Array: {
                 "annotator": lambda annotator, expression: annotator._annotate_array(expression)
             },
+            exp.ArrayFilter: {
+                "annotator": lambda annotator, expression: annotator._annotate_by_args(
+                    expression, "this"
+                )
+            },
             exp.DPipe: {
                 "annotator": lambda annotator, expression: annotator._annotate_dpipe(expression)
+            },
+            exp.Identifier: {
+                "annotator": lambda annotator, expression: annotator._annotate_parameter(expression)
             },
             exp.MapFromEntries: {
                 "annotator": lambda annotator, expression: annotator._annotate_map_from_entries(
                     expression
                 )
             },
+            exp.Pseudocolumn: {
+                "annotator": lambda annotator, expression: annotator._annotate_parameter(expression)
+            },
+            exp.Transform: {
+                "annotator": lambda annotator, expression: annotator._annotate_transform(expression)
+            },
         }
+        self._scope: t.Any = None
+
+    def annotate_scope(self, scope: t.Any) -> None:
+        self._scope = scope
+        super().annotate_scope(scope)
+
+    def _bind_lambda_parameters(self, expression: exp.Lambda) -> None:
+        """
+        Skip SQLGlot's own typing of lambda parameters. It exists since 30.41 and doesn't cover the
+        functions that SQLFrame writes by name, such as map_filter. `_annotate_parameter` does.
+        """
+
+    def _annotate_parameter(self, parameter: t.Union[exp.Identifier, exp.Pseudocolumn]) -> None:
+        """Give a lambda's parameter the type of the elements, keys or values it stands for."""
+        self._set_type(parameter, exp.DataType.Type.UNKNOWN)
+        lambda_ = parameter.find_ancestor(exp.Lambda)
+        while lambda_:
+            names = [variable.name for variable in lambda_.expressions]
+            if parameter.name in names and lambda_.parent:
+                types = self._get_parameter_types(lambda_.parent)
+                dtype = seq_get(types, names.index(parameter.name))
+                if isinstance(dtype, exp.DataType):
+                    self._set_type(parameter, dtype.copy())
+                return
+            lambda_ = lambda_.find_ancestor(exp.Lambda)
+
+    def _get_parameter_types(self, function: exp.Expr) -> t.List[t.Optional[exp.Expr]]:
+        """Get the types of the values that a function passes to its lambda."""
+        # SQLGlot types a lambda before the other arguments. The method was private before 30.25.
+        annotate = getattr(self, "annotate_expression", None) or getattr(
+            self, "_annotate_expression"
+        )
+        contents: t.List[t.List[exp.Expr]] = []
+        for argument in function.iter_expressions():
+            if isinstance(argument, exp.Lambda):
+                continue
+            annotate(argument, self._scope)
+            while isinstance(argument, (exp.Concat, exp.Reverse)):
+                # SQLGlot types these as text, but a lambda only gets the elements of an array.
+                argument = argument.this or argument.expressions[0]
+            contents.append(argument.type.expressions if argument.type else [])
+
+        firsts = [seq_get(content, 0) for content in contents]
+        if isinstance(function, exp.Reduce):
+            # The state and an element. DuckDB has no initial value and starts with an element.
+            initial = function.args.get("initial")
+            if not initial or isinstance(initial, exp.Placeholder):
+                return firsts[:1] * 2
+            return [initial.type, firsts[0]]
+        if isinstance(function, exp.ArraySort):
+            return firsts * 2
+        if contents and len(contents[0]) == 2:
+            # The key of a map and its value in each of the maps
+            return [firsts[0], *(seq_get(content, 1) for content in contents)]
+        return firsts
+
+    def _annotate_transform(self, expression: exp.Transform) -> None:
+        function = expression.expression
+        element_type = function.this.type if isinstance(function, exp.Lambda) else None
+        array_type = exp.DataType(
+            this=exp.DataType.Type.ARRAY,
+            expressions=[element_type.copy()] if element_type else [],
+            nested=True,
+        )
+        self._set_type(expression, array_type)
 
     def _delegate_spec(
         self,
