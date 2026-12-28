@@ -51,6 +51,27 @@ def kurtosis_from_kurtosis_pop(col: ColumnOrName) -> Column:
     return Column.invoke_anonymous_function(col, "KURTOSIS_POP")
 
 
+def _array_without_nulls(col: Column) -> Column:
+    return Column(
+        expression.ArrayFilter(
+            this=col.column_expression,
+            expression=expression.Lambda(
+                this=expression.Is(
+                    this=expression.column("x"), expression=expression.Null()
+                ).not_(),
+                expressions=[expression.to_identifier("x")],
+            ),
+        )
+    )
+
+
+def collect_list_from_array_agg(col: ColumnOrName) -> Column:
+    # Spark leaves nulls out of the collected array, but array_agg keeps them. Filtering the
+    # array rather than the aggregate also gives an empty array when every value is null and
+    # keeps the expression usable in a window.
+    return _array_without_nulls(Column.invoke_expression_over_column(col, expression.ArrayAgg))
+
+
 def collect_set_from_list_distinct(col: ColumnOrName) -> Column:
     collect_list = get_func_from_session("collect_list")
     return collect_list(Column(expression.Distinct(expressions=[Column(col).column_expression])))

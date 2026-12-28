@@ -749,6 +749,26 @@ def test_collect_set(get_session_and_func):
     assert sorted(df.select(collect_set(df.age)).first()[0]) == [2, 5]
 
 
+def test_collect_set_ignores_nulls(get_session_and_func):
+    session, collect_set = get_session_and_func("collect_set")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("dropping nulls from the collected array is only implemented for DuckDB")
+    df = session.createDataFrame([(1, 2), (1, None), (1, 5), (2, None)], ("group", "age"))
+    result = df.groupBy("group").agg(collect_set(df.age).alias("ages")).orderBy("group").collect()
+    assert sorted(result[0].ages) == [2, 5]
+    assert result[1].ages == []
+
+
+def test_collect_list_ignores_nulls(get_session_and_func):
+    session, collect_list = get_session_and_func("collect_list")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("dropping nulls from the collected array is only implemented for DuckDB")
+    df = session.createDataFrame([(1, 2), (1, None), (1, 2), (2, None)], ("group", "age"))
+    result = df.groupBy("group").agg(collect_list(df.age).alias("ages")).orderBy("group").collect()
+    assert sorted(result[0].ages) == [2, 2]
+    assert result[1].ages == []
+
+
 def test_hypot(get_session_and_func, get_func):
     session, hypot = get_session_and_func("hypot")
     lit = get_func("lit", session)
