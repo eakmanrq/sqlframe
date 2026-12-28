@@ -1860,6 +1860,13 @@ def sentences(
 
 @meta()
 def substring(str: ColumnOrName, pos: int, len: int) -> Column:
+    from sqlframe.base.function_alternatives import substring_with_nonnegative_length
+
+    session = _get_session()
+
+    if session._is_duckdb:
+        return substring_with_nonnegative_length(str, pos, len)
+
     return Column.ensure_col(str).substr(pos, len)
 
 

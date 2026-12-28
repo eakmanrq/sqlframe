@@ -1955,6 +1955,19 @@ def test_substring(get_session_and_func):
     assert df.select(substring(df.s, 1, 2).alias("s")).first()[0] == "ab"
 
 
+def test_substring_negative_length(get_session_and_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
+        pytest.skip("a negative length is only matched to Spark on DuckDB so far")
+    df = session.createDataFrame(
+        [(1, "abcdef", -1), (2, "abcdef", None), (3, "abcdef", 3)], ("id", "s", "n")
+    )
+    literal = df.select(substring(df.s, 2, -1).alias("v")).collect()
+    assert [row.v for row in literal] == ["", "", ""]
+    rows = df.select("id", substring(df.s, 2, df.n).alias("v")).orderBy("id").collect()
+    assert [row.v for row in rows] == ["", None, "bcd"]
+
+
 def test_substring_index(get_session_and_func):
     session, substring_index = get_session_and_func("substring_index")
     df = session.createDataFrame([("a.b.c.d",)], ["s"])
