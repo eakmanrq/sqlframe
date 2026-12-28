@@ -6,6 +6,7 @@ import typing as t
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
+from sqlglot.dialects import Hive
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 
@@ -32,6 +33,11 @@ def parse_preserving_bracket_offsets(
         # at parse time; recover source SQL once so original indices and offsets survive.
         return parse_preserving_bracket_offsets(query.sql(dialect=dialect), dialect)
     return query.copy() if copy_expr else query
+
+
+def truncates_casts(dialect: Dialect) -> bool:
+    """Whether a cast to a whole number cuts off the fraction in SQL of this dialect, as in Spark."""
+    return isinstance(dialect, Hive)
 
 
 def _extract_struct_field_type(

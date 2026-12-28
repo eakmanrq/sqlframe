@@ -31,7 +31,7 @@ from sqlframe.base.normalize import normalize_dict
 from sqlframe.base.readerwriter import _BaseDataFrameReader, _BaseDataFrameWriter
 from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parameters
 from sqlframe.base.table import _BaseTable
-from sqlframe.base.transforms import parse_preserving_bracket_offsets
+from sqlframe.base.transforms import parse_preserving_bracket_offsets, truncates_casts
 from sqlframe.base.udf import _BaseUDFRegistration
 from sqlframe.base.util import (
     get_column_mapping_from_schema_input,
@@ -547,6 +547,9 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 ),
                 dialect=self.input_dialect,
             )
+        if self._is_duckdb and truncates_casts(dialect) != truncates_casts(self.input_dialect):
+            for cast in expression.find_all(exp.Cast):
+                cast.set("truncates", truncates_casts(dialect))
         if qualify:
             expression = qualify_func(
                 expression,

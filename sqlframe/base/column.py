@@ -15,7 +15,7 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.schema import MappingSchema
 
 from sqlframe.base.exceptions import UnsupportedOperationError
-from sqlframe.base.transforms import ContainerTypeAnnotator
+from sqlframe.base.transforms import ContainerTypeAnnotator, truncates_casts
 from sqlframe.base.types import DataType
 from sqlframe.base.util import get_func_from_session, quote_preserving_alias_or_name
 
@@ -472,13 +472,15 @@ class Column:
     ) -> Column:
         from sqlframe.base.session import _BaseSession
 
+        session = _BaseSession()
         if isinstance(dataType, DataType):
             dataType = dataType.simpleString()
-        return Column(
-            exp.cast(
-                self.column_expression, dataType, dialect=dialect or _BaseSession().input_dialect
-            )
+        expression = exp.cast(
+            self.column_expression, dataType, dialect=dialect or session.input_dialect
         )
+        if session._is_duckdb and not truncates_casts(session.input_dialect):
+            expression.set("truncates", True)
+        return Column(expression)
 
     def startswith(self, value: t.Union[str, Column]) -> Column:
         value = self._lit(value) if not isinstance(value, Column) else value

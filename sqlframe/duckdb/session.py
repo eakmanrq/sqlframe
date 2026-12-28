@@ -7,7 +7,9 @@ from sqlglot import exp, parse_one
 from sqlglot.dialects import DuckDB
 
 from sqlframe.base.session import _BaseSession
+from sqlframe.base.transforms import truncates_casts
 from sqlframe.base.util import soundex
+from sqlframe.duckdb.casts import truncate_integer_casts
 from sqlframe.duckdb.catalog import DuckDBCatalog
 from sqlframe.duckdb.dataframe import DuckDBDataFrame
 from sqlframe.duckdb.readwriter import DuckDBDataFrameReader, DuckDBDataFrameWriter
@@ -118,6 +120,9 @@ class DuckDBSession(
         self._last_result = self._cur.execute(sql)
 
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
+        if isinstance(sql, exp.Expr) and isinstance(kwargs.get("dialect") or DuckDB(), DuckDB):
+            sql = truncate_integer_casts(sql, truncates_casts(self.input_dialect))
+
         import duckdb
 
         duckdb_v2 = tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0)
