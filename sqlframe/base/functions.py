@@ -669,7 +669,7 @@ def first(col: ColumnOrName, ignorenulls: t.Optional[bool] = None) -> Column:
                     expression=expression.Where(
                         this=expression.Not(
                             this=expression.Is(
-                                this=Column.ensure_col(col).expression,
+                                this=Column.ensure_col(col).column_expression,
                                 expression=expression.Null(),
                             )
                         )
@@ -729,7 +729,7 @@ def last(col: ColumnOrName, ignorenulls: t.Optional[bool] = None) -> Column:
                     expression=expression.Where(
                         this=expression.Not(
                             this=expression.Is(
-                                this=Column.ensure_col(col).expression,
+                                this=Column.ensure_col(col).column_expression,
                                 expression=expression.Null(),
                             )
                         )

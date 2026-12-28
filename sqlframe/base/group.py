@@ -100,9 +100,19 @@ class _BaseGroupedData(t.Generic[DF]):
 
             # Create the base query with group by columns, pivot column, and aggregation columns
             select_cols = []
+            final_group_by_cols = []
             # Add group by columns
-            for col in self.group_by_cols:
-                select_cols.append(col.expression)  # type: ignore
+            for i, col in enumerate(self.group_by_cols):
+                if col.is_alias:
+                    # The final select needs a name for it, and the alias may be the name of another column
+                    name = f"__group_{i}__"
+                    select_cols.append(exp.alias_(col.column_expression, name))
+                    final_group_by_cols.append(
+                        exp.alias_(exp.column(name), col.expression.args["alias"])
+                    )
+                else:
+                    select_cols.append(col.expression)
+                    final_group_by_cols.append(col.column_expression)
             # Add pivot column
             select_cols.append(Column.ensure_col(self.pivot_col).expression)
             # Add the value columns that will be aggregated
@@ -199,9 +209,7 @@ class _BaseGroupedData(t.Generic[DF]):
                         )
                     final_select_in_values.append(new_col)
 
-            expression = exp.select(
-                *[x.column_expression for x in self.group_by_cols] + final_select_in_values  # type: ignore
-            ).from_(subquery)
+            expression = exp.select(*final_group_by_cols + final_select_in_values).from_(subquery)
 
             return self._df.copy(expression=expression)
 
@@ -229,7 +237,10 @@ class _BaseGroupedData(t.Generic[DF]):
             # Spark supports having an empty grouping_id which means all of the columns but other dialects
             # like duckdb don't support this so we expand the grouping_id to include all of the columns
             if col.column_expression.this == "GROUPING_ID":
-                col.column_expression.set("expressions", [x.expression for x in group_by_cols])  # type: ignore
+                col.column_expression.set(
+                    "expressions",
+                    [x.column_expression for x in group_by_cols],  # type: ignore
+                )
         expression = expression.select(*[x.expression for x in group_by_cols + cols], append=False)  # type: ignore
         return self._df.copy(expression=expression)
 

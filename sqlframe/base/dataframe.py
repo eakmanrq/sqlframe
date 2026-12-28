@@ -640,7 +640,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             )
             if hint_name in JOIN_HINTS
             else exp.Anonymous(
-                this=hint_name, expressions=[parameter.expression for parameter in args]
+                this=hint_name, expressions=[parameter.column_expression for parameter in args]
             )
         )
         new_df = self.copy()
@@ -1343,6 +1343,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         *,
         remove_identifier_if_possible: bool = True,
     ) -> Column:
+        from sqlframe.base.column import Column
+
         join_columns = self._ensure_and_normalize_cols(
             join_columns,
             join_expression,
@@ -1351,6 +1353,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         if len(join_columns) > 1:
             join_columns = [functools.reduce(lambda x, y: x & y, join_columns)]
         join_clause = join_columns[0]
+        if join_clause.is_alias:
+            # Every function has an alias, which SQL doesn't allow in a condition
+            join_clause = Column(join_clause.column_expression)
         return join_clause
 
     @operation(Operation.FROM)
@@ -1474,7 +1479,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     @operation(Operation.ORDER_BY)
     def orderBy(
         self,
-        *cols: t.Union[str, Column],
+        *cols: t.Union[str, Column, t.List[t.Union[str, Column]]],
         ascending: t.Optional[t.Union[t.Any, t.List[t.Any]]] = None,
     ) -> Self:
         """
@@ -1482,7 +1487,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         has irregular behavior and can result in runtime errors. Users shouldn't be mixing the two anyways so this
         is unlikely to come up.
         """
-        columns = self._ensure_and_normalize_cols(cols)
+        columns = self._ensure_and_normalize_cols(list(flatten(cols)))
         pre_ordered_col_indexes = [
             i for i, col in enumerate(columns) if isinstance(col.expression, exp.Ordered)
         ]
@@ -1494,6 +1499,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         assert len(columns) == len(ascending), (
             "The length of items in ascending must equal the number of columns provided"
         )
+        for i, col in enumerate(columns):
+            if col.is_alias:
+                # Every function has an alias, which SQL doesn't allow in an ordering
+                columns[i] = col.asc() if ascending[i] else col.desc()
+                pre_ordered_col_indexes.append(i)
         col_and_ascending = list(zip(columns, ascending))
         order_by_columns = [
             (
@@ -1995,6 +2005,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
         column_names = {normalize_name(name) for name in column_names}
 
+        # Like Spark, only drop plain columns. A function or an alias can have the name of a column.
+        column_objs = [col for col in self._ensure_list_of_columns(column_objs) if col.is_column]
+
         # Normalize only the Column objects (strings will be handled as unqualified)
         drop_cols = self._ensure_and_normalize_cols(column_objs) if column_objs else []
 
@@ -2178,7 +2191,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         +-----+----+-----+
         """
 
-        columns = self._ensure_and_normalize_cols(cols)
+        columns = self._ensure_and_normalize_cols(list(flatten(cols)))
         grouping_columns: t.List[t.List[Column]] = []
         for i in reversed(range(len(columns) + 1)):
             grouping_columns.extend([list(x) for x in itertools.combinations(columns, i)])
@@ -2283,7 +2296,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         for value in value_columns:
             selects.append(
                 exp.select(
-                    *[x.column_expression for x in id_columns],
+                    *[x.expression for x in id_columns],
                     F.lit(value.alias_or_name).alias(variableColumnName).expression,
                     value.alias(valueColumnName).expression,
                 ).from_(df.expression.ctes[-1].alias_or_name)

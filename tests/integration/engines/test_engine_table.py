@@ -128,6 +128,31 @@ def test_update_table(cleanup_employee_df: BaseDataFrame, caplog):
     )
 
 
+@pytest.mark.parametrize("alias", [None, "other", "age"])
+def test_update_table_function(cleanup_employee_df: BaseDataFrame, get_func, alias):
+    session = cleanup_employee_df.session
+    if isinstance(session, SparkSession):
+        pytest.skip("Engine doesn't support update")
+    length = get_func("length", session)
+    cleanup_employee_df.write.saveAsTable("update_employee")
+    df = session.read.table("update_employee")
+    value = length(df.lname)
+
+    df.update(
+        set_={"age": value.alias(alias) if alias else value, "fname": df.fname.substr(1, 2)},
+        where=df.employee_id < 3,
+    ).execute()
+
+    df2 = session.read.table("update_employee").select("employee_id", "fname", "age")
+    assert sorted(df2.collect()) == [
+        Row(employee_id=1, fname="Ja", age=8),
+        Row(employee_id=2, fname="Jo", age=5),
+        Row(employee_id=3, fname="Kate", age=37),
+        Row(employee_id=4, fname="Claire", age=27),
+        Row(employee_id=5, fname="Hugo", age=29),
+    ]
+
+
 def test_delete_table(cleanup_employee_df: BaseDataFrame, caplog):
     session = cleanup_employee_df.session
     if isinstance(
@@ -219,6 +244,45 @@ def test_merge_table_simple(cleanup_employee_df: BaseDataFrame, caplog):
         Row(employee_id=4, fname="Claire", lname="Littleton", age=27, store_id=2),
         Row(employee_id=5, fname="Hugo", lname="Reyes", age=29, store_id=100),
         Row(employee_id=6, fname="Mary", lname="Sue", age=21, store_id=45),
+    ]
+
+
+@pytest.mark.parametrize("alias", [None, "other", "age"])
+def test_merge_table_function(cleanup_employee_df: BaseDataFrame, get_func, alias):
+    session = cleanup_employee_df.session
+    if isinstance(session, (DuckDBSession, RedshiftSession, SparkSession)):
+        pytest.skip("Engine doesn't support merge")
+    lit, startswith, upper = (get_func(name, session) for name in ("lit", "startswith", "upper"))
+    cleanup_employee_df.write.saveAsTable("merge_employee")
+    df = session.read.table("merge_employee")
+    df2 = session.createDataFrame(
+        [("Ja", "a"), ("Jo", "b"), ("Ma", "c"), ("Ze", "d")], ["prefix", "new_name"]
+    )
+
+    def aliased(column):
+        return column.alias(alias) if alias else column
+
+    df.merge(
+        df2,
+        condition=aliased(startswith(df.fname, df2.prefix)),
+        clauses=[
+            WhenMatched(condition=aliased(startswith(df.lname, lit("Lo")))).update(
+                set_={"lname": aliased(upper(df2.new_name))}
+            ),
+            WhenNotMatched(condition=aliased(startswith(df2.prefix, lit("M")))).insert(
+                values={"employee_id": lit(6), "lname": aliased(upper(df2.new_name))}
+            ),
+        ],
+    ).execute()
+
+    df_merged = session.read.table("merge_employee").select("employee_id", "lname")
+    assert sorted(df_merged.collect()) == [
+        Row(employee_id=1, lname="Shephard"),
+        Row(employee_id=2, lname="B"),
+        Row(employee_id=3, lname="Austen"),
+        Row(employee_id=4, lname="Littleton"),
+        Row(employee_id=5, lname="Reyes"),
+        Row(employee_id=6, lname="C"),
     ]
 
 

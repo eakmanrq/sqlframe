@@ -615,6 +615,29 @@ def test_join_hint_leaves_the_hinted_ctes_intact(standalone_session: StandaloneS
                 assert child.parent is node
 
 
+@pytest.mark.parametrize("alias", [None, "other"])
+def test_join_and_order_by_function_without_its_alias(
+    standalone_session: StandaloneSession, alias: t.Optional[str]
+):
+    def aliased(column):
+        return column.alias(alias) if alias else column
+
+    left = _id_value_dataframe(standalone_session).alias("a")
+    right = _id_value_dataframe(standalone_session).alias("b")
+    condition = F.coalesce(F.col("a.id") == F.col("b.id"), F.lit(False))
+
+    joined = left.join(right, aliased(condition))
+    ordered = left.orderBy(aliased(F.abs("value")), aliased(F.abs("id")), ascending=[False, True])
+
+    on = joined.expression.args["joins"][-1].args["on"]
+    for column in on.find_all(exp.Column):
+        column.set("table", None)
+    assert on.sql(dialect="spark") == "COALESCE(id = id, FALSE)"
+    assert ordered.expression.args["order"].sql(dialect="spark").strip() == (
+        "ORDER BY ABS(value) DESC, ABS(id) ASC"
+    )
+
+
 def test_dropna_sql_avoids_num_nulls_helper_and_preserves_user_column(
     standalone_session: StandaloneSession,
 ):
