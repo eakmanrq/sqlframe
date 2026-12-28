@@ -52,6 +52,75 @@ def test_try_to_timestamp_milliseconds(session):
     ]
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("2024-01-02 09:05:06.999", 1704186306),
+        ("1969-12-31 23:59:58.250", -1),
+    ],
+)
+@pytest.mark.parametrize("function", ["unix_timestamp", "to_unix_timestamp", "sql"])
+def test_unix_timestamp_milliseconds(session, value, expected, function):
+    fmt = "yyyy-MM-dd HH:mm:ss.SSS"
+    df = session.createDataFrame([(value,)], ["t"])
+    if function == "sql":
+        result = session.sql(f"SELECT unix_timestamp('{value}', '{fmt}')").first()[0]
+    else:
+        column = getattr(F, function)("t", F.lit(fmt) if function == "to_unix_timestamp" else fmt)
+        result = df.select(column).first()[0]
+    assert type(result) is int
+    assert result == expected
+
+
+def test_nested_unix_timestamp_milliseconds(session):
+    df = session.sql(
+        "SELECT unix_timestamp(from_unixtime("
+        "unix_timestamp('1969-12-31 23:59:58.250', 'yyyy-MM-dd HH:mm:ss.SSS'), "
+        "'yyyy-MM-dd HH:mm:ss'), 'yyyy-MM-dd HH:mm:ss')"
+    )
+    assert df.first() == (-1,)
+
+
+@pytest.mark.parametrize("function", ["to_timestamp", "try_to_timestamp"])
+def test_parse_nine_fraction_digits(session, function):
+    fmt = "yyyy-MM-dd HH:mm:ss.SSSSSSSSS"
+    df = session.createDataFrame([("2024-01-02 09:05:06.123456000",)], ["t"])
+    with pytest.raises(ValueError, match="SSSSSSSSS"):
+        df.select(
+            getattr(F, function)("t", F.lit(fmt) if function == "try_to_timestamp" else fmt)
+        ).collect()
+
+
+def test_format_nine_fraction_digits(session):
+    df = session.createDataFrame([(datetime.datetime(2024, 1, 2, 9, 5, 6, 123456),)], ["t"])
+    with pytest.raises(ValueError, match="SSSSSSSSS"):
+        df.select(F.date_format("t", "yyyy-MM-dd HH:mm:ss.SSSSSSSSS")).collect()
+
+
+def test_format_contiguous_milliseconds(session):
+    df = session.createDataFrame([(datetime.datetime(2024, 1, 2, 9, 5, 6, 123456),)], ["t"])
+    assert df.select(F.date_format("t", "HHmmssSSS")).first() == ("090506123",)
+
+
+def test_from_unixtime_contiguous_milliseconds(session):
+    df = session.createDataFrame([(1704186306,)], ["t"])
+    assert df.select(F.from_unixtime("t", "HHmmssSSS")).first() == ("090506000",)
+
+
+def test_format_contiguous_two_fraction_digits(session):
+    df = session.createDataFrame([(datetime.datetime(2024, 1, 2, 9, 5, 6, 123456),)], ["t"])
+    assert df.select(F.date_format("t", "HHmmssSS")).first() == ("090506SS",)
+
+
+@pytest.mark.parametrize("function", ["to_timestamp", "try_to_timestamp"])
+def test_parse_contiguous_milliseconds(session, function):
+    fmt = "yyyy-MM-dd HHmmssSSS"
+    df = session.createDataFrame([("2024-01-02 090506123",)], ["t"])
+    assert df.select(
+        getattr(F, function)("t", F.lit(fmt) if function == "try_to_timestamp" else fmt)
+    ).first() == (datetime.datetime(2024, 1, 2, 9, 5, 6, 123000),)
+
+
 def test_dayofweek_uses_spark_numbering(session):
     df = session.createDataFrame([("2015-04-05",), ("2015-04-11",), (None,)], ["dt"])
 

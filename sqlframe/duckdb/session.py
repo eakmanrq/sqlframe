@@ -35,13 +35,32 @@ class _DuckDBV2(DuckDB):
 
 
 _SPARK_TIMEZONE_KEY = "spark.sql.session.timeZone"
-_SPARK_MILLISECONDS = re.compile(r"(?<!S)SSS(?!S)")
+_SPARK_MILLISECONDS = re.compile(r"(%-?S)?(S+)")
 
 
-def _normalize_milliseconds(node: exp.Expr) -> exp.Expr:
+def _millisecond_format(fmt: str, needs_mapping: bool) -> str:
+    if needs_mapping:
+        fmt = _SPARK_MILLISECONDS.sub(
+            lambda m: (m[1] or "") + ("%f_three" if len(m[2]) == 3 else m[2]), fmt
+        )
+    if "%f%f_three" in fmt:
+        raise ValueError("DuckDB does not support the Spark SSSSSSSSS time format")
+    return fmt
+
+
+def _normalize_milliseconds(node: exp.Expr, needs_mapping: bool) -> exp.Expr:
     if node.arg_key == "format" and isinstance(node, exp.Literal) and node.is_string:
-        node.set("this", _SPARK_MILLISECONDS.sub("%f_three", node.this))
+        node.set("this", _millisecond_format(node.this, needs_mapping))
     return node
+
+
+def _truncate_str_to_unix(sql: exp.Expr) -> exp.Expr:
+    for node in reversed(list(sql.find_all(exp.StrToUnix))):
+        truncated = exp.cast(exp.Trunc(this=node.copy()), "BIGINT")
+        if node is sql:
+            return truncated
+        node.replace(truncated)
+    return sql
 
 
 class _DuckDBRuntimeConfig:
@@ -139,10 +158,12 @@ class DuckDBSession(
         time_format = super().format_strftime(value)
         if not isinstance(time_format, exp.Literal) or not time_format.is_string:
             return time_format
-        fmt = time_format.this
-        if self._needs_millisecond_mapping:
-            fmt = _SPARK_MILLISECONDS.sub("%f_three", fmt)
+        fmt = _millisecond_format(time_format.this, self._needs_millisecond_mapping)
         if "%f_three" in fmt:
+            import duckdb
+
+            if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+                raise ValueError("DuckDB 1.3 or later is required to parse Spark SSS time formats")
             return exp.Literal.string(
                 fmt.replace("%f_three", DuckDB.INVERSE_TIME_MAPPING["%f_three"])
             )
@@ -154,13 +175,10 @@ class DuckDBSession(
         duckdb_v2 = tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0)
         dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
         kwargs.setdefault("dialect", dialect)
-        if (
-            self._needs_millisecond_mapping
-            and isinstance(kwargs["dialect"], DuckDB)
-            and isinstance(sql, exp.Expr)
-        ):
+        if isinstance(kwargs["dialect"], DuckDB) and isinstance(sql, exp.Expr):
             # Older SQLGlot leaves SSS in format literals, including those parsed from SQL.
-            sql = sql.transform(_normalize_milliseconds)
+            sql = sql.transform(_normalize_milliseconds, self._needs_millisecond_mapping)
+            sql = _truncate_str_to_unix(sql)
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.

@@ -1,3 +1,6 @@
+import datetime
+
+import duckdb
 import pytest
 from duckdb import ConnectionException
 from sqlglot import exp
@@ -313,3 +316,26 @@ def test_dropna_uses_owning_session_dialect_after_session_switch(prepare, kwargs
     StandaloneSession()
 
     assert df.dropna(**kwargs).collect() == [Row(id=2, payload=3)]
+
+
+def test_try_to_timestamp_short_milliseconds():
+    session = DuckDBSession()
+    df = session.createDataFrame(
+        [("2024-01-02 09:05:06.7", "2024-01-02 09:05:06.700", "2024-01-02 09:05:06.700000")],
+        ["t", "millis", "micros"],
+    )
+    fmt = F.lit("yyyy-MM-dd HH:mm:ss.SSS")
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+        with pytest.raises(ValueError, match="DuckDB 1.3"):
+            df.select(F.try_to_timestamp("t", fmt)).collect()
+    else:
+        assert df.select(F.try_to_timestamp("t", fmt)).first() == (
+            datetime.datetime(2024, 1, 2, 9, 5, 6, 700000),
+        )
+    assert (
+        df.select(
+            F.to_timestamp("millis", "yyyy-MM-dd HH:mm:ss.SSS"),
+            F.try_to_timestamp("micros", F.lit("yyyy-MM-dd HH:mm:ss.SSSSSS")),
+        ).first()
+        == (datetime.datetime(2024, 1, 2, 9, 5, 6, 700000),) * 2
+    )
