@@ -43,6 +43,16 @@ def test_update_with_lambda(session):
     assert session._conn.execute("SELECT * FROM t").fetchall() == [(1, 12, [1, 2])]
 
 
+def test_delete_with_lambda_parameter_named_like_table(session):
+    session._conn.execute("CREATE TABLE item AS SELECT 5 AS price, [{'price': 1}] AS items")
+    df = session.table("item")
+
+    delete = df.delete(F.size(F.filter(df.items, lambda item: item["price"] < df.price)) == 1)
+
+    # Spark would read `item.price` as the field of a parameter called `item`.
+    assert "item_1 -> item_1['price'] < item.price" in delete.expression.sql(dialect="spark")
+
+
 @pytest.mark.skipif(duckdb.__version__ < "1.4", reason="MERGE needs DuckDB 1.4")
 @pytest.mark.parametrize(
     "column, value, expected",
