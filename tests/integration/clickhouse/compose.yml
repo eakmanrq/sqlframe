@@ -1,6 +1,6 @@
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:26.12.9.19
+    image: clickhouse/clickhouse-server:26.12.10.4
     ports:
       - "127.0.0.1::8123"
     environment:
