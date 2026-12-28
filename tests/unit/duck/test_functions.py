@@ -1,6 +1,8 @@
+import datetime
 import math
 
 import pytest
+from duckdb import InvalidInputException
 from sqlglot import exp
 
 from sqlframe.duckdb import DuckDBSession, Window
@@ -10,6 +12,44 @@ from sqlframe.duckdb import functions as F
 @pytest.fixture
 def session():
     return DuckDBSession()
+
+
+def test_date_format_milliseconds(session):
+    df = session.createDataFrame([(datetime.datetime(2024, 1, 2, 9, 5, 6, 123456),)], ["t"])
+    fmt = "yyyy-MM-dd HH:mm:ss"
+    assert df.select(
+        F.date_format("t", fmt + ".SSS"),
+        F.date_format("t", fmt),
+        F.date_format("t", fmt + ".SSSSSS"),
+    ).first() == ("2024-01-02 09:05:06.123", "2024-01-02 09:05:06", "2024-01-02 09:05:06.123456")
+
+
+def test_parse_milliseconds(session):
+    fmt = "yyyy/MM/dd HH:mm:ss.SSS"
+    df = session.createDataFrame([("2024/01/02 09:05:06.007",)], ["t"])
+    assert df.select(F.to_timestamp("t", fmt), F.to_date("t", fmt)).first() == (
+        datetime.datetime(2024, 1, 2, 9, 5, 6, 7000),
+        datetime.date(2024, 1, 2),
+    )
+    with pytest.raises(InvalidInputException):
+        df.select(F.to_timestamp("t", "yyyy-MM-dd HH:mm:ss.SSS")).collect()
+
+
+def test_milliseconds_in_sql(session):
+    df = session.sql(
+        "SELECT to_timestamp('2024-01-02 09:05:06.123', 'yyyy-MM-dd HH:mm:ss.SSS'), 'SSS'"
+    )
+    assert df.first() == (datetime.datetime(2024, 1, 2, 9, 5, 6, 123000), "SSS")
+
+
+def test_try_to_timestamp_milliseconds(session):
+    df = session.createDataFrame([("2024-01-02 09:05:06.123",), ("invalid",), (None,)], ["t"])
+    result = df.select(F.try_to_timestamp("t", F.lit("yyyy-MM-dd HH:mm:ss.SSS"))).collect()
+    assert [row[0] for row in result] == [
+        datetime.datetime(2024, 1, 2, 9, 5, 6, 123000),
+        None,
+        None,
+    ]
 
 
 def test_dayofweek_uses_spark_numbering(session):
