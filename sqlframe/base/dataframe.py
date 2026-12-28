@@ -744,6 +744,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         if any(bracket_offsets):
             sql = f"{sql}\0{bracket_offsets!r}"
+        array_contains = tuple(
+            node.meta.get("sqlframe_array_contains", False)
+            for node in expression.find_all(exp.ArrayContains)
+        )
+        if any(array_contains):
+            sql = f"{sql}\0array_contains={array_contains!r}"
         value = sql.encode("utf-8")
         hash = f"t{zlib.crc32(value)}"[:9]
         return self.session._normalize_string(hash)
@@ -878,14 +884,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             if select_expression.find(exp.BitwiseNot):
                 parenthesize_bitwise_not(select_expression)
 
-            # Already typed array bindings need no inference over unrelated lambdas.
-            if any(
-                not (
-                    isinstance(bracket.this, (exp.StructExtract, exp.Transform))
-                    and bracket.this.is_type(exp.DataType.Type.ARRAY)
-                )
-                for bracket in select_expression.find_all(exp.Bracket)
-            ) or select_expression.find(exp.DPipe):
+            if select_expression.find(exp.Bracket) or select_expression.find(exp.DPipe):
                 # Bracket generation needs container types to distinguish map keys
                 # from array positions, even when query optimization is disabled.
                 # Array DPipe also needs ARRAY types so dialects like Trino do not

@@ -5,6 +5,7 @@ from functools import cached_property
 
 from sqlglot import Dialect, exp, parse_one
 from sqlglot.dialects import DuckDB
+from sqlglot.helper import find_new_name
 
 from sqlframe.base.session import _BaseSession
 from sqlframe.base.util import soundex
@@ -27,6 +28,51 @@ class _DuckDBV2(DuckDB):
             expression = expression.copy()
             expression.set("colon", True)
             return super().lambda_sql(expression, *args, **kwargs)
+
+
+def _can_inline(value: exp.Expr) -> bool:
+    if isinstance(value, (exp.Cast, exp.Neg)):
+        return _can_inline(value.this)
+    if isinstance(value, exp.Array):
+        return all(_can_inline(item) for item in value.expressions)
+    return isinstance(value, (exp.Column, exp.Literal, exp.Boolean, exp.Null))
+
+
+def _expand_array_contains(node: exp.Expr) -> exp.Expr:
+    if not isinstance(node, exp.ArrayContains) or not node.meta.get("sqlframe_array_contains"):
+        return node
+
+    names = {col.name.lower() for col in node.find_all(exp.Column)}
+    bound = exp.to_identifier(find_new_name(names, "_bound"))
+    fields = []
+
+    def unpack(array: exp.Expr) -> exp.Bracket:
+        array.type = exp.DataType.build("ARRAY")
+        return exp.Bracket(this=array, expressions=[exp.Literal.number(0)])
+
+    def bind(value: exp.Expr, name: str) -> exp.Expr:
+        if _can_inline(value):
+            return value
+        # DuckDB 1.x can resolve a bare lambda parameter in a struct to a same-named column.
+        fields.append(
+            exp.PropertyEQ(this=exp.to_identifier(name), expression=exp.Array(expressions=[value]))
+        )
+        return unpack(exp.StructExtract(this=bound, expression=exp.Literal.string(name)))
+
+    items = bind(node.this, "items")
+    needle = bind(node.expression, "needle")
+    found = exp.ArrayContains(this=items, expression=needle)
+    has_null = exp.ArraySize(this=items) > exp.ArraySize(this=exp.ArrayCompact(this=items))
+    unknown = exp.or_(needle.is_(exp.Null()), exp.and_(exp.not_(found), has_null))
+    check = exp.case().when(unknown, exp.Null()).else_(found)
+    if not fields:
+        return check
+    return unpack(
+        exp.Transform(
+            this=exp.Array(expressions=[exp.Struct(expressions=fields)]),
+            expression=exp.Lambda(this=check, expressions=[bound]),
+        )
+    )
 
 
 _SPARK_TIMEZONE_KEY = "spark.sql.session.timeZone"
@@ -120,13 +166,27 @@ class DuckDBSession(
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
         import duckdb
 
-        duckdb_v2 = tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0)
-        dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
-        if kwargs.get("dialect") is None:
-            kwargs["dialect"] = dialect
+        dialect = Dialect.get_or_raise(kwargs.get("dialect") or DuckDB)
+        if not isinstance(dialect, DuckDB):
+            return super()._to_sql(sql, **kwargs)
+
+        version = (
+            duckdb.__version__
+            if dialect.version == DuckDB().version
+            else ".".join(map(str, dialect.version))
+        )
+        duckdb_v2 = tuple(map(int, version.split(".")[:2])) >= (2, 0)
+        dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(
+            version=version,
+            normalization_strategy=dialect.normalization_strategy,
+            **dialect.settings,
+        )
+        kwargs["dialect"] = dialect
+        if isinstance(sql, exp.Expr) and sql.find(exp.ArrayContains):
+            # Expand nested calls inside out after the optimizer has inlined any columns.
+            sql = exp.replace_tree(sql.copy(), _expand_array_contains)
         generated_sql = super()._to_sql(sql, **kwargs)
-        is_duckdb_output = isinstance(Dialect.get_or_raise(kwargs["dialect"]), DuckDB)
-        if duckdb_v2 and is_duckdb_output and " -> " in generated_sql:
+        if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.
             parsed = parse_one(generated_sql, dialect="duckdb")
             if parsed.find(exp.Lambda):

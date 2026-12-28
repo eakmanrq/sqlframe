@@ -159,9 +159,9 @@ def test_array_contains_generates_sql(session):
     df = session.createDataFrame([([1, None], 2)], ["items", "needle"])
     result = df.select(F.array_contains("items", F.col("needle")))
 
-    # The default output dialect is Spark, which keeps the arrow lambda syntax.
     spark_sql = result.sql()
-    assert "`_bound` -> CASE" in spark_sql
+    assert "ARRAY_CONTAINS(" in spark_sql
+    assert "->" not in spark_sql
     assert "LIST_EXTRACT" not in spark_sql
     duckdb_sql = result.sql(dialect=f"duckdb, version={duckdb.__version__}")
     assert session._conn.execute(duckdb_sql).fetchall() == [(None,)]
