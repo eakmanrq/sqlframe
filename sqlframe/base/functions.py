@@ -2461,10 +2461,9 @@ def posexplode(col: ColumnOrName) -> Column:
 
 @meta(unsupported_engines=["duckdb", "postgres", "snowflake"])
 def explode_outer(col: ColumnOrName) -> Column:
-    # In sqlglot v30+, ExplodeOuter became a trait and can't be instantiated directly.
-    # Use _ExplodeOuter (Explode + ExplodeOuter combined class) when available.
-    expr_cls = getattr(expression, "_ExplodeOuter", expression.ExplodeOuter)
-    return Column.invoke_expression_over_column(col, expr_cls)
+    # SQLGlot's ExplodeOuter is a trait that can't be instantiated directly, so use the class that
+    # combines it with Explode.
+    return Column.invoke_expression_over_column(col, expression._ExplodeOuter)
 
 
 @meta(unsupported_engines=["duckdb", "postgres", "snowflake"])
