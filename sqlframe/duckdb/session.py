@@ -3,7 +3,7 @@ from __future__ import annotations
 import typing as t
 from functools import cached_property
 
-from sqlglot import exp, parse_one
+from sqlglot import Dialect, exp, parse_one
 from sqlglot.dialects import DuckDB
 
 from sqlframe.base.session import _BaseSession
@@ -122,9 +122,11 @@ class DuckDBSession(
 
         duckdb_v2 = tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0)
         dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
-        kwargs.setdefault("dialect", dialect)
+        if kwargs.get("dialect") is None:
+            kwargs["dialect"] = dialect
         generated_sql = super()._to_sql(sql, **kwargs)
-        if duckdb_v2 and " -> " in generated_sql:
+        is_duckdb_output = isinstance(Dialect.get_or_raise(kwargs["dialect"]), DuckDB)
+        if duckdb_v2 and is_duckdb_output and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.
             parsed = parse_one(generated_sql, dialect="duckdb")
             if parsed.find(exp.Lambda):

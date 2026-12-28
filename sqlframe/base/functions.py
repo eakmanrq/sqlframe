@@ -13,6 +13,7 @@ from sqlglot.helper import ensure_list
 from sqlglot.helper import flatten as _flatten
 
 from sqlframe.base.column import Column
+from sqlframe.base.decorators import _with_auto_alias_source
 from sqlframe.base.decorators import func_metadata as meta
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.util import (
@@ -2276,11 +2277,41 @@ def array_contains(col: ColumnOrName, value: ColumnOrLiteral) -> Column:
         col, expression.ArrayContains, expression=value.column_expression
     )
     if session._is_duckdb:
+        bound = expression.to_identifier("_bound")
+
+        def unpack(items: Column) -> Column:
+            # UPDATE and DELETE do not run the DataFrame container type annotator.
+            items.column_expression.type = expression.DataType.build("ARRAY")
+            return items.getItem(0)
+
+        def field(name: str) -> Column:
+            extracted = expression.StructExtract(
+                this=bound, expression=expression.Literal.string(name)
+            )
+            return unpack(Column(extracted))
+
+        # DuckDB 1.x can resolve a bare lambda parameter in a struct to a same-named column.
+        fields = [array(Column.ensure_col(col)).alias("items")]
+        items = field("items")
+        # Leave literals inline so DuckDB can coerce them to the element type.
+        needle = value
+        if not isinstance(value.column_expression, expression.Literal):
+            fields.append(array(value).alias("needle"))
+            needle = field("needle")
+
+        found = Column.invoke_expression_over_column(
+            items, expression.ArrayContains, expression=needle.column_expression
+        )
         # Spark returns NULL on a miss if the array contains a NULL element.
-        has_null = size(col) > size(array_compact(col))
-        unknown = value.isNull() | (~result & has_null)
-        # Strip the inner alias so @meta names the column after array_contains.
-        return Column(when(unknown, lit_func(None)).otherwise(result).column_expression)
+        has_null = size(items) > size(array_compact(items))
+        unknown = needle.isNull() | (~found & has_null)
+        check = when(unknown, lit_func(None)).otherwise(found).column_expression
+        checked = Column.invoke_expression_over_column(
+            array(struct(fields)),
+            expression.Transform,
+            expression=expression.Lambda(this=check, expressions=[bound]),
+        )
+        return _with_auto_alias_source(unpack(checked), result.column_expression)
     return result
 
 
