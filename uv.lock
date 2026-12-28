@@ -3515,7 +3515,7 @@ requires-dist = [
     { name = "redshift-connector", marker = "extra == 'redshift'", specifier = ">=2.1.14,<2.3.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4.4,<0.18" },
     { name = "snowflake-connector-python", extras = ["secure-local-storage"], marker = "extra == 'snowflake'", specifier = ">=4.7.3,<6" },
-    { name = "sqlglot", specifier = ">=30.0.0,<30.42" },
+    { name = "sqlglot", specifier = ">=30.2.0,<30.42" },
     { name = "trino", marker = "extra == 'trino'", specifier = ">=0.330,<1" },
     { name = "ty", marker = "extra == 'dev'", specifier = ">=0.0.18" },
     { name = "types-psycopg2", marker = "extra == 'dev'", specifier = ">=2.9,<3" },
