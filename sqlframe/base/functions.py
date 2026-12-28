@@ -13,6 +13,7 @@ from sqlglot.helper import ensure_list
 from sqlglot.helper import flatten as _flatten
 
 from sqlframe.base.column import Column
+from sqlframe.base.decorators import _with_auto_alias_source
 from sqlframe.base.decorators import func_metadata as meta
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.util import (
@@ -2402,12 +2403,28 @@ def array_distinct(col: ColumnOrName) -> Column:
     session = _get_session()
 
     if session._is_duckdb:
-        # DuckDB's LIST_DISTINCT removes nulls, but we need to preserve them
-        # Check if original array contains null and append it back if needed
-        original_col = Column.ensure_col(col)
-        distinct_result = Column.invoke_expression_over_column(col, expression.ArrayDistinct)
-        has_null = array_position(original_col, lit(None)) > lit(0)
-        return when(has_null, array_append(distinct_result, lit(None))).otherwise(distinct_result)
+        # Bind the array once so the null check and LIST_DISTINCT see the same values.
+        items = Column(expression.Var(this="items"))
+        distinct = Column.invoke_expression_over_column(items, expression.ArrayDistinct)
+        # ARRAY_POSITION cannot find NULL on DuckDB 1.2, so compare lengths instead.
+        non_null = array_compact(items)
+        has_null = size(items) > size(non_null)
+        # Spark keeps NULL in ARRAY_DISTINCT, so generated Spark SQL must append to non_null.
+        distinct_non_null = Column.invoke_expression_over_column(non_null, expression.ArrayDistinct)
+        result = when(has_null, array_append(distinct_non_null, lit(None))).otherwise(distinct)
+        transform = expression.Transform(
+            this=array(col).column_expression,
+            expression=expression.Lambda(
+                this=result.column_expression, expressions=[items.column_expression]
+            ),
+        )
+        # With a known type, the subscript does not trigger type inference over the whole query.
+        transform.type = expression.DataType.build("ARRAY")
+        # Name columns as if this were still CASE WHEN ... > 0 THEN ... ELSE ARRAY_DISTINCT(col) END.
+        source = Column.invoke_expression_over_column(col, expression.ArrayDistinct)
+        named = when(lit(None) > lit(0), source).otherwise(source)
+        bound = _with_auto_alias_source(element_at(Column(transform), 1), named.column_expression)
+        return bound.alias(named.alias_or_name)
 
     return Column.invoke_expression_over_column(col, expression.ArrayDistinct)
 
@@ -2426,15 +2443,16 @@ def array_intersect(col1: ColumnOrName, col2: ColumnOrName) -> Column:
 
 @meta(unsupported_engines=["postgres"])
 def array_union(col1: ColumnOrName, col2: ColumnOrName) -> Column:
-    from sqlframe.base.function_alternatives import (
-        array_union_using_array_concat,
-        array_union_using_list_concat,
-    )
+    from sqlframe.base.function_alternatives import array_union_using_array_concat
 
     session = _get_session()
 
     if session._is_duckdb:
-        return array_union_using_list_concat(col1, col2)
+        items = concat(col1, col2)
+        source = Column.invoke_anonymous_function(items, "LIST_DISTINCT")
+        # Drop the ARRAY_DISTINCT alias so that this column is named after ARRAY_UNION.
+        result = Column(array_distinct(items).column_expression)
+        return _with_auto_alias_source(result, source.column_expression)
 
     if session._is_bigquery or session._is_snowflake:
         return array_union_using_array_concat(col1, col2)

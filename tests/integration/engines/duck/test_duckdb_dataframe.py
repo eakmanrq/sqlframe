@@ -1,7 +1,9 @@
 import datetime
 import warnings
+from collections import Counter
 
 import pytest
+from pyspark.sql import SparkSession as PySparkSession
 
 from sqlframe.base import types
 from sqlframe.duckdb import DuckDBDataFrame, DuckDBSession
@@ -446,3 +448,26 @@ def test_schema_lookup_leaves_no_temp_view(duckdb_employee: DuckDBDataFrame):
     for _ in range(3):
         assert duckdb_employee.schema is not None
     assert temp_view_count() == before
+
+
+def test_array_set_functions_generate_runnable_spark_sql(
+    pyspark_session: PySparkSession, duckdb_session: DuckDBSession
+):
+    df = duckdb_session.createDataFrame(
+        [([1, None, 1, None], [2, None]), ([1, 1], [2]), ([None], []), ([], []), (None, [1])],
+        "a array<int>, b array<int>",
+    )
+    df = df.select(F.array_distinct("a").alias("d"), F.array_union("a", "b").alias("u"))
+
+    def counts(rows):
+        return [[None if v is None else Counter(v) for v in row] for row in rows]
+
+    expected = [
+        [Counter([1, None]), Counter([1, 2, None])],
+        [Counter([1]), Counter([1, 2])],
+        [Counter([None]), Counter([None])],
+        [Counter(), Counter()],
+        [None, None],
+    ]
+    assert counts(df.collect()) == expected
+    assert counts(pyspark_session.sql(df.sql()).collect()) == expected

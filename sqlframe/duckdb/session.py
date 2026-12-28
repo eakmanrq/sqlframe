@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import typing as t
+from copy import copy
 from functools import cached_property
 
 from sqlglot import exp, parse_one
@@ -120,14 +121,26 @@ class DuckDBSession(
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
         import duckdb
 
-        duckdb_v2 = tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0)
-        dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
-        kwargs.setdefault("dialect", dialect)
+        dialect = kwargs.get("dialect") or DuckDB()
+        if not isinstance(dialect, DuckDB):
+            return super()._to_sql(sql, **kwargs)
+
+        # Unless a version was requested, generate SQL for the installed DuckDB.
+        if dialect.version == DuckDB().version:
+            dialect = copy(dialect)
+            dialect.version = DuckDB(version=duckdb.__version__).version
+        duckdb_v2 = dialect.version >= (2, 0)
+        if duckdb_v2 and type(dialect) is DuckDB:
+            dialect = _DuckDBV2(version=".".join(map(str, dialect.version)))
+        kwargs["dialect"] = dialect
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.
-            parsed = parse_one(generated_sql, dialect="duckdb")
-            if parsed.find(exp.Lambda):
+            parsed = parse_one(generated_sql, dialect=dialect)
+            lambdas = list(parsed.find_all(exp.Lambda))
+            for lambda_ in lambdas:
+                lambda_.set("colon", True)
+            if lambdas:
                 return parsed.sql(dialect=dialect)
         return generated_sql
 

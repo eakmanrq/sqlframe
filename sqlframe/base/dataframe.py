@@ -878,7 +878,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             if select_expression.find(exp.BitwiseNot):
                 parenthesize_bitwise_not(select_expression)
 
-            if select_expression.find(exp.Bracket) or select_expression.find(exp.DPipe):
+            # Already typed array bindings need no inference over unrelated expressions.
+            if any(
+                not (
+                    isinstance(bracket.this, exp.Transform)
+                    and bracket.this.is_type(exp.DataType.Type.ARRAY)
+                )
+                for bracket in select_expression.find_all(exp.Bracket)
+            ) or select_expression.find(exp.DPipe):
                 # Bracket generation needs container types to distinguish map keys
                 # from array positions, even when query optimization is disabled.
                 # Array DPipe also needs ARRAY types so dialects like Trino do not
@@ -1166,8 +1173,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         kwargs["append"] = kwargs.get("append", False)
         # If an expression is `CAST(x AS DATETYPE)` then we want to alias so that `x` is the result column name
         columns = [
-            col.alias(col.expression.alias_or_name)
-            if isinstance(col.expression, exp.Cast) and col.expression.alias_or_name
+            col.alias(col.alias_or_name)
+            if isinstance(col.expression, exp.Cast) and col.alias_or_name
             else col
             for col in columns
         ]
