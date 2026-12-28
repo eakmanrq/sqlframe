@@ -1906,6 +1906,14 @@ def test_format_string(get_session_and_func):
     assert df.select(format_string("%d %s", df.a, df.b).alias("v")).first()[0] == "5 hello"
 
 
+def test_format_string_null_argument(get_session_and_func):
+    session, format_string = get_session_and_func("format_string")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the null-argument fix covers the DuckDB path; other engines format natively")
+    df = session.createDataFrame([(5, None)], ["a", "b"])
+    assert df.select(format_string("%d %s", df.a, df.b).alias("v")).first()[0] == "5 null"
+
+
 def test_instr(get_session_and_func):
     session, instr = get_session_and_func("instr")
     df = session.createDataFrame(
