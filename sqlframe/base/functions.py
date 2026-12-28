@@ -6772,14 +6772,15 @@ def unix_millis(col: ColumnOrName) -> Column:
     [Row(n=1437584400000)]
     >>> spark.conf.unset("spark.sql.session.timeZone")
     """
-    from sqlframe.base.function_alternatives import unix_millis_multiply_epoch
+    from sqlframe.base.function_alternatives import (
+        unix_millis_floor_epoch,
+        unix_millis_multiply_epoch,
+    )
 
     if _get_session()._is_duckdb:
-        # Truncate first because DuckDB's EPOCH_MS can round up, even before the epoch.
-        col = Column.invoke_expression_over_column(
-            col, expression.TimestampTrunc, unit=lit("millisecond")
-        )
-    elif _get_session()._is_postgres or _get_session()._is_snowflake:
+        return unix_millis_floor_epoch(col)
+
+    if _get_session()._is_postgres or _get_session()._is_snowflake:
         return unix_millis_multiply_epoch(col)
 
     return Column.invoke_expression_over_column(col, expression.UnixMillis)
