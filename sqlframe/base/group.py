@@ -142,6 +142,24 @@ class _BaseGroupedData(t.Generic[DF]):
                 else:
                     in_values.append(exp.Literal.number(v))
 
+            if any(isinstance(v, exp.Null) for v in in_values):
+                # Columns are referenced by name, so a duplicate would silently return wrong values
+                names = ["null" if isinstance(v, exp.Null) else v.alias_or_name for v in in_values]
+                suffixed = [f"{x}_{col.expression.alias_or_name}" for x in names for col in cols]
+                # DuckDB's PIVOT output always has the suffix, even for one aggregation
+                unsuffixed = [names] if len(cols) == 1 else []
+                engine_names = [suffixed] if len(cols) > 1 or self.session._is_duckdb else []
+                for candidates in unsuffixed + engine_names:
+                    seen = {x.expression.alias_or_name.lower() for x in self.group_by_cols}  # type: ignore
+                    for name in candidates:
+                        if name.lower() in seen:
+                            raise ValueError(
+                                f"Pivot would create duplicate column names for `{name}` (names are "
+                                "case-insensitive). SQL NULL becomes a column named `null`. Replace the "
+                                "nulls or rename the conflicting value, grouping key or aggregation."
+                            )
+                        seen.add(name.lower())
+
             # Build the pivot node with the fields parameter
             pivot = exp.Pivot(
                 expressions=pivot_expressions,
