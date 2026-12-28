@@ -26,6 +26,7 @@ from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
+from sqlframe.base.lambdas import is_lambda_parameter, prepare_lambdas, restore_lambdas
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
@@ -858,6 +859,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 replace_id_value, replacement_mapping
             ).assert_is(exp.Select)
             self._set_display_names(select_expression)
+            prepare_lambdas(select_expression, resolve_names=bool(optimize or openai_config))
             if optimize:
                 select_expression = t.cast(
                     exp.Select,
@@ -933,6 +935,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     if typed_dpipe.type and typed_dpipe.type.is_type(exp.DataType.Type.ARRAY):
                         dpipe.set("safe", False)
 
+            restore_lambdas(select_expression)
             select_expression = df._replace_cte_names_with_hashes(select_expression)
 
             expression: exp.Expression
@@ -1089,7 +1092,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     sub_col
                     for col in col_list
                     for sub_col in col.expression.find_all(exp.Column)
-                    if not sub_col.table
+                    if not sub_col.table and not is_lambda_parameter(sub_col)
                 ]
             )
         )

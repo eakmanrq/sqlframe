@@ -12,6 +12,7 @@ except ImportError:
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.column import Column
+from sqlframe.base.lambdas import is_lambda_parameter
 from sqlframe.base.table import (
     DF,
     Clause,
@@ -109,6 +110,8 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
 
             val_column: Column = self._ensure_and_normalize_col(val)
             for col_expr in val_column.expression.find_all(exp.Column):
+                if is_lambda_parameter(col_expr):
+                    continue
                 if col_expr.table == self.expression.args["from_"].this.alias_or_name:
                     col_expr.set("table", exp.to_identifier(self_name))
                 else:
@@ -327,6 +330,8 @@ class MergeSupportMixin(_BaseTable, t.Generic[DF]):
                         col_expr.set("table", exp.to_identifier(other_df.latest_cte_name))
 
             for col_expr in val.expression.find_all(exp.Column):
+                if is_lambda_parameter(col_expr):
+                    continue
                 if not col_expr.table or col_expr.table == other_df.latest_cte_name:
                     col_expr.set("table", exp.to_identifier(other_name))
                 elif col_expr.table == self.expression.args["from_"].this.alias_or_name:
