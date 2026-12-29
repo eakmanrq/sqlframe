@@ -1,0 +1,453 @@
+"""
+Get an UPDATE, DELETE or MERGE ready for the engine, so that it writes the same rows as in Spark.
+
+`x[1]` is the second element of an array, but the value for the key 1 in a map. DuckDB and Postgres
+count array positions from 1, so SQLGlot has to write `x[2]` for the array. For that it needs the
+type of `x`, and a wrong number makes a statement write other rows. That is why
+
+- the types come from the database when a statement runs, not from an earlier read of the table,
+- the lookups of a statement are only written in this way if that works for all of them, because
+  one that is still wrong could now find a row together with the others, and
+- a statement is refused if its lookups are written in another way than before and something else in
+  it can still return another result than in Spark.
+"""
+
+from __future__ import annotations
+
+import typing as t
+
+from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.errors import OptimizeError, ParseError, SchemaError
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.qualify_tables import qualify_tables
+from sqlglot.optimizer.resolver import Resolver
+from sqlglot.optimizer.scope import traverse_scope
+from sqlglot.schema import MappingSchema
+
+from sqlframe.base.differences import (
+    DIFFERENCE,
+    IS_RIGHT,
+    SQLGLOT_VERSION,
+    get_difference,
+    mark_positions_of_lambdas,
+)
+from sqlframe.base.lambdas import had_ambiguous_parameter, rename_ambiguous_parameters
+from sqlframe.base.transforms import (
+    CONTAINER_TYPES,
+    ContainerTypeAnnotator,
+    add_parentheses,
+    is_one_based_lookup,
+)
+
+if t.TYPE_CHECKING:
+    from sqlframe.base.session import _BaseSession
+
+ARRAY = exp.DataType.Type.ARRAY
+UNKNOWN = exp.DataType.Type.UNKNOWN
+
+WAY_OUT = (
+    " To run it anyway, use `F.element_at(array, position + 1)` or `F.element_at(map, key)` instead of "
+    "`[...]`, which SQLFrame doesn't check."
+)
+
+# SQLGlot's DuckDB generator parses the arguments of these again before 30.41, and then changes the
+# number in a lookup a second time.
+PARSED_TWICE = (
+    exp.Distinct,
+    exp.Initcap,
+    exp.ParseTime,
+    exp.StrToDate,
+    exp.TsOrDsToDate,
+    exp.UnixSeconds,
+)
+
+
+class StatementTypeAnnotator(ContainerTypeAnnotator):
+    """Only finds types that are certain, because a wrong guess would write wrong rows."""
+
+    def __init__(self, schema: MappingSchema, session: _BaseSession) -> None:
+        super().__init__(schema=schema)
+        self._session = session
+        texts = {"returns": exp.DataType.build("ARRAY<VARCHAR>")}
+        like_argument = {
+            "annotator": lambda annotator, function: annotator._infer_by_args(function, "this")
+        }
+        self.expression_metadata = {
+            **self.expression_metadata,
+            exp.ArrayDistinct: like_argument,
+            exp.ArrayRemove: like_argument,
+            exp.JSONKeys: texts,
+            exp.MapKeys: {
+                "annotator": lambda annotator, function: annotator._set_type(
+                    function, _array_of(annotator._get_content_types(function)[0])
+                )
+            },
+            exp.RegexpExtractAll: texts,
+            exp.RegexpSplit: texts,
+        }
+        if session._is_duckdb:
+            # SQLGlot merges the types of `x` and `path` in `x -> path`. For any `x`, DuckDB returns
+            # JSON or, if the path has a wildcard, an array.
+            for function in (exp.JSONExtract, exp.JSONExtractScalar):
+                self.expression_metadata[function] = {"returns": UNKNOWN}
+
+    def _infer_anonymous_type(self, function: exp.Anonymous) -> t.Optional[exp.DataType]:
+        name = function.name.upper()
+        if name == "REGEXP_SPLIT_TO_ARRAY":
+            return exp.DataType.build("ARRAY<VARCHAR>")
+        if self._session._is_duckdb and name in ("GENERATE_SERIES", "LIST_SORT"):
+            element = self._get_content_types(function)[0] if name == "LIST_SORT" else None
+            return _array_of(element)
+        return super()._infer_anonymous_type(function)
+
+    def _annotate_by_args(self, expression: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        super()._annotate_by_args(expression, *args, **kwargs)
+        arguments = [expression.args.get(arg) if isinstance(arg, str) else arg for arg in args]
+        types = {
+            x.type.this
+            for argument in arguments
+            for x in (argument if isinstance(argument, list) else [argument])
+            if x and x.is_type(*CONTAINER_TYPES)
+        }
+        if len(types) > 1 or (
+            isinstance(expression, (exp.Max, exp.Min)) and expression.expressions
+        ):
+            # The engine decides what it makes of, for example, an array and JSON. DuckDB returns
+            # an array for max(x, 2).
+            self._set_type(expression, UNKNOWN)
+        return expression
+
+    def _takes_for_array(self, container: exp.Expr) -> bool:
+        return container.is_type(exp.DataType.Type.VARIANT)
+
+
+def _array_of(element: t.Optional[exp.Expr]) -> exp.DataType:
+    return exp.DataType(this=ARRAY, expressions=[element.copy()] if element else [], nested=True)
+
+
+def _get_values(statement: exp.Expr) -> t.List[exp.Expr]:
+    """Get the values that an UPDATE or MERGE stores."""
+    values = [x.expression for update in statement.find_all(exp.Update) for x in update.expressions]
+    for insert in statement.find_all(exp.Insert):
+        values += insert.expression.expressions
+    return [value for value in values if value]
+
+
+def _get_conditions(statement: exp.Expr) -> t.List[exp.Expr]:
+    """Get the parts that decide which rows a statement writes, with the source of a MERGE."""
+    where = statement.args.get("where")
+    conditions = [where and where.this, statement.args.get("using"), statement.args.get("on")]
+    conditions += [clause.args.get("condition") for clause in statement.find_all(exp.When)]
+    return [condition for condition in conditions if condition]
+
+
+# The names in the copy that is used to find types are ready, so SQLGlot must not change them again.
+_KEEP_NAMES = ", normalization_strategy=case_sensitive"
+
+
+def _read_schema(query: exp.Expr, session: _BaseSession) -> MappingSchema:
+    """
+    Read the types of the columns that a query uses, for exactly the tables that it reads.
+
+    Each of these tables gets a name of its own in the query, because tables in several schemas can
+    share a name. Its columns don't change, because they refer to the table's alias.
+    """
+    tables = {
+        id(source): source
+        for scope in traverse_scope(query)
+        for source in scope.sources.values()
+        if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)
+    }
+    names = [
+        session._to_sql(exp.table_(*(table.args.get(part) for part in ("this", "db", "catalog"))))
+        for table in tables.values()
+    ]
+    types = {name: session.catalog._get_column_types(name) for name in dict.fromkeys(names)}
+
+    engine = session.execution_dialect
+    for dialect in (session.input_dialect, engine):  # like session._to_sql()
+        normalize_identifiers(query, dialect=dialect)
+
+    schema = MappingSchema(dialect=_KEEP_NAMES)
+    used_names = {identifier.name for identifier in query.find_all(exp.Identifier)}
+    for number, (table, name) in enumerate(zip(tables.values(), names)):
+        table.set("db", exp.to_identifier(str(number)))
+        table.set("catalog", None)
+        columns = {_normalize(column, engine): type_ for column, type_ in types[name].items()}
+        aliases = table.alias_column_names  # In `FROM t AS a(x, y)`
+        if aliases:
+            columns = dict(zip([*aliases, *list(columns)[len(aliases) :]], columns.values()))
+            table.args["alias"].set("columns", None)
+        if columns:
+            schema.add_table(
+                table,
+                {
+                    x: _parse_type(y, engine) if x in used_names else UNKNOWN
+                    for x, y in columns.items()
+                },
+            )
+    return schema
+
+
+def _normalize(name: str, engine: Dialect) -> str:
+    return engine.normalize_identifier(exp.to_identifier(name, quoted=True)).name
+
+
+def _parse_type(dtype: str, engine: Dialect) -> exp.DataType:
+    try:
+        result = exp.DataType.build(dtype, dialect=engine)
+    except ParseError:  # such as an ENUM
+        return exp.DataType(this=UNKNOWN)
+    for field in result.find_all(exp.Identifier):
+        field.set("this", _normalize(field.name, engine))
+    return result
+
+
+def _name_tables_of_columns(query: exp.Expr, schema: MappingSchema) -> None:
+    """
+    Add the table to the columns of a statement and its subqueries, in the copy used to find types.
+
+    In a subquery over a table function, a column that no other table there has can be from that
+    function or from the statement. SQLGlot before 30.25 takes it for the statement's, with a type
+    that can be wrong, and later versions raise an error. With the name of the function, whichever
+    it is, the type is unknown.
+    """
+    for scope in traverse_scope(query):  # Subqueries come before the query around them.
+        resolver = Resolver(scope, schema)
+        known: t.Dict[str, str] = {}
+        unread = []
+        for table, source in scope.references:
+            columns = resolver.get_source_columns(table)
+            if not columns or "*" in columns:
+                unread.append((table, source))
+            for column_name in columns:
+                known.setdefault(column_name, table)
+
+        visible, parent = set(scope.sources), scope.parent
+        while parent:
+            visible.update(parent.sources)
+            parent = parent.parent
+        for column in scope.columns:
+            if column.table and column.table in visible:
+                continue
+            # In `s.f` and `t.s.f`, `s` is a struct and `t` its table.
+            parts = column.parts
+            if len(parts) > 2 and parts[0].name in visible:
+                table, parts = parts[0].name, parts[1:]
+            else:
+                # A function doesn't return the columns in its own arguments.
+                others = (x for x, y in unread if column.find_ancestor(type(y)) is not y)
+                table = known.get(parts[0].name) or next(others, None)
+            if table and len(parts) > 1:
+                column.replace(exp.Dot.build([exp.column(parts[0], table=table), *parts[1:]]))
+            elif table:
+                column.set("table", exp.to_identifier(table))
+
+
+def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
+    """
+    Find the types in a copy of a statement.
+
+    SQLGlot only finds the types of columns in queries, so this moves the values and conditions to a
+    query with the same tables.
+    """
+    source = statement.args.get("using")
+    clauses = [clause.args.get("condition") for clause in statement.find_all(exp.When)]
+    query = exp.Select(
+        expressions=[*_get_values(statement), *(x for x in clauses if x)],
+        from_=exp.From(this=statement.this),
+        joins=[exp.Join(this=source, on=statement.args["on"])] if source else None,
+        where=statement.args.get("where"),
+    )
+    schema = MappingSchema(dialect=_KEEP_NAMES)
+    try:
+        qualify_tables(query, dialect=session.input_dialect)
+        schema = _read_schema(query, session)
+        _name_tables_of_columns(query, schema)
+        qualify(
+            query,
+            dialect=_KEEP_NAMES,
+            schema=schema,
+            expand_alias_refs=False,
+            validate_qualify_columns=False,
+            quote_identifiers=False,
+            identify=False,
+            # A statement can use columns that aren't in the schema, such as `rowid`.
+            allow_partial_qualification=True,
+        )
+    except (OptimizeError, SchemaError):
+        pass  # The types that depend on the rest stay unknown.
+    StatementTypeAnnotator(schema, session).annotate(query)
+
+
+def _depends_on_type(
+    lookup: exp.Bracket, engine: Dialect, index: t.Optional[exp.Expr] = None
+) -> bool:
+    """Whether SQLGlot writes a lookup, or the same with another `index`, differently for a map."""
+    if is_one_based_lookup(lookup):
+        return False
+    texts = set()
+    for dtype in (ARRAY, exp.DataType.Type.MAP):
+        container = exp.column("x")
+        container.type = dtype
+        expressions = [(index or lookup.expressions[0]).copy()]
+        args = {**lookup.args, "this": container, "expressions": expressions}
+        texts.add(exp.Bracket(**args).sql(dialect=engine))
+    return len(texts) > 1
+
+
+def _has_number(lookup: exp.Bracket) -> bool:
+    index = lookup.expressions[0]
+    return not (
+        index.is_string or isinstance(index, exp.Slice) or index.is_type(*exp.DataType.TEXT_TYPES)
+    )
+
+
+def _needs_offset(lookup: exp.Bracket, engine: Dialect) -> bool:
+    """Whether the engine needs another number than Spark if this is a position in an array."""
+    return _has_number(lookup) and _depends_on_type(lookup, engine, exp.Literal.number(1))
+
+
+def _set_type(lookup: exp.Bracket, typed: exp.Bracket, session: _BaseSession) -> t.Optional[str]:
+    """Tell SQLGlot what a lookup reads from. Returns the reason if the lookup would stay wrong."""
+    if not _has_number(typed):
+        return None
+    function = lookup.find_ancestor(*PARSED_TWICE) if session._is_duckdb else None
+    if function and not (isinstance(function, exp.Distinct) and len(function.expressions) < 2):
+        if SQLGLOT_VERSION < (30, 41):
+            return (
+                f"`{function.sql(session.input_dialect)}` needs SQLGlot 30.41, because older "
+                "versions change the number in its lookup twice."
+            )
+    if not _needs_offset(lookup, session.execution_dialect):
+        return None
+
+    container = typed.this
+    if not container.is_type(*CONTAINER_TYPES):
+        return (
+            f"Can't tell if `{lookup.sql(session.input_dialect)}` reads a map key or an array "
+            f"position, because the type of `{lookup.this.sql(session.input_dialect)}` is "
+            f"{str(container.type or 'unknown').lower()}. Cast it to its type first, for example "
+            "with `.cast('map<int,string>')`."
+        )
+    lookup.this.type = container.type
+    return None
+
+
+def _has_wrong_position(lookup: exp.Bracket, typed: exp.Bracket, session: _BaseSession) -> bool:
+    """Whether the engine reads another element than Spark with what SQLGlot writes."""
+    engine, index = session.execution_dialect, lookup.expressions[0]
+    if (
+        not typed.this.is_type(ARRAY)
+        or not _has_number(typed)
+        or not _needs_offset(lookup, engine)
+        or IS_RIGHT in typed.meta
+    ):
+        return False
+    if not _depends_on_type(lookup, engine):
+        return True  # SQLGlot only adds 1 if it knows that this is a whole number.
+    if not session._is_duckdb or (index.is_int and index.to_py() >= -1):
+        return False
+    # DuckDB counts a position below 0 from the end of the array, where Spark has no element. That
+    # can't happen with the last position.
+    is_last = isinstance(index, exp.Sub) and isinstance(index.this, exp.ArraySize)
+    return not (is_last and index.expression == exp.Literal.number(1))
+
+
+def _count_from_one(lookup: exp.Bracket, session: _BaseSession) -> None:
+    """Write a position for the engine, so that SQLGlot doesn't have to."""
+    offset = session.execution_dialect.INDEX_OFFSET
+    position: exp.Expr = exp.Add(
+        this=exp.paren(lookup.expressions[0].unnest(), copy=False),
+        expression=exp.Literal.number(offset - (lookup.args.get("offset") or 0)),
+    )
+    if session._is_duckdb:
+        position = exp.Anonymous(this="GREATEST", expressions=[position, exp.Literal.number(0)])
+    lookup.set("expressions", [position])
+    lookup.set("offset", offset)
+
+
+def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
+    """
+    Get an UPDATE, DELETE or MERGE ready for SQLGlot's generator.
+
+    Raises an error if the statement could now write other rows or values than in Spark. If SQLFrame
+    can't find the type for one of the lookups, the statement stays as it was.
+    """
+    if not session._is_duckdb:
+        return statement  # Postgres counts from 1 too, but SQLFrame doesn't read its types yet.
+
+    engine, to_sql = session.execution_dialect, session._to_sql
+    prepared = statement.copy()
+    for lambda_ in prepared.find_all(exp.Lambda):
+        rename_ambiguous_parameters(lambda_, are_columns_qualified=True)
+    lookups = list(prepared.find_all(exp.Bracket))
+    for lookup in lookups:
+        # DuckDB doesn't need them for these.
+        if not (session._is_duckdb and isinstance(lookup.this, (exp.Case, exp.Cast))):
+            add_parentheses(lookup)
+    # These statements failed or were wrong before, so there is no earlier result to keep.
+    is_new = had_ambiguous_parameter(prepared, session.input_dialect) or (
+        prepared != statement and to_sql(prepared) != to_sql(statement)
+    )
+
+    if not (is_new or any(_depends_on_type(lookup, engine) for lookup in lookups)):
+        return statement
+
+    # `_annotate` moves the parts of this copy, so find out before which ones belong together. That
+    # only works for equal trees: `lookups` is in the order from before the parentheses.
+    typed = prepared.copy()
+    typed_nodes = list(zip(typed.walk(), prepared.walk()))
+    typed_lookups = [
+        (lookup, typed_lookup)
+        for typed_lookup, lookup in typed_nodes
+        if isinstance(lookup, exp.Bracket)
+    ]
+    conditions, values = (
+        list(zip(*map(get_parts, (statement, prepared, typed))))
+        for get_parts in (_get_conditions, _get_values)
+    )
+    _annotate(typed, session)
+
+    problems = [_set_type(lookup, typed_lookup, session) for lookup, typed_lookup in typed_lookups]
+    if session._is_duckdb:
+        for *_, part in (*conditions, *values):
+            mark_positions_of_lambdas(part)
+    for lookup, typed_lookup in typed_lookups:
+        if _has_wrong_position(lookup, typed_lookup, session):
+            if is_new or _depends_on_type(lookup, engine):
+                _count_from_one(lookup, session)
+            else:
+                typed_lookup.meta[DIFFERENCE] = (
+                    "positions start at 1 there, and SQLFrame only converts plain numbers"
+                )
+
+    def is_changed(part: t.Tuple[exp.Expr, exp.Expr, exp.Expr]) -> bool:
+        return to_sql(part[0]) != to_sql(part[1])
+
+    # Values that are the same as before can still be wrong for the rows that a statement selects now.
+    selects_new_rows = is_new or any(map(is_changed, conditions))
+    checked_values = [part for part in values if selects_new_rows or is_changed(part)]
+    checks = [(part, part) for *_, part in conditions if selects_new_rows or checked_values]
+    checks += [(part, None) for *_, part in checked_values]
+    for part, condition in checks:
+        for node in part.walk():
+            difference = get_difference(node, session, condition)
+            if difference:
+                node = next((x for typed_node, x in typed_nodes if typed_node is node), node)
+                raise _refuse(
+                    f"`{node.sql(session.input_dialect)}` can have another result on "
+                    f"{type(engine).__name__} than in Spark: {difference}. The statement could "
+                    "then write other rows or values." + ("" if is_new else WAY_OUT)
+                )
+
+    problem = next(filter(None, problems), None)
+    if problem and is_new:
+        raise _refuse(problem)
+    return statement if problem else prepared
+
+
+def _refuse(reason: str) -> ValueError:
+    return ValueError(f"SQLFrame didn't run this statement, so no rows were changed. {reason}")

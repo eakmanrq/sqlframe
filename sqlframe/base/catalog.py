@@ -77,6 +77,14 @@ class _BaseCatalog(t.Generic[SESSION, DF, TABLE]):
             for c in columns
         }
 
+    def _get_column_types(self, table: str) -> t.Dict[str, str]:
+        """
+        Read the names and types of a table's columns, as the engine writes them, for UPDATE, DELETE
+        and MERGE. `table` is its name in the SQL of such a statement, so that this finds the same
+        table. It's empty for engines that don't support this.
+        """
+        return {}
+
     def add_table(
         self,
         table: exp.Table | str,
