@@ -3,6 +3,7 @@ import typing as t
 import pytest
 import sqlglot
 from sqlglot import expressions as exp
+from sqlglot.errors import OptimizeError
 
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.function_alternatives import (
@@ -701,6 +702,65 @@ def test_order_by_reads_a_replaced_column_from_a_cte(standalone_session: Standal
         cte_name = ordered.expression.ctes[-1].alias
         assert len(ordered.expression.ctes) == len(df.expression.ctes) + 1
         assert _order_text(ordered) == f"ORDER BY ABS({cte_name}.value) ASC"
+
+
+def test_order_by_keeps_the_inputs_of_the_projection(standalone_session: StandaloneSession):
+    source = standalone_session.createDataFrame([(1, 5), (2, 3)], "id int, value int")
+    df = source.where("id > 1").select(F.col("value").alias("ID"), F.col("id").alias("key"))
+
+    # SQLGlot before version 30.22 can take an earlier output, like the new `ID`, for an input
+    for column, expected in (
+        (df.ID, "`a1`.`value`"),
+        ("ID", "`a1`.`value`"),
+        (df.ID + 1, "`a1`.`value` + 1"),
+        (F.abs("ID"), "ABS(`a1`.`value`)"),
+        (F.abs(df.ID).alias("key"), "ABS(`a1`.`value`)"),
+    ):
+        assert df.orderBy(column).sql(pretty=False) == (
+            "SELECT `a1`.`value` AS `ID`, `a1`.`id` AS `key`"
+            " FROM VALUES (1, 5), (2, 3) AS `a1`(`id`, `value`)"
+            f" WHERE `a1`.`id` > 1 ORDER BY {expected}"
+        )
+
+
+def test_order_by_keeps_a_reference_to_an_earlier_output(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    # The source has no `next`
+    df = source.select((F.col("id") + 1).alias("next"), (F.col("next") * 2).alias("ID"))
+
+    ordered = df.orderBy(F.abs("ID"))
+
+    assert "(next * 2) AS id FROM" in _cte_texts(ordered)[-1]
+
+
+def test_order_by_keeps_the_inputs_of_an_unknown_source(standalone_session: StandaloneSession):
+    source = standalone_session.sql("SELECT * FROM READ_FILES('x.csv')")
+    df = source.select(F.col("value").alias("ID"), F.col("id").alias("key"))
+    table = df.expression.args["from_"].this.name
+
+    for column in ("ID", df.ID, F.col("ID") + 1, F.abs("ID")):
+        ordered = df.orderBy(column)
+
+        # Without an `id` in the source, this would be a reference to the new `ID`. The engine finds out.
+        assert f"SELECT value AS id, id AS key FROM {table}" in _cte_texts(ordered)[-1]
+        assert f"{ordered.expression.ctes[-1].alias}.id" in _order_text(ordered)
+
+
+def test_order_by_keeps_the_inputs_of_an_unknown_source_in_optimized_sql(
+    standalone_session: StandaloneSession,
+):
+    source = standalone_session.sql("SELECT * FROM READ_FILES('x.csv')")
+    df = source.select(F.col("value").alias("ID"), F.col("id").alias("key"))
+    try:
+        df.sql()
+    except OptimizeError:
+        pytest.skip("This version of SQLGlot has to know the columns")
+
+    for column in ("ID", df.ID, F.col("ID") + 1, F.abs("ID")):
+        for ordered in (df.orderBy(column), df.orderBy(column).where("key > 0")):
+            query = sqlglot.parse_one(ordered.sql(), read="spark").assert_is(exp.Select)
+
+            assert [select.unalias().name for select in query.selects] == ["value", "id"]
 
 
 @pytest.mark.parametrize(

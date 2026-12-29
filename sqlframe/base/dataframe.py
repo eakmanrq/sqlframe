@@ -31,6 +31,7 @@ from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
     parenthesize_bitwise_not,
     replace_id_value,
+    set_input_tables,
 )
 from sqlframe.base.util import (
     build_drop,
@@ -878,6 +879,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             ).assert_is(exp.Select)
             self._set_display_names(select_expression)
             if optimize:
+                set_input_tables(select_expression)
                 select_expression = t.cast(
                     exp.Select,
                     self.session._optimize(select_expression, quote_identifiers=quote_identifiers),

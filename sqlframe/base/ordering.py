@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import expressions as exp
 from sqlglot.dialects import DuckDB, Postgres
+from sqlglot.helper import ensure_list
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from sqlframe.base.column import Column
@@ -60,6 +61,28 @@ def get_variables(scope: t.Union[exp.Lambda, exp.Select]) -> t.FrozenSet[str]:
         for identifier in from_clause.find_all(exp.Identifier)
         if not isinstance(identifier.parent, (exp.Column, exp.Dot))
     )
+
+
+def find_columns(
+    node: exp.Expr, variables: t.FrozenSet[str] = frozenset()
+) -> t.Iterator[exp.Column]:
+    """The columns of an expression, without the variables of a lambda or a query that's in it"""
+    if isinstance(node, exp.Query) and node.find(exp.Table):
+        # Its columns may be the ones of that table
+        return
+    if isinstance(node, exp.Column):
+        if node.parts[0].name not in variables:
+            yield node
+        return
+    inner_variables = variables
+    # Some functions, like `array_max` on PostgreSQL, are a query over the elements of an array
+    if isinstance(node, (exp.Lambda, exp.Select)):
+        inner_variables = variables | get_variables(node)
+    for child in node.iter_expressions():
+        # The array in the FROM clause comes from outside of the query
+        yield from find_columns(
+            child, variables if isinstance(child, exp.From) else inner_variables
+        )
 
 
 class Operand(t.NamedTuple):
@@ -151,7 +174,7 @@ class OrderResolver(t.Generic[DF]):
             or any(operand.is_replaced for operand in operands)
         )
         if needs_cte:
-            df, hidden_names = df._move_projection_to_cte(
+            df, hidden_names = self._add_tables_to_inputs()._move_projection_to_cte(
                 [operand.source for operand in operands if not operand.output]
             )
         for operand in operands:
@@ -161,6 +184,33 @@ class OrderResolver(t.Generic[DF]):
                 source = build_column(df.latest_cte_name, name, *fields)
             operand.node.replace(source)
         return df, [Column(key.copy()) for key in keys.expressions]
+
+    def _add_tables_to_inputs(self) -> DF:
+        """
+        Add the table to each input of the projection that has the name of an output.
+
+        Names have no capital letters in a CTE, and SQLGlot before version 30.22 takes an earlier output
+        for the input there. For example, it reads `b AS A, a AS z` as `b AS a, b AS z`.
+        """
+        df = self.df.copy()
+        expression = df.expression
+        for key in ("expressions", "where", "group", "having", "qualify"):
+            for index, node in enumerate(ensure_list(expression.args.get(key))):
+                earlier_names = self.names[:index] if key == "expressions" else []
+                for column in list(find_columns(node)):
+                    if len(column.parts) > 1 or column.name not in self.names:
+                        continue
+                    input_column = self._add_table(column)
+                    if column.name in earlier_names and column.name not in self.column_tables:
+                        # This is a reference to the output, unless a source with unknown columns has this one
+                        column.meta["may_be_output"] = (
+                            self._has_table(input_column)
+                            and len(self.tables) == 1
+                            and column.parent_select is expression
+                        )
+                    else:
+                        column.replace(input_column)
+        return df
 
     def _find_operands(
         self, node: exp.Expr, variables: t.Optional[t.FrozenSet[str]] = None
@@ -214,18 +264,25 @@ class OrderResolver(t.Generic[DF]):
         value = self._add_table(self.values.get(output[0].name, exp.null()))
         if source_column.sql(identify=True) == value.sql(identify=True):
             return Operand(column, source, output)
+        is_written_differently = self._is_written_differently(output[0].name)
+        finds_source_first = self.finds_source_first or is_written_differently
         # A name by itself always means the column of the projection. After a join, every name has a
         # table, which `_resolve_ambiguous_columns` chooses.
         is_name = len(self.tables) > 1 or not self._has_table(current)
-        if is_key and len(output) == 1 and is_name:
+        reads_source = is_written_differently and self._has_table(source)
+        if is_key and len(output) == 1 and is_name and not reads_source:
             return Operand(column, exp.column(output[0]), output)
         is_misread = (
             self._has_table(current)
-            or (self.finds_source_first and self._has_table(source))
+            or (finds_source_first and self._has_table(source))
             # SQLGlot only looks for the struct of a field in the source
             or len(output) > 1
         )
         return Operand(column, source, output, is_replaced=True, is_misread=is_misread)
+
+    def _is_written_differently(self, name: str) -> bool:
+        """Whether the final SQL has another spelling of an output, so that `a` doesn't mean `"A"` there"""
+        return self.df.display_name_mapping.get(name, name) != name
 
     def _has_table(self, column: exp.Expr) -> bool:
         column = column.find(exp.Column) or column
@@ -235,7 +292,11 @@ class OrderResolver(t.Generic[DF]):
         if not isinstance(column, exp.Column):
             return column
         parts = column.parts
-        tables = self.column_tables.get(parts[0].name, set())
+        name = parts[0].name
+        tables = self.column_tables.get(name, set())
+        if not tables and self._is_written_differently(name):
+            # `SELECT *` doesn't tell which columns it has, so it may have this one
+            tables = self.column_tables.get("*", set())
         if len(tables) == 1:
             parts = [exp.to_identifier(next(iter(tables))), *parts]
         return build_column(*parts) if parts[0].name in self.tables else column
