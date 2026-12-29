@@ -52,6 +52,31 @@ def kurtosis_from_kurtosis_pop(col: ColumnOrName) -> Column:
     return Column.invoke_anonymous_function(col, "KURTOSIS_POP")
 
 
+_DATE_TRUNC_UNITS = {
+    "YEAR": "year",
+    "YYYY": "year",
+    "YY": "year",
+    "QUARTER": "quarter",
+    "MONTH": "month",
+    "MON": "month",
+    "MM": "month",
+    "WEEK": "week",
+    "DAY": "day",
+    "DD": "day",
+    "HOUR": "hour",
+    "MINUTE": "minute",
+    "SECOND": "second",
+    "MILLISECOND": "millisecond",
+    "MICROSECOND": "microsecond",
+}
+
+
+def date_trunc_unit(format: str) -> str:
+    # Spark accepts its own aliases for the unit (YYYY, MM, DD, ...); DuckDB only knows the
+    # long names.
+    return _DATE_TRUNC_UNITS.get(format.upper(), format)
+
+
 def collect_set_from_list_distinct(col: ColumnOrName) -> Column:
     collect_list = get_func_from_session("collect_list")
     return collect_list(Column(expression.Distinct(expressions=[Column(col).column_expression])))

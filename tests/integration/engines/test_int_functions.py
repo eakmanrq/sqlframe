@@ -2284,6 +2284,30 @@ def test_arrays_overlap(get_session_and_func, get_func):
     ).collect() == [Row(value=True, value2=False)]
 
 
+def test_date_trunc_aliases(get_session_and_func, get_func):
+    session, date_trunc = get_session_and_func("date_trunc")
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
+        pytest.skip("the Spark unit aliases are only handled on DuckDB so far")
+    to_timestamp = get_func("to_timestamp", session)
+    trunc = get_func("trunc", session)
+    to_date = get_func("to_date", session)
+    df = session.createDataFrame([("2024-03-05 13:45:30",)], ("t",))
+    timestamp = to_timestamp(df.t)
+    row = df.select(
+        date_trunc("YYYY", timestamp).alias("year"),
+        date_trunc("YY", timestamp).alias("short_year"),
+        date_trunc("MM", timestamp).alias("month"),
+        date_trunc("DD", timestamp).alias("day"),
+    ).first()
+    assert row.year == datetime.datetime(2024, 1, 1)
+    assert row.short_year == datetime.datetime(2024, 1, 1)
+    assert row.month == datetime.datetime(2024, 3, 1)
+    assert row.day == datetime.datetime(2024, 3, 5)
+    date = to_date(df.t)
+    assert df.select(trunc(date, "YYYY").alias("y")).first()[0] == datetime.date(2024, 1, 1)
+    assert df.select(trunc(date, "MM").alias("m")).first()[0] == datetime.date(2024, 3, 1)
+
+
 def test_slice(get_session_and_func, get_func):
     session, slice = get_session_and_func("slice")
     lit = get_func("lit", session)

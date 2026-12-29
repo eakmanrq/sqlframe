@@ -1408,6 +1408,13 @@ def to_timestamp(col: ColumnOrName, format: t.Optional[str] = None) -> Column:
 
 @meta()
 def trunc(col: ColumnOrName, format: str) -> Column:
+    from sqlframe.base.function_alternatives import date_trunc_unit
+
+    session = _get_session()
+
+    if session._is_duckdb:
+        format = date_trunc_unit(format)
+
     return Column.invoke_expression_over_column(
         Column(col).cast("date"), expression.DateTrunc, unit=lit(format)
     ).cast("date")
@@ -1415,6 +1422,13 @@ def trunc(col: ColumnOrName, format: str) -> Column:
 
 @meta()
 def date_trunc(format: str, timestamp: ColumnOrName) -> Column:
+    from sqlframe.base.function_alternatives import date_trunc_unit
+
+    session = _get_session()
+
+    if session._is_duckdb:
+        format = date_trunc_unit(format)
+
     return Column.invoke_expression_over_column(
         Column(timestamp).cast("timestamp"), expression.TimestampTrunc, unit=lit(format)
     ).cast("timestamp")
