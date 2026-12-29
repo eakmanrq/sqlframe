@@ -369,8 +369,8 @@ You can have it just provide more readable CTE names or you can have it try to m
 
 ```python
 # create session and `df` like normal
-# The model to use defaults to `gpt-4o` but can be changed by passing a string to the `openai_model` parameter.
->>> df.sql(openai_config={"mode": "cte_only", "model": "gpt-3.5-turbo"})
+# The model defaults to `gpt-6-luna`. Set `model` in `openai_config` to use a different model.
+>>> df.sql(openai_config={"mode": "cte_only", "model": "gpt-6.2-sol"})
 WITH `single_child_families_by_year` AS (
   SELECT
     `natality`.`year` AS `year`,
@@ -411,8 +411,8 @@ LIMIT 5
 
 #### Parameters
 
-| Parameter         | Description                                                           | Default    |
-|-------------------|-----------------------------------------------------------------------|------------|
-| `mode`            | The mode to use. Can be `cte_only` or `full`.                         | `cte_only` |
-| `model`           | The OpenAI model to use. Note: The default may change in new releases | `gpt-4o`   |
-| `prompt_override` | A string to use to override the default prompt.                       | None       |
+| Parameter         | Description                                                           | Default      |
+|-------------------|-----------------------------------------------------------------------|--------------|
+| `mode`            | The mode to use. Can be `cte_only` or `full`.                         | `cte_only`   |
+| `model`           | The OpenAI model to use. Note: The default may change in new releases | `gpt-6-luna` |
+| `prompt_override` | A string to use to override the default prompt.                       | None         |
