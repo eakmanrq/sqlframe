@@ -12,7 +12,7 @@ except ImportError:
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.column import Column
-from sqlframe.base.lambdas import is_lambda_parameter
+from sqlframe.base.lambdas import has_lambda_parameter, is_lambda_parameter
 from sqlframe.base.table import (
     DF,
     Clause,
@@ -46,6 +46,24 @@ def ensure_cte(func: t.Callable[P, T]) -> t.Callable[P, T]:
 
     wrapper.__wrapped__ = func
     return wrapper  # type: ignore[return-value]
+
+
+def _check_lambdas(value: exp.Expr, session: t.Any) -> None:
+    """
+    Refuse a value that DuckDB would compute differently than Spark, before it is stored.
+
+    DuckDB counts the positions that a lambda gets from 1, and SQLFrame leaves out the initial value
+    of aggregate and the comparator of array_sort there. All of these lambdas have two parameters.
+    """
+    if (
+        session._is_duckdb
+        and has_lambda_parameter(value)
+        and any(len(lambda_.expressions) > 1 for lambda_ in value.find_all(exp.Lambda))
+    ):
+        raise ValueError(
+            "On DuckDB, a stored value can't use a lambda with several parameters, such as "
+            "`lambda x, i: x + i`, because the result can be different from Spark's."
+        )
 
 
 class _BaseTableMixins(_BaseTable, t.Generic[DF]):
@@ -109,6 +127,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
             key = key_expr[0].alias_or_name
 
             val_column: Column = self._ensure_and_normalize_col(val)
+            _check_lambdas(val_column.expression, self.session)
             for col_expr in val_column.expression.find_all(exp.Column):
                 if is_lambda_parameter(col_expr):
                     continue
@@ -320,6 +339,7 @@ class MergeSupportMixin(_BaseTable, t.Generic[DF]):
 
             val = self._ensure_and_normalize_col(val)
             val = self._ensure_and_normalize_cols(val, other_df.expression)[0]
+            _check_lambdas(val.expression, self.session)
             if self.branch_id == other_df.branch_id:
                 other_df_unique_uuids = other_df.known_uuids - self.known_uuids
                 for col_expr in val.expression.find_all(exp.Column):

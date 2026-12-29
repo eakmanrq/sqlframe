@@ -6,11 +6,17 @@ import typing as t
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
-from sqlglot.errors import OptimizeError
+from sqlglot.dialects import Postgres
+from sqlglot.errors import OptimizeError, SchemaError
 from sqlglot.helper import ensure_list, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.qualify_tables import qualify_tables
+from sqlglot.optimizer.resolver import Resolver
+from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.schema import MappingSchema
+
+from sqlframe.base.lambdas import has_lambda_parameter
 
 
 def parse_preserving_bracket_offsets(
@@ -189,9 +195,21 @@ def _is_inferred(dtype: t.Optional[exp.Expr]) -> bool:
     return isinstance(dtype, exp.DataType) and "inferred" in dtype.meta
 
 
+# The numbers in lookups are the same in all dialects for these types.
+TYPES_WITHOUT_OFFSET = (exp.DataType.Type.JSON, exp.DataType.Type.JSONB, exp.DataType.Type.MAP)
+CONTAINER_TYPES = (*TYPES_WITHOUT_OFFSET, exp.DataType.Type.ARRAY, exp.DataType.Type.VARIANT)
+
+
 class ContainerTypeAnnotator(TypeAnnotator):
-    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
+    def __init__(
+        self, *args: t.Any, statement_engine: t.Optional[Dialect] = None, **kwargs: t.Any
+    ) -> None:
         super().__init__(*args, **kwargs)
+        self._is_statement = statement_engine is not None
+        # Redshift has the same class, but counts from 0 and has arrays in arrays.
+        self._has_flat_arrays = (
+            isinstance(statement_engine, Postgres) and statement_engine.INDEX_OFFSET == 1
+        )
         self._base_anonymous_spec = self.expression_metadata.get(exp.Anonymous)
         self._base_array_spec = self.expression_metadata.get(exp.Array)
         self._base_metadata = self.expression_metadata
@@ -381,10 +399,15 @@ class ContainerTypeAnnotator(TypeAnnotator):
     def _annotate_by_args(self, expression: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
         """Mark the type of a function such as coalesce if the type of an argument is inferred."""
         super()._annotate_by_args(expression, *args, **kwargs)
+        containers = set()
         for arg in args:
             arguments = ensure_list(expression.args.get(arg) if isinstance(arg, str) else arg)
             if any(_is_inferred(argument.type) for argument in arguments):
                 self._set_type(expression, _infer_type(expression.type))
+            containers |= {x.type.this for x in arguments if x.is_type(*CONTAINER_TYPES)}
+        if self._is_statement and len(containers) > 1:
+            # The engine decides what it makes of, for example, an array and JSON.
+            self._set_type(expression, exp.DataType.Type.UNKNOWN)
         return expression
 
     def _delegate_spec(
@@ -404,6 +427,16 @@ class ContainerTypeAnnotator(TypeAnnotator):
         # Propagate a copy of the value/element type so chained lookups retain
         # container types without reparenting schema AST nodes.
         container_type = expression.this.type
+        if (
+            self._has_flat_arrays
+            and isinstance(expression.this, exp.Bracket)
+            and expression.this.this.is_type(exp.DataType.Type.ARRAY)
+            and not expression.this.is_type(exp.DataType.Type.ARRAY)
+        ):
+            # Postgres reports `text[][]` as `text[]`, and `v[1][2]` is always one position in `v`.
+            self._set_type(expression, container_type.copy() if container_type else None)
+            self._set_type(expression.this, exp.DataType.Type.ARRAY)
+            return expression
         if container_type and container_type.is_type(exp.DataType.Type.MAP):
             value_type = seq_get(container_type.expressions, 1)
             self._set_type(expression, value_type.copy() if value_type else None)
@@ -427,9 +460,10 @@ class ContainerTypeAnnotator(TypeAnnotator):
         # SQLGlot 30.41 stopped shifting integer subscripts on unknown containers.
         # Preserve the array fallback for functions whose return type isn't known. Inferred types
         # need it too: DuckDB can look up a character that way and Trino a field, both from 1.
-        # So does VARIANT before 30.41.
-        is_array = _is_inferred(container_type) or expression.this.is_type(
-            exp.DataType.Type.UNKNOWN, exp.DataType.Type.VARIANT
+        # So does VARIANT before 30.41. In a statement, a guess could change the wrong rows.
+        is_array = expression.this.is_type(exp.DataType.Type.VARIANT) or (
+            not self._is_statement
+            and (_is_inferred(container_type) or expression.this.is_type(exp.DataType.Type.UNKNOWN))
         )
         if is_array and index.is_type(*exp.DataType.INTEGER_TYPES):
             self._set_type(expression.this, exp.DataType.Type.ARRAY)
@@ -634,25 +668,108 @@ class ContainerTypeAnnotator(TypeAnnotator):
         return expression
 
 
+def _get_assigned_values(statement: exp.Expr) -> t.List[exp.Expr]:
+    """Get the values that an UPDATE or MERGE stores."""
+    values = [x.expression for update in statement.find_all(exp.Update) for x in update.expressions]
+    for insert in statement.find_all(exp.Insert):
+        values += insert.expression.expressions
+    return [value for value in values if value]
+
+
 def _select_values(statement: exp.Expr) -> exp.Select:
     """
     Turn an UPDATE, DELETE or MERGE into a query with the same tables, values and conditions, because
     SQLGlot only finds the types of columns in queries.
     """
-    values = [x.expression for update in statement.find_all(exp.Update) for x in update.expressions]
-    for clause in statement.find_all(exp.When):
-        values += [clause.args.get("condition"), clause.args["then"].args.get("expression")]
+    conditions = [clause.args.get("condition") for clause in statement.find_all(exp.When)]
     source = statement.args.get("using")
     return exp.Select(
-        expressions=[value for value in values if value],
+        expressions=[*_get_assigned_values(statement), *(x for x in conditions if x)],
         from_=exp.From(this=statement.this),
         joins=[exp.Join(this=source, on=statement.args["on"])] if source else None,
         where=statement.args.get("where"),
     )
 
 
+def _name_tables_of_columns(query: exp.Expr, schema: MappingSchema) -> None:
+    """
+    Add the table to the columns of a statement and its subqueries, in the copy used to find types.
+
+    In a subquery over a table that SQLFrame hasn't read, a column that no other table there has can
+    be from that table or from the statement. SQLGlot before 30.25 takes it for the statement's, with
+    a type that can be wrong, and later versions raise an error. With the name of a table that
+    SQLFrame hasn't read, whichever it is, the type is unknown.
+    """
+    for scope in traverse_scope(query):  # Subqueries come before the query around them.
+        resolver = Resolver(scope, schema)
+        known: t.Dict[str, str] = {}
+        unread = None
+        for table, _ in scope.references:
+            try:
+                columns = resolver.get_source_columns(table)
+            except SchemaError:
+                columns = []  # SQLFrame has read tables with this name in several schemas.
+            if not columns or "*" in columns:
+                unread = unread or table
+            for column_name in columns:
+                known.setdefault(column_name, table)
+
+        visible, parent = set(scope.sources), scope.parent
+        while parent:
+            visible.update(parent.sources)
+            parent = parent.parent
+        for column in scope.columns:
+            if column.table and column.table in visible:
+                continue
+            # In `s.f` and `t.s.f`, `s` is a struct and `t` its table.
+            parts = column.parts
+            if len(parts) > 2 and parts[0].name in visible:
+                table, parts = parts[0].name, parts[1:]
+            else:
+                table = known.get(parts[0].name) or unread
+            if table and len(parts) > 1:
+                column.replace(exp.Dot.build([exp.column(parts[0], table=table), *parts[1:]]))
+            elif table:
+                column.set("table", exp.to_identifier(table))
+
+
+def _prepare_new_lookup(bracket: exp.Bracket, typed_bracket: exp.Bracket, engine: Dialect) -> None:
+    """
+    Make sure that a lookup in the same value as a Python lambda reads the right element.
+
+    UPDATE and MERGE always failed with such a value before, so there is no earlier result to keep.
+    """
+    container, index = typed_bracket.this, typed_bracket.expressions[0]
+    if engine.INDEX_OFFSET and index.is_int and bracket.find_ancestor(exp.UnixSeconds):
+        # SQLGlot's DuckDB generator parses this function again and changes the number twice.
+        version = sqlglot.__version__  # type: ignore[possibly-missing-attribute]
+        if tuple(map(int, version.split(".")[:2])) < (30, 41):
+            raise ValueError(
+                f"`{bracket.sql()}` in unix_seconds or unix_millis needs SQLGlot 30.41."
+            )
+    offset = engine.INDEX_OFFSET - (bracket.args.get("offset") or 0)
+    if not offset or isinstance(index, exp.Slice) or index.is_type(*exp.DataType.TEXT_TYPES):
+        return  # The lookup looks the same for a map and an array.
+    if not container.is_type(*CONTAINER_TYPES):
+        raise ValueError(
+            f"Can't tell if `{bracket.sql()}` reads a map key or an array position, because the type "
+            f"of `{bracket.this.sql()}` is {str(container.type or 'unknown').lower()}. Cast it to "
+            "its type first, for example with `.cast('map<int,string>')`."
+        )
+    if container.is_type(exp.DataType.Type.ARRAY) and not index.is_int:
+        # SQLGlot only adjusts a position if it knows that it's a whole number.
+        position = exp.paren(bracket.expressions[0].unnest(), copy=False)
+        position = exp.Add(this=position, expression=exp.Literal.number(offset))
+        bracket.set("expressions", [position])
+        bracket.set("offset", engine.INDEX_OFFSET)
+
+
 def prepare_lookups(
-    expression: exp.Expr, schema: MappingSchema, dialect: Dialect, is_qualified: bool = False
+    expression: exp.Expr,
+    schema: MappingSchema,
+    dialect: Dialect,
+    is_qualified: bool = False,
+    statement_engine: t.Optional[Dialect] = None,
 ) -> None:
     """
     Get the lookups and `||` of a query, UPDATE, DELETE or MERGE ready for SQLGlot's generator.
@@ -660,6 +777,9 @@ def prepare_lookups(
     Bracket generation needs container types to distinguish map keys from array positions, even when
     query optimization is disabled. Array DPipe also needs ARRAY types so dialects like Trino do not
     coerce array `||` to VARCHAR CONCAT.
+
+    A query takes a container of unknown type for an array. In a statement, which has a
+    `statement_engine`, SQLGlot decides, because another guess would change other rows than before.
     """
     if not (expression.find(exp.Bracket) or expression.find(exp.DPipe)):
         return
@@ -669,10 +789,12 @@ def prepare_lookups(
         zip(expression.find_all(exp.Bracket), typed_expression.find_all(exp.Bracket))
     )
     dpipe_pairs = list(zip(expression.find_all(exp.DPipe), typed_expression.find_all(exp.DPipe)))
-    is_query = isinstance(expression, exp.Query)
-    query = typed_expression if is_query else _select_values(typed_expression)
+    query = _select_values(typed_expression) if statement_engine else typed_expression
     if not is_qualified:
         try:
+            if statement_engine:
+                qualify_tables(query, dialect=dialect)
+                _name_tables_of_columns(query, schema)
             qualify(
                 query,
                 dialect=dialect,
@@ -683,20 +805,31 @@ def prepare_lookups(
                 quote_identifiers=False,
                 identify=False,
                 # A statement can use columns that SQLFrame doesn't know, such as `rowid`.
-                allow_partial_qualification=not is_query,
+                allow_partial_qualification=statement_engine is not None,
             )
-        except OptimizeError:
-            if is_query:
+        except (OptimizeError, SchemaError):
+            if not statement_engine:
                 raise
-            # SQLGlot gives up on a subquery over a table that SQLFrame hasn't read. The statement's
-            # own columns still need their table.
-            for column in query.find_all(exp.Column):
-                if not column.table and column.find_ancestor(exp.Select) is query:
-                    column.set("table", exp.to_identifier(query.args["from_"].alias_or_name))
-    ContainerTypeAnnotator(schema=schema).annotate(query)
+            # The types that depend on the rest stay unknown.
+    ContainerTypeAnnotator(schema=schema, statement_engine=statement_engine).annotate(query)
+    new_lookups = {
+        id(bracket)
+        for value in (_get_assigned_values(expression) if statement_engine else [])
+        if has_lambda_parameter(value)
+        for bracket in value.find_all(exp.Bracket)
+    }
     # Keep index expressions and the original query structure unchanged.
     for bracket, typed_bracket in bracket_pairs:
         container_type = typed_bracket.this.type
+        if statement_engine:
+            if id(bracket) in new_lookups:
+                _prepare_new_lookup(bracket, typed_bracket, statement_engine)
+            elif not typed_bracket.this.is_type(*CONTAINER_TYPES):
+                continue
+            if typed_bracket.this.is_type(*TYPES_WITHOUT_OFFSET):
+                # SQLGlot's generator replaces the types in some functions before 30.41. This keeps
+                # it from changing the key or position anyway.
+                bracket.set("json_access", True)
         bracket.this.type = container_type
         if isinstance(
             bracket.this,

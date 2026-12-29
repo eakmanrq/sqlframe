@@ -32,6 +32,11 @@ def is_lambda_parameter(expression: exp.Expr) -> bool:
     return _parameter_id(expression) is not None
 
 
+def has_lambda_parameter(expression: exp.Expr) -> bool:
+    """Whether an expression uses the parameter of a Python lambda."""
+    return any(is_lambda_parameter(column) for column in expression.find_all(exp.Column))
+
+
 def lambda_parameter(variable: exp.Identifier) -> exp.Pseudocolumn:
     """
     Create the reference to a lambda's variable that is passed to the Python function.

@@ -186,7 +186,12 @@ class LazyExpression:
         # Columns have a table name by now, and a lambda's parameter can have the same name.
         for lambda_ in expression.find_all(exp.Lambda):
             rename_ambiguous_parameters(lambda_)
-        prepare_lookups(expression, session.catalog._schema, session.input_dialect)
+        prepare_lookups(
+            expression,
+            session.catalog._schema,
+            session.input_dialect,
+            statement_engine=session.execution_dialect,
+        )
         self._expression = expression
         self._session = session
 

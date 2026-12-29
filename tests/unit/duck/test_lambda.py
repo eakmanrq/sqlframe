@@ -191,7 +191,11 @@ def merge_session(session, monkeypatch):
     [
         ("a", lambda df, a: F.transform(a, lambda x: x + df.x), (1, 10, [17, 18])),
         # The parameters are also the aliases of the joined DataFrames.
-        ("x", lambda df, a: F.aggregate(a, F.lit(0), lambda p, q: p * 10 + q), (1, 78, [1, 2])),
+        (
+            "x",
+            lambda df, a: F.filter(F.transform(a, lambda p: p * 2), lambda q: q > 14)[0] + 0,
+            (1, 16, [1, 2]),
+        ),
     ],
 )
 def test_merge_with_lambda(merge_session, column, value, expected):
