@@ -193,7 +193,7 @@ FUNCTIONS: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         ["uno"],
     ),
     "map_key_after_struct_field": (
-        lambda F: F.transform(F.struct(F.array(words(F)).alias("f"))["f"], lambda x: x[1]),
+        lambda F: F.transform(F.struct(F.array(words(F)).alias("f"))["F"], lambda x: x[1]),
         ["uno"],
     ),
     # A position or a key in the result. Spark concatenates arrays with the function for text.

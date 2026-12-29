@@ -295,10 +295,7 @@ class ContainerTypeAnnotator(TypeAnnotator):
                 annotate(argument, self._scope)
                 types.append(argument.type or exp.DataType(this=exp.DataType.Type.UNKNOWN))
 
-        elements = [
-            seq_get(dtype.expressions, 0) if dtype.is_type(exp.DataType.Type.ARRAY) else None
-            for dtype in types
-        ]
+        elements = [seq_get(dtype.expressions, 0) for dtype in types]
         if isinstance(function, exp.Reduce):
             # The state and an element. DuckDB has no initial value and starts with an element.
             initial = function.args.get("initial")

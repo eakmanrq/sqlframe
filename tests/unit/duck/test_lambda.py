@@ -36,7 +36,8 @@ def test_aggregate_next_to_array_index(session):
 
 def test_index_of_text(session):
     # Spark can't look up a character, but DuckDB can.
-    df = session.createDataFrame([("abc", ["abc"])], ["s", "texts"])
+    session._conn.execute("CREATE TABLE t AS SELECT 'abc' AS s, ['abc'] AS texts")
+    df = session.table("t")
 
     result = df.select(
         F.col("s")[1],
@@ -47,6 +48,8 @@ def test_index_of_text(session):
     )
 
     assert_rows(session, result, [("a", ["a"], ["a"], "a", "a")])
+    # SQLGlot uses the same object again for the type of the column.
+    assert_rows(session, df.select(F.col("texts")[0][1]), [("a",)])
 
 
 def test_index_of_json(session):

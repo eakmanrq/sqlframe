@@ -94,6 +94,10 @@ INDEXES = {
         lambda: SF.transform(SF.reverse(SF.concat("maps", "maps")), lambda v: v[1]),
         '"v" -> "v"[1]',
     ),
+    "struct_field": (
+        lambda: SF.transform(SF.col("fields")["maps"], lambda v: v[1]),
+        '"v" -> "v"[1]',
+    ),
     # Trino counts the positions in an array from 1.
     "array": (lambda: SF.transform("arrays", lambda v: v[1]), '"v" -> "v"[2]'),
     "array_clash": (lambda: SF.transform("arrays", lambda x: x[1]), '"x" -> "x"[2]'),
@@ -153,6 +157,10 @@ INDEXES = {
         lambda: SF.aggregate("maps", SF.col("maps")[0], lambda v, w: w, lambda v: v)[1],
         ')[1] AS "r"',
     ),
+    "aggregate_unknown_result": (
+        lambda: SF.aggregate("maps", SF.col("maps")[0], lambda v, w: SF.expr("udf(x)"))[1],
+        ')[1] AS "r"',
+    ),
     "aggregate_finish_result": (
         lambda: SF.aggregate("x", SF.lit(0), lambda v, w: v, lambda v: SF.create_map(v, v))[1],
         ')[1] AS "r"',
@@ -163,10 +171,30 @@ INDEXES = {
     ),
     "concat_result": (lambda: SF.concat("maps", "maps")[0][1], '[1][1] AS "r"'),
     "concat_operator_result": (lambda: SF.expr("maps || udf(maps)")[0][1], '[1][1] AS "r"'),
+    # Text stays text.
+    "concat_text_result": (
+        lambda: SF.concat(SF.col("texts")[0], SF.col("texts")[0])[1],
+        ')[1] AS "r"',
+    ),
+    # SQLGlot has no type for the result of sort_array.
+    "concat_of_unknown_result": (
+        lambda: SF.concat(SF.sort_array("arrays"), SF.sort_array("arrays"))[1],
+        ')[2] AS "r"',
+    ),
     # The first array doesn't say that its elements are texts. They can be arrays too.
     "unknown_concat_result": (
         lambda: SF.expr("coalesce(array(udf(x) || udf(x)), filter(arrays, v -> v = v))")[0][1],
         '[1][2] AS "r"',
+    ),
+    "percentile_result": (lambda: SF.percentile("x", [0.0, 1.0])[1], '[2] AS "r"'),
+    "percentile_approx_result": (lambda: SF.percentile_approx("x", [0.0, 1.0])[1], '[2] AS "r"'),
+    "percentile_expr_result": (
+        lambda: SF.expr("percentile(x, array(0.0, 1.0))")[1],
+        '[2] AS "r"',
+    ),
+    "percentile_cont_expr_result": (
+        lambda: SF.expr("percentile_cont(array(0.0, 1.0)) WITHIN GROUP (ORDER BY x)")[1],
+        '[2] AS "r"',
     ),
     "reverse_result": (lambda: SF.reverse("maps")[0][1], '[1][1] AS "r"'),
     "filtered_concat_result": (
@@ -209,6 +237,7 @@ def _typed_table(session: StandaloneSession):
     columns = {"map": f"MAP<STRING, {map_type}>", "maps": f"ARRAY<{map_type}>", "x": "BIGINT"}
     columns.update({"arrays": "ARRAY<ARRAY<BIGINT>>", "map_arrays": "MAP<STRING, ARRAY<BIGINT>>"})
     columns.update({"structs": "ARRAY<STRUCT<f: BIGINT, g: STRING>>", "texts": "ARRAY<STRING>"})
+    columns["fields"] = f"STRUCT<Maps: ARRAY<{map_type}>>"
     session.catalog.add_table("t", columns)
     return session.table("t")
 
@@ -256,3 +285,14 @@ def test_index_of_parameter_in_column_sql():
 
     filtered = SF.filter(SF.concat(maps, maps), lambda v: v == v)
     assert filtered[1][1].sql(dialect="trino").endswith(")[2][1]")
+
+    # DuckDB returns a whole number here without the cast.
+    percentile = SF.array(SF.percentile_approx("x", 1), SF.col("a")[0])
+    assert "CAST(APPROX_QUANTILE(x, 1) AS DOUBLE)" in percentile.sql(dialect="duckdb")
+
+
+def test_index_of_parameter_after_field_in_capitals(sqlf_sf: StandaloneSession):
+    # Snowflake turns names into capitals, but not the text in the lookup.
+    maps = SF.struct(SF.array(SF.create_map(SF.lit(1), SF.lit("a"))).alias("f"))["f"]
+
+    assert "V -> V[1]" in SF.transform(maps, lambda v: v[1]).sql(dialect="trino")
