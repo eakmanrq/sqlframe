@@ -352,6 +352,32 @@ def test_order_by_keeps_the_rows(get_engine_session_and_spark, get_func, get_win
         assert_ordered_rows(filtered.orderBy(column).limit(1), [(4, 2)])
 
 
+def test_order_by_keeps_the_values_of_the_unsorted_query(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source = session.createDataFrame([(1, 7, 20), (2, 8, -40), (3, 9, 60)], "id int, a int, b int")
+    types = {"id": "int", "b": "int", "a": "int"}
+    rows = {1: (20, 20, -20), 2: (-40, -40, 40), 3: (60, 60, -60)}
+
+    # SQLGlot before version 30.22 takes both the `b` here and the `id` below for the output before them.
+    # The second mistake hides the first one, so a sort that only prevents one of them changes the values.
+    first = source.select(col("a").alias("b"), col("b").alias("id"), source.b.alias("old"))
+    for earlier in (first, first.where("old < 100")):
+        df = earlier.select(
+            col("old").alias("id"), col("old").alias("b"), (col("id") * -1).alias("a")
+        )
+        assert_rows(df, sorted(rows.values()))
+        for column, expected in (
+            ("id", [2, 1, 3]),
+            (df.id, [2, 1, 3]),
+            (df.id + 1, [2, 1, 3]),
+            (abs("id"), [1, 2, 3]),
+            (abs("id").desc(), [3, 2, 1]),
+            (abs(df.id).desc(), [3, 2, 1]),
+        ):
+            assert_table(df.orderBy(column), types, [rows[key] for key in expected])
+
+
 def test_order_by_keeps_a_reference_to_an_earlier_output(
     get_engine_session_and_spark, get_func, tmp_path
 ):

@@ -723,6 +723,28 @@ def test_order_by_keeps_the_inputs_of_the_projection(standalone_session: Standal
         )
 
 
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres", "spark"])
+def test_order_by_keeps_the_values_of_the_unsorted_query(dialect: str):
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", dialect).getOrCreate()
+    source = session.createDataFrame([(1, 5, 7), (2, 3, 8)], "id int, value int, other int")
+    first = source.select(
+        F.col("other").alias("value"), F.col("value").alias("id"), source.value.alias("old")
+    )
+    # SQLGlot before version 30.22 takes both `value` above and `id` here for the output before them.
+    # The second mistake hides the first one, so a sort can't prevent only one of them.
+    second = first.select(
+        F.col("old").alias("id"), F.col("old").alias("value"), (F.col("id") * -1).alias("key")
+    )
+
+    for df in (first, first.where("old > 0"), second, second.where("key < 0")):
+        selects = sqlglot.parse_one(df.sql(), read=dialect).assert_is(exp.Select).selects
+        for column in ("value", df.value, df.value + 1, F.abs("value"), F.abs("value").desc()):
+            query = sqlglot.parse_one(df.orderBy(column).sql(), read=dialect).assert_is(exp.Select)
+
+            assert query.args.get("order")
+            assert query.selects == selects
+
+
 def test_order_by_keeps_a_reference_to_an_earlier_output(standalone_session: StandaloneSession):
     source = _id_value_dataframe(standalone_session)
     # The source has no `next`

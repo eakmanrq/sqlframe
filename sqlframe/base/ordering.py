@@ -262,10 +262,11 @@ class OrderResolver(t.Generic[DF]):
 
     def _add_tables_to_inputs(self) -> DF:
         """
-        Add the table to each input of the projection that has the name of an output.
+        Add the table to each input of the projection that gets the name of an output in a CTE.
 
-        Names have no capital letters in a CTE, and SQLGlot before version 30.22 takes an earlier output
-        for the input there. For example, it reads `b AS A, a AS z` as `b AS a, b AS z`.
+        Names have no capital letters there, and SQLGlot before version 30.22 takes an earlier output for
+        the input. For example, it reads `b AS A, a AS z` as `b AS a, b AS z`. It also mixes up names that
+        are equal without the CTE. This leaves them as they are, because a sort must not change any value.
         """
         df = self.df.copy()
         expression = df.expression
@@ -273,10 +274,12 @@ class OrderResolver(t.Generic[DF]):
             for index, node in enumerate(ensure_list(expression.args.get(key))):
                 earlier_names = self.names[:index] if key == "expressions" else []
                 for column in list(find_columns(node)):
-                    if len(column.parts) > 1 or column.name not in self.names:
+                    name = column.name
+                    is_output = name in self.names and self._is_written_differently(name)
+                    if len(column.parts) > 1 or not is_output:
                         continue
                     input_column = self._add_table(column)
-                    if column.name in earlier_names and column.name not in self.column_tables:
+                    if name in earlier_names and name not in self.column_tables:
                         # This is a reference to the output, unless a source with unknown columns has this one
                         column.meta["may_be_output"] = (
                             self._has_table(input_column)
