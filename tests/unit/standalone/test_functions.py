@@ -2916,9 +2916,23 @@ def test_map_concat(expression, expected):
 def test_map_concat_snowflake(columns, expected, monkeypatch):
     from sqlframe.standalone.session import StandaloneSession
 
+    StandaloneSession()
     monkeypatch.setattr(StandaloneSession, "_is_snowflake", property(lambda self: True))
     for expression in (SF.map_concat(*columns), SF.map_concat(columns)):
         assert expression.column_expression.sql(dialect="snowflake") == expected
+
+
+def test_map_concat_snowflake_nested_empty(monkeypatch):
+    from sqlframe.standalone.session import StandaloneSession
+
+    StandaloneSession()
+    monkeypatch.setattr(StandaloneSession, "_is_snowflake", property(lambda self: True))
+    numeric = SF.col("m").cast("MAP(VARCHAR, BIGINT)")
+    for result in (
+        SF.map_concat(SF.map_concat([]), numeric),
+        SF.map_concat([numeric, SF.map_concat()]),
+    ):
+        assert result.column_expression == numeric.column_expression
 
 
 @pytest.mark.parametrize(

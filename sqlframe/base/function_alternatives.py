@@ -1136,9 +1136,15 @@ def flatten_using_array_flatten(col: ColumnOrName) -> Column:
 
 def map_concat_using_map_cat(*cols: t.Union[ColumnOrName, t.Iterable[ColumnOrName]]) -> Column:
     columns = [Column.ensure_col(col) for col in flatten(cols)]
+    # A generated empty map is an identity. Its standalone VARCHAR default
+    # would otherwise force MAP_CAT to coerce a numeric sibling.
+    columns = [c for c in columns if not c.column_expression.meta.get("sqlframe_empty_map_concat")]
     if not columns:
-        empty_map = Column(expression.Anonymous(this="OBJECT_CONSTRUCT"))
-        return empty_map.cast("MAP(VARCHAR, VARCHAR)")
+        empty_map = Column(expression.Anonymous(this="OBJECT_CONSTRUCT")).cast(
+            "MAP(VARCHAR, VARCHAR)"
+        )
+        empty_map.column_expression.meta["sqlframe_empty_map_concat"] = True
+        return empty_map
     # MAP_CAT takes exactly two maps
     return functools.reduce(
         lambda left, right: Column.invoke_anonymous_function(left, "MAP_CAT", right), columns
