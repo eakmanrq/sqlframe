@@ -2089,6 +2089,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             raise ValueError(
                 f"Number of column names does not match number of columns: {len(cols)} != {len(self._columns)}"
             )
+        if len(cols) != len(self.expression.expressions):
+            raise ValueError(
+                f"Number of column names does not match number of expressions: {len(cols)} != {len(self.expression.expressions)}"
+            )
         expression = self.expression.copy()
         expression = expression.select(
             *[exp.alias_(col, new_col) for col, new_col in zip(expression.expressions, cols)],

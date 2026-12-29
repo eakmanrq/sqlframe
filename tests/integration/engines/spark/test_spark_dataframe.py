@@ -4,6 +4,7 @@ import pytest
 
 from sqlframe.base import types
 from sqlframe.spark import SparkDataFrame, SparkSession
+from sqlframe.spark import functions as F
 
 pytest_plugins = ["tests.integration.fixtures"]
 
@@ -170,3 +171,12 @@ def test_explain(spark_employee: SparkDataFrame, capsys):
     output = capsys.readouterr().out.strip()
     assert "== Physical Plan ==" in output
     assert "LocalTableScan" in output
+
+
+def test_cast_aggregate_preserves_spark_label(spark_session: SparkSession):
+    df = spark_session.createDataFrame([(1, 1), (1, 2)], "k int, v int")
+    grouped = df.groupBy("k").agg(F.sum("v").cast("string"))
+
+    assert grouped.collect()[0]["CAST(sum(v) AS STRING)"] == "3"
+    with pytest.raises(ValueError, match="Number of column names"):
+        grouped.toDF(*grouped.columns)
