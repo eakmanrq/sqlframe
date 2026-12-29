@@ -263,7 +263,7 @@ def test_index_after_function(standalone_session: StandaloneSession, build, opti
 
 
 def test_parameter_in_struct(standalone_session: StandaloneSession):
-    # In `x -> {'f': x}`, DuckDB 1.x would read the column `x` or a table with this name.
+    # In `x -> {'f': x}`, DuckDB before 2.0.1 would read the column `x` or a table with this name.
     _typed_table(standalone_session)
     df = standalone_session.sql("SELECT arrays, maps, texts FROM t").select(
         SF.transform("arrays", lambda x: SF.struct(x.alias("f"))),

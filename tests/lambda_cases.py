@@ -111,7 +111,7 @@ FUNCTIONS: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         12,
     ),
     "column_function": (lambda F: F.transform("a", F.negative), [-1, -2]),
-    # In `x -> {'f': x}`, DuckDB 1.x reads the column `x`.
+    # In `x -> {'f': x}`, DuckDB before 2.0.1 reads the column `x`.
     "struct": (lambda F: F.transform("a", lambda x: F.struct(x.alias("f"))), [(1,), (2,)]),
     # The exported SQL reads local data from a table that is called a1.
     "struct_and_table_alias": (

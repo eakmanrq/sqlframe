@@ -116,7 +116,7 @@ def prepare_lambdas(expression: exp.Query, schema: MappingSchema) -> None:
             if is_lambda_parameter(column):
                 column.replace(column.this)
         if lambda_.this.find(exp.Struct):
-            # In `x -> {'f': x}`, DuckDB 1.x reads a column or table that is called `x`.
+            # In `x -> {'f': x}`, DuckDB before 2.0.1 reads a column or table that is called `x`.
             names = _get_readable_names(lambda_, expression, schema)
             rename_ambiguous_parameters(lambda_, names)
         function = lambda_.parent
