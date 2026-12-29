@@ -21,7 +21,7 @@ from prettytable import PrettyTable
 from sqlglot import Dialect, maybe_parse
 from sqlglot import expressions as exp
 from sqlglot import lineage as sqlglot_lineage
-from sqlglot.helper import ensure_list, flatten, seq_get
+from sqlglot.helper import ensure_list, find_new_name, flatten, seq_get
 from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
@@ -35,6 +35,7 @@ from sqlframe.base.transforms import (
 from sqlframe.base.util import (
     build_drop,
     get_func_from_session,
+    get_names,
     get_tables_from_expression_with_join,
     normalize_string,
     partition_to,
@@ -590,6 +591,24 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 if any(sid in from_sequence_ids for sid in seq_ids) and sequence_id not in seq_ids:
                     seq_ids.append(sequence_id)
         return df.copy(expression=new_expression, sequence_id=sequence_id)
+
+    def _with_aliases(self, aliases: t.Mapping[str, t.Optional[exp.Expr]]) -> Self:
+        """
+        Rename columns of the CTE that this DataFrame reads, or leave out the ones that have None as alias.
+
+        An alias can be the name of another column, so every column is qualified with the name of the CTE.
+        """
+        expression = _copy_sharing_ctes(self.expression)
+        selects: t.List[exp.Expr] = []
+        for column in expression.selects:
+            alias = aliases.get(column.name.lower(), column.args["this"])
+            if alias:
+                column.set("table", exp.to_identifier(self.latest_cte_name))
+                selects.append(
+                    column if alias is column.this else exp.alias_(column, alias, copy=False)
+                )
+        expression.set("expressions", selects)
+        return self.copy(expression=expression)
 
     def _resolve_pending_hints(self) -> Self:
         df = self.copy()
@@ -1476,6 +1495,32 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         return new_df
 
+    def _move_projection_to_cte(self, hidden: t.List[exp.Expr]) -> t.Tuple[Self, t.List[str]]:
+        """Move the projection to a CTE that has some hidden columns, too. This also returns their names."""
+        expression = _copy_sharing_ctes(self.expression)
+        names = expression.named_selects
+        taken_names = get_names(expression.selects)
+        aliases: t.Dict[str, t.Optional[exp.Expr]] = {}
+        selects: t.List[exp.Expr] = []
+
+        def add_select(select: exp.Expr, name: str, alias: t.Optional[exp.Expr]) -> str:
+            name = find_new_name(taken_names, name)
+            taken_names.add(name)
+            aliases[name] = alias
+            selects.append(exp.alias_(select, name))
+            return name
+
+        for select in expression.selects:
+            if names.count(select.alias_or_name) > 1:
+                # The columns of a CTE need different names
+                add_select(select.unalias(), "__column__", select.args.get("alias") or select.this)
+            else:
+                selects.append(select)
+        hidden_names = [add_select(select, "__hidden__", None) for select in hidden]
+        expression.set("expressions", selects)
+        df = self.copy(expression=expression)._convert_leaf_to_cte()
+        return df._with_aliases(aliases) if aliases else df, hidden_names
+
     @operation(Operation.ORDER_BY)
     def orderBy(
         self,
@@ -1487,10 +1532,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         has irregular behavior and can result in runtime errors. Users shouldn't be mixing the two anyways so this
         is unlikely to come up.
         """
-        columns = self._ensure_and_normalize_cols(list(flatten(cols)))
-        pre_ordered_col_indexes = [
-            i for i, col in enumerate(columns) if isinstance(col.expression, exp.Ordered)
-        ]
+        from sqlframe.base.ordering import OrderResolver, is_constant
+
+        df, columns = OrderResolver(self).resolve(list(flatten(cols)))
         if ascending is None:
             ascending = [True] * len(columns)
         elif not isinstance(ascending, list):
@@ -1499,12 +1543,17 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         assert len(columns) == len(ascending), (
             "The length of items in ascending must equal the number of columns provided"
         )
-        for i, col in enumerate(columns):
-            if col.is_alias:
-                # Every function has an alias, which SQL doesn't allow in an ordering
-                columns[i] = col.asc() if ascending[i] else col.desc()
-                pre_ordered_col_indexes.append(i)
-        col_and_ascending = list(zip(columns, ascending))
+        col_and_ascending = [
+            # Every function has an alias, which SQL doesn't allow in an ordering
+            ((col.asc() if asc else col.desc()) if col.is_alias else col, asc)
+            for col, asc in zip(columns, ascending)
+            # Without its alias, SQL would take a number as the position of a column
+            if not (col.is_alias and is_constant(col.column_expression))
+        ]
+        columns = [col for col, _ in col_and_ascending]
+        pre_ordered_col_indexes = [
+            i for i, col in enumerate(columns) if isinstance(col.expression, exp.Ordered)
+        ]
         order_by_columns = [
             (
                 sqlglot.parse_one(
@@ -1517,7 +1566,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             )
             for i, (col, asc) in enumerate(col_and_ascending)
         ]
-        return self.copy(expression=self.expression.order_by(*order_by_columns))
+        if not order_by_columns:
+            return df.copy()
+        return df.copy(expression=df.expression.order_by(*order_by_columns))
 
     sort = orderBy
 
@@ -2280,18 +2331,28 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         DataFrame.melt
         """
         from sqlframe.base import functions as F
+        from sqlframe.base.column import Column
 
-        id_columns = self._ensure_and_normalize_cols(ids)
-        if not values:
-            outer_selects = self._get_outer_select_columns(self.expression)
-            values = [
-                column
-                for column in outer_selects
-                if column.alias_or_name not in {x.alias_or_name for x in id_columns}
-            ]
-        value_columns = self._ensure_and_normalize_cols(values)
+        id_columns = self._ensure_list_of_columns(list(flatten([ids])))
+        taken_names = get_names([*self.expression.selects, *[x.expression for x in id_columns]])
+        taken_names |= {variableColumnName.lower(), valueColumnName.lower()}
+        aliases = {}
+        for i, column in enumerate(id_columns):
+            if column.is_alias:
+                # An alias may be the name of another column, so it's only set after the unpivot
+                name = find_new_name(taken_names, f"__id_{i}__")
+                aliases[name] = column.expression.args["alias"]
+                id_columns[i] = Column(exp.alias_(column.column_expression, name))
 
+        # The ids and values are read from this CTE, so it's the one that they have to refer to
         df = self._convert_leaf_to_cte()
+        id_columns = df._ensure_and_normalize_cols(id_columns)
+        if not values:
+            id_names = {aliases.get(x.alias_or_name, x).alias_or_name for x in id_columns}
+            outer_selects = self._get_outer_select_columns(self.expression)
+            values = [column for column in outer_selects if column.alias_or_name not in id_names]
+        value_columns = df._ensure_and_normalize_cols(list(flatten([values])))
+
         selects = []
         for value in value_columns:
             selects.append(
@@ -2303,7 +2364,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             )
         unioned_expression = functools.reduce(lambda x, y: x.union(y, distinct=False), selects)
         final_expression = self._add_ctes_to_expression(unioned_expression, df.expression.ctes)
-        return self.copy(expression=final_expression)._convert_leaf_to_cte()
+        df = self.copy(expression=final_expression)._convert_leaf_to_cte()
+        return df._with_aliases(aliases) if aliases else df
 
     def collect(self) -> t.List[Row]:
         return self._collect()

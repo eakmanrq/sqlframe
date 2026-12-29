@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
 import sys
 import typing as t
 
+from sqlglot.helper import find_new_name, flatten
+
 from sqlframe.base.operations import Operation, group_operation, nested_operation, operation
+from sqlframe.base.util import get_names
 
 if sys.version_info >= (3, 11):
     from typing import Self
@@ -101,15 +105,28 @@ class _BaseGroupedData(t.Generic[DF]):
             # Create the base query with group by columns, pivot column, and aggregation columns
             select_cols = []
             final_group_by_cols = []
+            aliases = {}
+            taken_names = get_names(
+                [
+                    *df.expression.selects,
+                    *[x.expression for x in flatten([self.group_by_cols, cols])],
+                    Column.ensure_col(self.pivot_col).expression,
+                ]
+            )
+            for value, col in itertools.product(self.pivot_values, cols):
+                # The names of the columns that the pivot adds
+                name = col.alias_or_name
+                taken_names |= {
+                    x.lower() for x in (f"{value}", f"{value}_{name}", f"{name}_{value}")
+                }
             # Add group by columns
             for i, col in enumerate(self.group_by_cols):
                 if col.is_alias:
-                    # The final select needs a name for it, and the alias may be the name of another column
-                    name = f"__group_{i}__"
+                    # An alias may be the name of another column, so it's only set after the pivot
+                    name = find_new_name(taken_names, f"__group_{i}__")
+                    aliases[name] = col.expression.args["alias"]
                     select_cols.append(exp.alias_(col.column_expression, name))
-                    final_group_by_cols.append(
-                        exp.alias_(exp.column(name), col.expression.args["alias"])
-                    )
+                    final_group_by_cols.append(exp.column(name))
                 else:
                     select_cols.append(col.expression)
                     final_group_by_cols.append(col.column_expression)
@@ -211,7 +228,8 @@ class _BaseGroupedData(t.Generic[DF]):
 
             expression = exp.select(*final_group_by_cols + final_select_in_values).from_(subquery)
 
-            return self._df.copy(expression=expression)
+            df = self._df.copy(expression=expression)
+            return df._convert_leaf_to_cte()._with_aliases(aliases) if aliases else df
 
         if not self.group_by_cols or not isinstance(self.group_by_cols[0], (list, tuple, set)):
             expression = self._df.expression.group_by(

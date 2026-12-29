@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import typing as t
+
+from sqlglot import expressions as exp
+from sqlglot.dialects import DuckDB, Postgres
+
+from sqlframe.base.column import Column
+from sqlframe.base.normalize import get_cte_names_from_from_clause, normalize
+
+if t.TYPE_CHECKING:
+    from sqlframe.base.dataframe import BaseDataFrame
+
+DF = t.TypeVar("DF", bound="BaseDataFrame")
+
+
+def build_column(
+    table: t.Union[str, exp.Expr], name: t.Union[str, exp.Expr], *fields: exp.Expr
+) -> exp.Expr:
+    """
+    Build a column of a table, or a field of a struct in it.
+
+    The parentheses around the struct keep the name of the table apart if the SQL is parsed again.
+    """
+    column = exp.column(name, table=t.cast(exp.Identifier, table))
+    return exp.Dot.build([exp.paren(column), *fields]) if fields else column
+
+
+def is_aggregate(expression: exp.Expr) -> bool:
+    """Whether an expression is an aggregate function of a GROUP BY. SQLGlot doesn't know all of them."""
+    # IGNORE NULLS and FILTER, for example, are around the function
+    modifiers = (exp.Filter, exp.IgnoreNulls, exp.RespectNulls, exp.WithinGroup)
+    function = expression
+    while isinstance(function, modifiers):
+        function = function.this
+    while isinstance(expression.parent, modifiers):
+        expression = expression.parent
+    is_window_function = isinstance(expression.parent, exp.Window) and expression.arg_key == "this"
+    return isinstance(function, (exp.AggFunc, exp.Anonymous)) and not is_window_function
+
+
+def is_constant(expression: exp.Expr) -> bool:
+    """Whether an expression is a literal, or something that SQLGlot can simplify to a literal"""
+    functions = (exp.Cast, exp.Connector, exp.Case, exp.If, exp.Concat, exp.StartsWith)
+    return not any(
+        isinstance(node, (exp.Column, exp.Query))
+        or (isinstance(node, exp.Func) and not isinstance(node, functions))
+        for node in expression.walk()
+    )
+
+
+class Operand(t.NamedTuple):
+    """A column or an aggregate function in an ordering"""
+
+    node: exp.Expr
+    # The same column or function in the source of the projection
+    source: exp.Expr
+    # The name, and the fields of a struct, if this is a column of the projection
+    output: t.Sequence[exp.Expr] = ()
+    # Whether the source has another column with that name, or none
+    is_replaced: bool = False
+    # Whether an engine reads the source's column instead, unless the projection moves to a CTE
+    is_misread: bool = False
+
+
+class OrderResolver(t.Generic[DF]):
+    """
+    Resolves the columns of an ordering like Spark does: first in the projection, then in its source.
+
+    In an expression, some engines look for a column in the source first. If the projection has another
+    column with that name, it moves to a CTE, so that the ordering can only find the right one.
+    """
+
+    def __init__(self, df: DF):
+        self.df = df
+        expression = df.expression
+        self.tables = get_cte_names_from_from_clause(expression)
+        self.table_columns = {
+            name
+            for cte in expression.ctes
+            if cte.alias_or_name in self.tables
+            for name in cte.this.named_selects
+        }
+        self.names = [] if expression.is_star else expression.named_selects
+        self.values = {select.alias_or_name: select.unalias() for select in expression.selects}
+        self.is_distinct = bool(expression.args.get("distinct"))
+        group = expression.args.get("group")
+        self.has_grouping_sets = bool(group and group.args.get("grouping_sets"))
+        # Redshift is a Postgres dialect, too
+        self.finds_source_first = any(
+            isinstance(dialect, (DuckDB, Postgres))
+            for dialect in (df.session.execution_dialect, df.session.output_dialect)
+        )
+
+    def resolve(self, cols: t.List[t.Any]) -> t.Tuple[DF, t.List[Column]]:
+        """The DataFrame to sort, and the columns to sort it by"""
+        # Resolving a column changes it, so this uses copies. In a tuple, each of them can be replaced.
+        keys = exp.Tuple(
+            expressions=[x.expression.copy() for x in self.df._ensure_list_of_columns(cols)]
+        )
+        # Every function has an alias. SQL doesn't allow that in an ordering, so there's no SQL to preserve.
+        needs_change = any(isinstance(key, exp.Alias) for key in keys.expressions)
+        operands = []
+        for key in keys.expressions:
+            key = key.unalias()
+            key = key.this if isinstance(key, exp.Ordered) else key
+            if isinstance(key, exp.Column):
+                operands.append(self._resolve_column(key, is_key=True))
+                continue
+            operands.extend(self._find_operands(key))
+        needs_change |= any(operand.is_misread for operand in operands)
+        if not needs_change:
+            return self.df, self.df._ensure_and_normalize_cols(cols)
+
+        df = self.df
+        # DISTINCT only leaves the columns of the projection, and grouping sets change the ones they group by
+        needs_cte = (
+            self.is_distinct
+            or self.has_grouping_sets
+            or any(operand.is_replaced for operand in operands)
+        )
+        if needs_cte:
+            df, hidden_names = df._move_projection_to_cte(
+                [operand.source for operand in operands if not operand.output]
+            )
+        for operand in operands:
+            source = operand.source
+            if needs_cte:
+                name, *fields = operand.output or [exp.to_identifier(hidden_names.pop(0))]
+                source = build_column(df.latest_cte_name, name, *fields)
+            operand.node.replace(source)
+        return df, [Column(key.copy()) for key in keys.expressions]
+
+    def _find_operands(
+        self, node: exp.Expr, variables: t.Optional[t.FrozenSet[str]] = None
+    ) -> t.List[Operand]:
+        """The operands of an expression, without the variables of the lambda that it's in"""
+        if isinstance(node, exp.Query):
+            return []
+        if isinstance(node, exp.Column):
+            if node.parts[0].name in (variables or ()):
+                return []
+            return [self._resolve_column(node)]
+        inner_variables = variables
+        if isinstance(node, exp.Lambda):
+            inner_variables = (variables or frozenset()) | {x.name for x in node.expressions}
+        operands = [
+            operand
+            for child in node.iter_expressions()
+            for operand in self._find_operands(child, inner_variables)
+        ]
+        if (
+            variables is None
+            and is_aggregate(node)
+            # SQLGlot doesn't know every aggregate function, so an unknown function may be one
+            and not (
+                isinstance(node, exp.Anonymous)
+                and (self.is_distinct or any(operand.is_replaced for operand in operands))
+            )
+        ):
+            # An aggregate function has to stay with the GROUP BY, so it only uses the source
+            for operand in operands:
+                operand.node.replace(operand.source)
+            return [Operand(node, node.copy())]
+        return operands
+
+    def _resolve_column(self, column: exp.Column, is_key: bool = False) -> Operand:
+        resolved = column.copy()
+        normalize(self.df.session, self.df.expression, [resolved])
+        uuid = column.meta.get("join_on_uuid")
+        output = (resolved.parts[1:] if uuid else []) or resolved.parts
+        current = self.df._ensure_and_normalize_cols([Column(resolved)])[0].column_expression
+        source = self._add_table(current)
+        # A name that the projection has twice is ambiguous
+        if uuid not in (None, self.df.join_on_uuid) or self.names.count(output[0].name) != 1:
+            return Operand(column, source)
+        source_column = source.find(exp.Column) or source
+        value = self._add_table(self.values.get(output[0].name, exp.null()))
+        if source_column.sql(identify=True) == value.sql(identify=True):
+            return Operand(column, source, output)
+        if is_key and len(output) == 1:
+            # A name by itself always means the column of the projection
+            return Operand(column, exp.column(output[0]), output)
+        is_misread = (
+            self._has_table(current)
+            or (self.finds_source_first and self._has_table(source))
+            # SQLGlot only looks for the struct of a field in the source
+            or len(output) > 1
+        )
+        return Operand(column, source, output, is_replaced=True, is_misread=is_misread)
+
+    def _has_table(self, column: exp.Expr) -> bool:
+        column = column.find(exp.Column) or column
+        return isinstance(column, exp.Column) and column.parts[0].name in self.tables
+
+    def _add_table(self, column: exp.Expr) -> exp.Expr:
+        if not isinstance(column, exp.Column):
+            return column
+        parts = column.parts
+        if len(self.tables) == 1 and parts[0].name in self.table_columns:
+            parts = [exp.to_identifier(next(iter(self.tables))), *parts]
+        return build_column(*parts) if parts[0].name in self.tables else column

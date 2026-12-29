@@ -630,11 +630,84 @@ def test_join_and_order_by_function_without_its_alias(
     ordered = left.orderBy(aliased(F.abs("value")), aliased(F.abs("id")), ascending=[False, True])
 
     on = joined.expression.args["joins"][-1].args["on"]
-    for column in on.find_all(exp.Column):
+    order = ordered.expression.args["order"]
+    for column in [*on.find_all(exp.Column), *order.find_all(exp.Column)]:
         column.set("table", None)
     assert on.sql(dialect="spark") == "COALESCE(id = id, FALSE)"
-    assert ordered.expression.args["order"].sql(dialect="spark").strip() == (
-        "ORDER BY ABS(value) DESC, ABS(id) ASC"
+    assert order.sql(dialect="spark").strip() == "ORDER BY ABS(value) DESC, ABS(id) ASC"
+
+
+def _order_text(df: StandaloneDataFrame) -> str:
+    return df.expression.args["order"].sql(dialect="spark").strip()
+
+
+def test_order_by_keeps_sql_that_finds_the_right_column(standalone_session: StandaloneSession):
+    # The source has no `size`, and the projection has no `value`
+    df = _id_value_dataframe(standalone_session).select("id", F.length("value").alias("size"))
+
+    for columns, expected in (
+        (["id", "size"], "ORDER BY id, size"),
+        ([F.col("size").desc()], "ORDER BY size DESC"),
+        ([F.abs("size").desc()], "ORDER BY ABS(size) DESC"),
+        ([F.col("size") * 2, F.abs("id").asc()], "ORDER BY (size * 2), ABS(id) ASC"),
+        ([F.abs("value").desc()], "ORDER BY ABS(value) DESC"),
+        ([1, F.lit(2)], "ORDER BY 1, 2"),
+    ):
+        ordered = df.orderBy(*columns)
+
+        assert _order_text(ordered) == expected
+        assert _cte_texts(ordered) == _cte_texts(df)
+
+
+def test_order_by_reads_a_replaced_column_from_a_cte(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    df = source.select("id", F.length("value").alias("value"))
+
+    for column in (F.abs("value"), F.abs(df.value), F.abs(df.value).asc()):
+        ordered = df.orderBy(column)
+
+        cte_name = ordered.expression.ctes[-1].alias
+        assert len(ordered.expression.ctes) == len(df.expression.ctes) + 1
+        assert _order_text(ordered) == f"ORDER BY ABS({cte_name}.value) ASC"
+
+
+@pytest.mark.parametrize(
+    "dialect, finds_source_first",
+    [
+        ("bigquery", False),
+        ("databricks", False),
+        ("snowflake", False),
+        ("spark", False),
+        ("duckdb", True),
+        ("postgres", True),
+        ("redshift", True),
+    ],
+)
+def test_order_by_keeps_sql_that_finds_a_replaced_column(dialect: str, finds_source_first: bool):
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", dialect).getOrCreate()
+    df = _id_value_dataframe(session).select("id", F.length("value").alias("value"))
+
+    ordered = df.orderBy(F.abs("value").desc())
+
+    if finds_source_first:
+        cte_name = ordered.expression.ctes[-1].alias
+        assert len(ordered.expression.ctes) == len(df.expression.ctes) + 1
+        assert _order_text(ordered) == f"ORDER BY ABS({cte_name}.value) DESC"
+    else:
+        assert _order_text(ordered) == "ORDER BY ABS(value) DESC"
+        assert _cte_texts(ordered) == _cte_texts(df)
+
+
+def test_order_by_keeps_the_variables_of_a_lambda(standalone_session: StandaloneSession):
+    df = _id_value_dataframe(standalone_session).select(
+        (F.col("id") * 2).alias("id"), F.split("value", ",").alias("value")
+    )
+
+    ordered = df.orderBy(F.size(F.filter("value", lambda value: value > F.col("id"))))
+
+    cte_name = ordered.expression.ctes[-1].alias
+    assert _order_text(ordered) == (
+        f"ORDER BY SIZE(FILTER({cte_name}.value, value -> value > {cte_name}.id)) ASC"
     )
 
 

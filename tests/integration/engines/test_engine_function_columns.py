@@ -15,8 +15,10 @@ from pyspark.sql import SparkSession as PySparkSession
 
 from sqlframe.base.dataframe import BaseDataFrame
 from sqlframe.bigquery import BigQuerySession
+from sqlframe.duckdb import DuckDBSession
 from sqlframe.postgres import PostgresSession
 from sqlframe.redshift import RedshiftSession
+from sqlframe.spark import SparkSession
 
 pytest_plugins = ["tests.integration.fixtures"]
 
@@ -46,12 +48,35 @@ def get_window() -> t.Callable:
     return _get_window
 
 
-def get_rows(df) -> t.List[t.Tuple]:
-    rows = [tuple(row) for row in df.collect()]
-    if isinstance(df, BaseDataFrame):
-        sql = df.sql(dialect=df.session.execution_dialect)
-        assert _sorted([tuple(row) for row in df.session._collect(sql)]) == _sorted(rows)
-    return rows
+def get_results(df) -> t.List[t.List[t.Tuple]]:
+    """The rows of `collect()` and of both forms of the exported SQL, in the order that they arrive"""
+    if not isinstance(df, BaseDataFrame):
+        return [[tuple(row) for row in df.collect()]]
+    session = df.session
+    queries = [
+        df.sql(dialect=session.execution_dialect, optimize=optimize) for optimize in (True, False)
+    ]
+    if isinstance(session, SparkSession) and len(set(df.columns)) < len(df.columns):
+        # `collect()` leaves out a column if two have the same name, so this only checks the SQL
+        results = [session.spark_session.sql(query).collect() for query in queries]
+    else:
+        results = [df.collect(), *[session._collect(query) for query in queries]]
+    return [[tuple(row) for row in result] for result in results]
+
+
+def assert_rows(df, expected: t.List[t.Tuple]) -> None:
+    for rows in get_results(df):
+        assert _sorted(rows) == expected
+
+
+def assert_ordered_rows(df, expected: t.List[t.Tuple]) -> None:
+    for rows in get_results(df):
+        assert rows == expected
+
+
+def assert_ordered_ids(df, expected: t.List[int]) -> None:
+    for rows in get_results(df):
+        assert [row[0] for row in rows] == expected
 
 
 def _sorted(rows: t.List[t.Tuple]) -> t.List[t.Tuple]:
@@ -90,7 +115,7 @@ def test_join(get_engine_session_and_spark, get_func, aliased, how, expected):
     df = left.join(right, aliased(startswith(left.s, right.prefix)), how)
 
     columns = ["id"] if how in ("left_semi", "left_anti") else ["id", "r"]
-    assert _sorted(get_rows(df.select(*columns))) == expected
+    assert_rows(df.select(*columns), expected)
 
 
 def test_join_list(get_engine_session_and_spark, get_func, aliased):
@@ -102,12 +127,12 @@ def test_join_list(get_engine_session_and_spark, get_func, aliased):
     condition = aliased(startswith(left.s, right.prefix))
     other_condition = aliased(length(left.s) == 2)
 
-    def ids(on) -> t.List[t.Tuple]:
-        return _sorted(get_rows(left.join(right, on).select("id", "r")))
+    def join(on):
+        return left.join(right, on).select("id", "r")
 
-    assert ids([condition]) == [(1, 7), (2, 8), (3, 7)]
-    assert ids([condition, other_condition]) == [(2, 8)]
-    assert ids(condition & other_condition) == [(2, 8)]
+    assert_rows(join([condition]), [(1, 7), (2, 8), (3, 7)])
+    assert_rows(join([condition, other_condition]), [(2, 8)])
+    assert_rows(join(condition & other_condition), [(2, 8)])
 
 
 def test_window(get_engine_session_and_spark, get_func, get_window, aliased):
@@ -128,12 +153,7 @@ def test_window(get_engine_session_and_spark, get_func, get_window, aliased):
         sum("id").over(by_abs.rowsBetween(-1, 0)).alias("rows"),
     )
 
-    assert _sorted(get_rows(result)) == [
-        (1, 1, 3, 2, 5),
-        (2, 1, 4, 1, 3),
-        (3, 2, 1, 1, 3),
-        (4, 1, 2, 1, 7),
-    ]
+    assert_rows(result, [(1, 1, 3, 2, 5), (2, 1, 4, 1, 3), (3, 2, 1, 1, 3), (4, 1, 2, 1, 7)])
 
 
 def test_window_range(get_engine_session_and_spark, get_func, get_window, aliased):
@@ -145,7 +165,7 @@ def test_window_range(get_engine_session_and_spark, get_func, get_window, aliase
 
     result = get_df(session).select("id", sum("id").over(window).alias("total"))
 
-    assert _sorted(get_rows(result)) == [(1, 1), (2, 3), (3, 3), (4, 4)]
+    assert_rows(result, [(1, 1), (2, 3), (3, 3), (4, 4)])
 
 
 def test_order_by(get_engine_session_and_spark, get_func, aliased):
@@ -153,13 +173,14 @@ def test_order_by(get_engine_session_and_spark, get_func, aliased):
     abs, length = (get_func(name, session) for name in ("abs", "length"))
     df = get_df(session)
 
-    def ids(*cols, **kwargs) -> t.List[int]:
-        return [row[0] for row in get_rows(df.orderBy(*cols, **kwargs))]
+    by_abs = aliased(abs("n"))
 
-    assert ids(aliased(abs("n"))) == [3, 4, 1, 2]
-    assert ids(aliased(abs("n")), ascending=False) == [2, 1, 4, 3]
-    assert ids(aliased(abs("n")).desc()) == [2, 1, 4, 3]
-    assert ids(aliased(length("s")), aliased(abs("n")), ascending=[False, True]) == [3, 1, 2, 4]
+    assert_ordered_ids(df.orderBy(by_abs), [3, 4, 1, 2])
+    assert_ordered_ids(df.orderBy(by_abs, ascending=False), [2, 1, 4, 3])
+    assert_ordered_ids(df.orderBy(by_abs.desc()), [2, 1, 4, 3])
+    assert_ordered_ids(
+        df.orderBy(aliased(length("s")), by_abs, ascending=[False, True]), [3, 1, 2, 4]
+    )
 
 
 def test_order_by_timestamp_function(get_engine_session_and_spark, get_func, aliased):
@@ -169,7 +190,7 @@ def test_order_by_timestamp_function(get_engine_session_and_spark, get_func, ali
     df = session.createDataFrame(list(enumerate(times)), "id int, time timestamp")
 
     # DuckDB fails if the function is written as Spark SQL and parsed again
-    assert get_rows(df.orderBy(aliased(unix_timestamp("time"))).select("id")) == [(1,), (0,)]
+    assert_ordered_ids(df.orderBy(aliased(unix_timestamp("time"))), [1, 0])
 
 
 @pytest.mark.parametrize("sequence", [list, tuple])
@@ -181,8 +202,212 @@ def test_order_by_sequence(get_engine_session_and_spark, get_func, sequence):
     names = df.orderBy(sequence(["s", "id"]))
     functions = df.orderBy(sequence([abs("n"), "id"]), ascending=[False, True])
 
-    assert [row[0] for row in get_rows(names)] == [1, 3, 4, 2]
-    assert [row[0] for row in get_rows(functions)] == [2, 1, 4, 3]
+    assert_ordered_ids(names, [1, 3, 4, 2])
+    assert_ordered_ids(functions, [2, 1, 4, 3])
+
+
+def test_order_by_replaced_column(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    col, length = (get_func(name, session) for name in ("col", "length"))
+    source = session.createDataFrame(
+        [(1, "zz", "b"), (2, "c", "d"), (3, "y", "ee")], "id int, a string, b string"
+    )
+    df = source.select("id", col("b").alias("a"))
+    old = aliased(length(source.a))
+
+    assert_ordered_ids(df.orderBy(old, "id"), [2, 3, 1])
+    assert_ordered_ids(df.orderBy(old, "id").limit(1), [2])
+    for column in ("a", df.a):
+        new = aliased(length(column))
+        assert_ordered_ids(df.orderBy(new, "id"), [1, 2, 3])
+        assert_ordered_ids(df.orderBy(new, "id").limit(1), [1])
+        assert_ordered_ids(df.orderBy(new, "id", ascending=[False, True]), [3, 1, 2])
+        assert_ordered_ids(df.orderBy(new.desc(), "id"), [3, 1, 2])
+        assert_ordered_ids(df.orderBy(new, old), [2, 1, 3])
+        assert_ordered_ids(df.orderBy(old, new.desc()), [3, 2, 1])
+
+
+def test_order_by_replaced_array(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    col, size = (get_func(name, session) for name in ("col", "size"))
+    source = session.createDataFrame(
+        [(1, [9, 8], [1]), (2, [9], [1, 2])], "id int, a array<int>, b array<int>"
+    )
+    df = source.select("id", col("b").alias("a"))
+
+    assert_ordered_rows(df.orderBy(aliased(size(df.a))).limit(1), [(1, [1])])
+    assert_ordered_rows(df.orderBy(aliased(size(source.a))).limit(1), [(2, [1, 2])])
+    assert_ordered_rows(df.distinct().orderBy(aliased(size("a"))).limit(1), [(1, [1])])
+
+
+def test_order_by_after_distinct(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    col, length = (get_func(name, session) for name in ("col", "length"))
+    source = session.createDataFrame([(1, "zz", "b"), (2, "c", "dd")], "id int, a string, b string")
+    df = source.select("id", col("b").alias("a")).distinct()
+
+    for column in ("a", df.a):
+        by_length = aliased(length(column))
+        assert_ordered_rows(df.orderBy(by_length), [(1, "b"), (2, "dd")])
+        assert_ordered_rows(df.orderBy(by_length, ascending=False), [(2, "dd"), (1, "b")])
+        assert_ordered_rows(df.orderBy(by_length).limit(1), [(1, "b")])
+
+
+def test_order_by_computed_column(get_engine_session_and_spark, get_func, get_window, aliased):
+    session = get_engine_session_and_spark()
+    abs, col, length, lit, row_number, sum = (
+        get_func(name, session) for name in ("abs", "col", "length", "lit", "row_number", "sum")
+    )
+    source = get_df(session)
+    number = row_number().over(get_window(session).orderBy("id"))
+    # These all have a new `n`
+    replaced = source.withColumn("n", length("s") - 3)
+    cast = source.withColumn("n", col("id").cast("bigint"))
+    constant = source.withColumn("n", lit("id"))
+    filled = source.fillna(-6, subset=["n"])
+    grouped = source.groupBy("id").agg((sum("n") + 6).alias("n"))
+    windowed = source.select("id", (number - 3).alias("n"))
+    renamed = source.select("id", length("s").alias("size"))
+
+    for column in ("n", replaced.n):
+        assert_ordered_ids(replaced.orderBy(aliased(abs(column)), "id"), [1, 3, 2, 4])
+        assert_ordered_ids(replaced.orderBy(abs(column).desc(), "id"), [4, 2, 1, 3])
+    assert_ordered_ids(replaced.orderBy(aliased(abs("n")), abs(source.n)), [3, 1, 2, 4])
+    assert_ordered_ids(cast.orderBy(aliased(abs("n")), ascending=False), [4, 3, 2, 1])
+    assert_ordered_ids(constant.orderBy(aliased(length("n")), "id"), [1, 2, 3, 4])
+    assert_ordered_ids(filled.orderBy(aliased(abs("n"))), [4, 1, 3, 2])
+    assert_ordered_ids(grouped.orderBy(aliased(abs("n"))), [3, 2, 4, 1])
+    assert_ordered_ids(windowed.orderBy(aliased(abs("n")), "id"), [3, 2, 4, 1])
+    assert_ordered_ids(renamed.orderBy(aliased(abs(renamed["size"])), "id"), [4, 2, 1, 3])
+
+
+def test_order_by_after_join(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    abs, length = (get_func(name, session) for name in ("abs", "length"))
+    left = session.createDataFrame([(1, "zz"), (2, "c")], "id int, a string")
+    right = session.createDataFrame([(1, "x"), (2, "xyz")], "id int, a string")
+
+    selected = left.join(right, left.id == right.id).select(left.id, right.a)
+    # Both sides have an `id` and an `a` here
+    computed = left.join(right, left.id != right.id).withColumn("n", length(right.a) - 3)
+
+    assert_ordered_rows(selected.orderBy(aliased(length("a"))), [(1, "x"), (2, "xyz")])
+    assert_ordered_rows(
+        computed.orderBy(aliased(abs("n"))), [(1, "zz", 2, "xyz", 0), (2, "c", 1, "x", -2)]
+    )
+
+
+@pytest.mark.parametrize(
+    "how, expected", [("left", [1, -3]), ("right", [1, 2, -4]), ("full", [1, 2, -3, -4])]
+)
+def test_order_by_join_key(get_engine_session_and_spark, get_func, aliased, how, expected):
+    session = get_engine_session_and_spark()
+    abs = get_func("abs", session)
+    left = session.createDataFrame([(-3, "p"), (1, "q")], "id int, l string")
+    right = session.createDataFrame([(1, "r"), (2, "s"), (-4, "t")], "id int, r string")
+    df = left.join(right, "id", how)
+
+    assert_ordered_ids(df.orderBy(aliased(abs("id"))), expected)
+    assert_ordered_ids(df.orderBy(abs("id").desc()), expected[::-1])
+
+
+def test_order_by_literal(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, concat, lit, when = (get_func(name, session) for name in ("abs", "concat", "lit", "when"))
+    df = get_df(session)
+    # SQLGlot turns these into a literal when it optimizes the SQL
+    first = when(lit(True), lit(1)).otherwise(lit(2))
+    text = concat(lit("s"), lit("t"))
+
+    # A literal with an alias is a constant, and an integer is the position of a column
+    for literal in (lit(1), lit(9), lit("s"), lit(1).cast("int"), lit(1) + lit(0), first, text):
+        assert_ordered_ids(df.orderBy([literal.alias("id"), "n"]), [3, 2, 4, 1])
+        assert_ordered_ids(df.orderBy(literal.alias("id"), abs("n")), [3, 4, 1, 2])
+    assert_ordered_ids(df.orderBy(first, text, "n"), [3, 2, 4, 1])
+    assert_ordered_ids(df.orderBy(1), [1, 2, 3, 4])
+    assert_ordered_ids(df.orderBy([2]), [1, 3, 4, 2])
+    assert_ordered_ids(df.orderBy([3, 1], ascending=[False, True]), [1, 4, 2, 3])
+    assert_ordered_ids(df.orderBy(2, lit(1).alias("id"), abs("n")), [1, 3, 4, 2])
+
+
+def test_order_by_aggregate(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    abs, count, length, max = (
+        get_func(name, session) for name in ("abs", "count", "length", "max")
+    )
+    source = session.createDataFrame(
+        [(1, "ccc", 5), (2, "bb", -9), (2, "b", -10), (3, "a", 1)], "id int, s string, n int"
+    )
+    df = source.groupBy("id").agg(max("s").alias("s"))
+    largest = aliased(max("n"))
+
+    # An aggregate function uses the columns before the aggregation, and others the ones after it
+    assert_ordered_ids(df.orderBy(largest), [2, 3, 1])
+    assert_ordered_ids(df.orderBy(largest.desc()), [1, 3, 2])
+    assert_ordered_ids(df.orderBy(aliased(max(source.n))), [2, 3, 1])
+    assert_ordered_ids(df.orderBy(aliased(count("n")), aliased(length("s"))), [3, 1, 2])
+    assert_ordered_ids(df.orderBy(count("n").desc(), length("s").desc()), [2, 1, 3])
+    assert_ordered_ids(df.orderBy(aliased(abs(max("n")))), [3, 1, 2])
+
+
+@pytest.mark.parametrize(
+    "name, expected", [("max", [2, 3, 1]), ("first", [2, 3, 1]), ("kurtosis", [3, 1, 2])]
+)
+def test_order_by_aggregate_and_new_column(
+    get_engine_session_and_spark, get_func, aliased, name, expected
+):
+    session = get_engine_session_and_spark()
+    if name != "max" and isinstance(session, PostgresSession):
+        pytest.skip("Engine doesn't have this function")
+    abs, aggregate, sum, when = (get_func(x, session) for x in ("abs", name, "sum", "when"))
+    source = session.createDataFrame(
+        [(1, 5), (1, 7), (2, None), (2, -9), (2, -10), (2, -2), (3, 1)], "id int, n int"
+    )
+    df = source.groupBy("id").agg((sum("n") * -1).alias("total"))
+    # SQLGlot wraps a function that ignores nulls, and it doesn't know `kurtosis`
+    key = aliased(aggregate("n", ignorenulls=True) if name == "first" else aggregate("n"))
+
+    assert_ordered_ids(df.orderBy(key, aliased(abs("total"))), expected)
+    assert_ordered_ids(df.orderBy(aliased(abs("total") > 0), key), expected)
+    assert_ordered_ids(df.orderBy(aliased(when(abs("total") > 0, key))), expected)
+
+
+@pytest.mark.parametrize("name", ["grouping", "grouping_id"])
+def test_order_by_after_cube(get_engine_session_and_spark, get_func, aliased, name):
+    session = get_engine_session_and_spark()
+    abs, grouping, length, sum = (get_func(x, session) for x in ("abs", name, "length", "sum"))
+    source = session.createDataFrame([("bb", 5), ("a", -7), ("a", 1)], "s string, n int")
+    df = source.cube("s").agg(sum("n").alias("total"))
+    level = aliased(grouping("s"))
+
+    # The row with the sum of all rows has no `s`
+    rows = {"a": ("a", -6), "bb": ("bb", 5), None: (None, -1)}
+    for keys, expected in [
+        ([aliased(length("s"))], [None, "a", "bb"]),
+        ([level, aliased(length("s"))], ["a", "bb", None]),
+        ([level, aliased(abs("total"))], ["bb", "a", None]),
+        ([level, "total"], ["a", "bb", None]),
+        ([aliased(abs("total"))], [None, "bb", "a"]),
+    ]:
+        assert_ordered_rows(df.orderBy(*keys), [rows[key] for key in expected])
+
+
+def test_order_by_struct_field(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    if not isinstance(session, (DuckDBSession, PySparkSession, SparkSession)):
+        pytest.skip("Engine doesn't name the fields of a struct")
+    abs, col, struct = (get_func(name, session) for name in ("abs", "col", "struct"))
+    # The source has `a` and `b`, too
+    source = session.createDataFrame([(1, 2, 3), (2, 1, 4)], "id int, a int, b int")
+    df = source.select("id", struct(col("a").alias("x")).alias("a"))
+    renamed = df.where("id > 0").select("id", col("a").alias("b"))
+
+    for name, result in (("a.x", df), ("a.x", df.where("id > 0")), ("b.x", renamed)):
+        assert_ordered_ids(result.orderBy(aliased(abs(name))).select("id"), [2, 1])
+        assert_ordered_ids(result.orderBy(aliased(abs(result[name]))).select("id"), [2, 1])
+        assert_ordered_ids(result.orderBy(name, aliased(abs("id"))).select("id"), [2, 1])
+        assert_ordered_ids(result.orderBy(name).select("id"), [2, 1])
+        assert_ordered_ids(result.orderBy(abs(name).desc()).select("id"), [1, 2])
 
 
 def test_grouping_id(get_engine_session_and_spark, get_func, alias, aliased):
@@ -197,7 +422,7 @@ def test_grouping_id(get_engine_session_and_spark, get_func, alias, aliased):
         .agg(grouping_id().alias("level"), sum("n").alias("total"))
     )
 
-    assert _sorted(get_rows(result)) == [(None, 1, -4), (1, 0, -2), (2, 0, -7), (3, 0, 5)]
+    assert_rows(result, [(None, 1, -4), (1, 0, -2), (2, 0, -7), (3, 0, 5)])
     if alias:
         assert result.columns == [alias, "level", "total"]
 
@@ -210,15 +435,18 @@ def test_cube_sequence(get_engine_session_and_spark, get_func, sequence):
 
     result = df.cube(sequence(["id", length("s")])).agg(grouping_id().alias("level"))
 
-    assert _sorted(get_rows(result)) == [
-        (None, None, 3),
-        (None, 2, 2),
-        (None, 3, 2),
-        (1, None, 1),
-        (1, 3, 0),
-        (2, None, 1),
-        (2, 2, 0),
-    ]
+    assert_rows(
+        result,
+        [
+            (None, None, 3),
+            (None, 2, 2),
+            (None, 3, 2),
+            (1, None, 1),
+            (1, 3, 0),
+            (2, None, 1),
+            (2, 2, 0),
+        ],
+    )
 
 
 def test_pivot(get_engine_session_and_spark, get_func, alias, aliased):
@@ -229,9 +457,55 @@ def test_pivot(get_engine_session_and_spark, get_func, alias, aliased):
 
     result = get_df(session).groupBy(aliased(length("s"))).pivot("s", ["abc", "xy"]).agg(sum("id"))
 
-    assert _sorted(get_rows(result)) == [(1, None, None), (2, None, 2), (3, 1, None)]
+    assert_rows(result, [(1, None, None), (2, None, 2), (3, 1, None)])
     if alias:
         assert result.columns == [alias, "abc", "xy"]
+
+
+@pytest.mark.parametrize("name", ["__group_0__", "__GROUP_0__"])
+def test_pivot_internal_name(get_engine_session_and_spark, get_func, aliased, name):
+    session = get_engine_session_and_spark()
+    if isinstance(session, PostgresSession):
+        pytest.skip("Postgres doesn't support pivot")
+    col, sum, upper = (get_func(name, session) for name in ("col", "sum", "upper"))
+    # The pivot uses such a name for a key, which must not replace a real column
+    df = session.createDataFrame(
+        [("x", "a", 10, 1), ("x", "b", 20, 1), ("yy", "a", 30, 2)],
+        f"k string, p string, n int, {name} int",
+    )
+    plain, computed = col("k").alias("k"), aliased(upper("k"))
+
+    assert_rows(
+        df.groupBy(plain, name).pivot("p", ["a", "b"]).agg(sum("n")),
+        [("x", 1, 10, 20), ("yy", 2, 30, None)],
+    )
+    assert_rows(
+        df.groupBy(computed, name).pivot("p", ["a", "b"]).agg(sum("n")),
+        [("X", 1, 10, 20), ("YY", 2, 30, None)],
+    )
+    assert_rows(
+        df.groupBy(plain).pivot(name, [1, 2]).agg(sum("n")), [("x", 30, None), ("yy", None, 30)]
+    )
+    assert_rows(
+        df.groupBy(computed).pivot("p", ["a", "b"]).agg(sum(name)), [("X", 1, 1), ("YY", 2, None)]
+    )
+
+
+@pytest.mark.parametrize("name", ["k", "m", "p", "n", "a"])
+def test_pivot_alias_of_another_column(get_engine_session_and_spark, get_func, name):
+    session = get_engine_session_and_spark()
+    if isinstance(session, PostgresSession):
+        pytest.skip("Postgres doesn't support pivot")
+    sum, upper = (get_func(name, session) for name in ("sum", "upper"))
+    df = session.createDataFrame(
+        [("x", 1, "a", 10), ("x", 1, "b", 20), ("yy", 2, "a", 30)],
+        "k string, m int, p string, n int",
+    )
+
+    result = df.groupBy(upper("k").alias(name), "m").pivot("p", ["a", "b"]).agg(sum("n"))
+
+    assert_rows(result, [("X", 1, 10, 20), ("YY", 2, 30, None)])
+    assert result.columns == [name, "m", "a", "b"]
 
 
 def test_unpivot(get_engine_session_and_spark, get_func, alias, aliased):
@@ -241,9 +515,70 @@ def test_unpivot(get_engine_session_and_spark, get_func, alias, aliased):
 
     result = df.unpivot(aliased(length("s")), ["n"], "name", "value")
 
-    assert _sorted(get_rows(result)) == [(2, "n", -7), (3, "n", 5)]
+    assert_rows(result, [(2, "n", -7), (3, "n", 5)])
     if alias:
         assert result.columns == [alias, "name", "value"]
+
+
+@pytest.mark.parametrize("name", ["n", "v", "id", "name", "value"])
+def test_unpivot_alias_of_another_column(get_engine_session_and_spark, get_func, name):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    df = session.createDataFrame([(1, 2, -5), (2, 1, 6)], "id int, n int, v int")
+    computed, plain = abs("v").alias(name), col("v").alias(name)
+
+    result = df.unpivot(computed, ["n", "v"], "name", "value")
+
+    assert_rows(result, [(5, "n", 2), (5, "v", -5), (6, "n", 1), (6, "v", 6)])
+    assert result.columns == [name, "name", "value"]
+    assert_rows(df.unpivot(plain, ["n"], "name", "value"), [(-5, "n", 2), (6, "n", 1)])
+    assert_rows(
+        df.unpivot([plain, computed, "id"], ["n"], "name", "value"),
+        [(-5, 5, 1, "n", 2), (6, 6, 2, "n", 1)],
+    )
+    if name not in ("name", "value"):
+        assert_rows(
+            df.unpivot(computed, ["n", "v"], "name", "value").where("value = 2"), [(5, "n", 2)]
+        )
+
+
+def test_unpivot_dataframe_columns(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source = session.createDataFrame([(1, 2, -5), (2, 1, 6)], "id int, n int, v int")
+    other = session.createDataFrame([(1, 8), (2, 9)], "id int, w int")
+    df = source.select("id", "n", (col("v") + 1).alias("v"))
+    joined = source.join(other, "id")
+
+    assert_rows(
+        source.unpivot(source.id, [source.n, "v"], "name", "value"),
+        [(1, "n", 2), (1, "v", -5), (2, "n", 1), (2, "v", 6)],
+    )
+    assert_rows(
+        source.unpivot(aliased(abs(source.v)), [source.n], "name", "value"),
+        [(5, "n", 2), (6, "n", 1)],
+    )
+    assert_rows(
+        df.unpivot(aliased(abs(df.v)), [df.v, "n"], "name", "value"),
+        [(4, "n", 2), (4, "v", -4), (7, "n", 1), (7, "v", 7)],
+    )
+    assert_rows(
+        joined.unpivot(aliased(abs("v")), ["n", "w"], "name", "value"),
+        [(5, "n", 2), (5, "w", 8), (6, "n", 1), (6, "w", 9)],
+    )
+
+
+@pytest.mark.parametrize("sequence", [list, tuple])
+def test_unpivot_nested_sequence(get_engine_session_and_spark, get_func, aliased, sequence):
+    session = get_engine_session_and_spark()
+    abs = get_func("abs", session)
+    df = session.createDataFrame([(1, 2, -5), (2, 1, 6)], "id int, n int, v int")
+
+    names = df.unpivot([sequence(["n", "id"])], [sequence(["n", "v"])], "name", "value")
+    functions = df.unpivot([sequence([aliased(abs("v")), "id"])], ["n"], "name", "value")
+
+    assert_rows(names, [(1, 2, "n", 1), (1, 2, "v", 6), (2, 1, "n", 2), (2, 1, "v", -5)])
+    assert_rows(functions, [(5, 1, "n", 2), (6, 2, "n", 1)])
 
 
 def test_drop(get_engine_session_and_spark, get_func, aliased):
@@ -264,7 +599,7 @@ def test_repartition(get_engine_session_and_spark, get_func, aliased):
     # Spark only accepts column names in the hint, so this doesn't use a function
     df = get_df(session).select("id").repartition(2, aliased(col("id")))
 
-    assert _sorted(get_rows(df)) == [(1,), (2,), (3,), (4,)]
+    assert_rows(df, [(1,), (2,), (3,), (4,)])
 
 
 def test_column_methods(get_engine_session_and_spark, get_func, get_window):
@@ -283,9 +618,9 @@ def test_column_methods(get_engine_session_and_spark, get_func, get_window):
     ordered = df.orderBy(when(col("id") == 3, 0).otherwise(1), "id")
     joined = df.join(right, is_third).select("id", "r")
 
-    assert _sorted(get_rows(windowed)) == [(1, 1), (2, 1), (3, 2), (4, 1)]
-    assert [row[0] for row in get_rows(ordered)] == [3, 1, 2, 4]
-    assert _sorted(get_rows(joined)) == [(3, 7), (3, 8)]
+    assert_rows(windowed, [(1, 1), (2, 1), (3, 2), (4, 1)])
+    assert_ordered_ids(ordered, [3, 1, 2, 4])
+    assert_rows(joined, [(3, 7), (3, 8)])
 
 
 @pytest.mark.parametrize("name", ["first", "last"])
@@ -296,4 +631,4 @@ def test_ignore_nulls(get_engine_session_and_spark, get_func, aliased, name):
 
     result = df.groupBy("id").agg(func(aliased(abs("n")), ignorenulls=True).alias("value"))
 
-    assert _sorted(get_rows(result)) == [(1, 5), (2, 7)]
+    assert_rows(result, [(1, 5), (2, 7)])
