@@ -859,7 +859,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 replace_id_value, replacement_mapping
             ).assert_is(exp.Select)
             self._set_display_names(select_expression)
-            prepare_lambdas(select_expression)
+            prepare_lambdas(select_expression, self.session.catalog._schema)
             if optimize:
                 select_expression = t.cast(
                     exp.Select,

@@ -63,6 +63,19 @@ def test_index_of_json(session):
     assert_rows(session, result, [("8", ["8"], ["8"], "8")])
 
 
+def test_struct_of_parameter_named_like_table(session):
+    # The exported SQL reads the table itself, with the column that the query doesn't select.
+    session._conn.execute("CREATE TABLE item AS SELECT [1, 2] AS a, 10 AS x")
+    session.catalog.add_table("item")
+
+    result = session.sql("SELECT a FROM item").select(
+        F.transform("a", lambda x: F.struct(x.alias("f"))).alias("r"),
+        F.transform("a", lambda item: F.struct(item.alias("f"))).alias("s"),
+    )
+
+    assert_rows(session, result, [([(1,), (2,)], [(1,), (2,)])])
+
+
 def test_update_with_lambda(session):
     session._conn.execute("CREATE TABLE t AS SELECT 1 AS id, 10 AS x, [1, 2] AS a")
     df = session.table("t")

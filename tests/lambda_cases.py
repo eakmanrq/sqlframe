@@ -111,6 +111,19 @@ FUNCTIONS: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         12,
     ),
     "column_function": (lambda F: F.transform("a", F.negative), [-1, -2]),
+    # In `x -> {'f': x}`, DuckDB 1.x reads the column `x`.
+    "struct": (lambda F: F.transform("a", lambda x: F.struct(x.alias("f"))), [(1,), (2,)]),
+    # The exported SQL reads local data from a table that is called a1.
+    "struct_and_table_alias": (
+        lambda F: F.transform("a", lambda a1: F.struct(a1.alias("f"))),
+        [(1,), (2,)],
+    ),
+    "struct_of_two_lambdas": (
+        lambda F: F.transform(
+            "a", lambda x: F.transform("b", lambda y: F.struct(x.alias("f"), y.alias("g")))
+        ),
+        [[(1, 6), (1, 5)], [(2, 6), (2, 5)]],
+    ),
     # A lambda inside another
     "nested": (
         lambda F: F.transform("a", lambda x: F.size(F.filter("b", lambda y: y > x + 4)) + x),
@@ -346,6 +359,13 @@ def _struct_field(session, F):
     )
 
 
+def _struct_before_join(session, F):
+    left = session.createDataFrame([(1, [1, 2])], ["id", "a"])
+    left = left.select("id", F.transform("a", lambda x: F.struct(x.alias("f"))).alias("r"))
+    right = session.createDataFrame([(1, 10)], ["k", "x"])
+    return left.join(right, F.col("id") == F.col("k")).select("r")
+
+
 def _where_on_position(session, F):
     first = F.filter(F.concat("a", "b"), lambda x: x > 1)[0]
     return table(session).where(first == 2).select("id")
@@ -415,6 +435,7 @@ QUERIES: t.Dict[str, t.Tuple[t.Callable, t.List[t.Tuple]]] = {
     ),
     "reserved_name": (_reserved_name, [([2, 3], [11, 12])]),
     "struct_field": (_struct_field, [([102],)]),
+    "struct_before_join": (_struct_before_join, [([(1,), (2,)],)]),
     "where_on_position": (_where_on_position, [(1,)]),
     "position_in_sql_query": (_position_in_sql_query, [(6,)]),
     "position_in_filtered_percentiles": (_position_in_filtered_percentiles, [(4.0,)]),

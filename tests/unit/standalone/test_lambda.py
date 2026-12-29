@@ -233,6 +233,21 @@ def test_index_after_function(standalone_session: StandaloneSession, build, opti
     assert '"x" -> "x"[1]' in sql
 
 
+def test_parameter_in_struct(standalone_session: StandaloneSession):
+    # In `x -> {'f': x}`, DuckDB 1.x would read the column `x` or a table with this name.
+    _typed_table(standalone_session)
+    df = standalone_session.sql("SELECT arrays, maps, texts FROM t").select(
+        SF.transform("arrays", lambda x: SF.struct(x.alias("f"))),
+        SF.transform("texts", lambda t: SF.struct(t.alias("f"))),
+        SF.transform("maps", lambda v: SF.struct(v.alias("f"))).alias("v"),
+    )
+    sql = df.select("*").select("*").sql(dialect="spark", pretty=False)
+
+    assert "`x_1` -> STRUCT(`x_1` AS `f`)) AS `transform__arrays__`" in sql
+    assert "`t_1` -> STRUCT(`t_1` AS `f`)) AS `transform__texts__`" in sql
+    assert "`v` -> STRUCT(`v` AS `f`)) AS `v`" in sql
+
+
 def test_index_of_parameter_in_column_sql():
     maps = SF.array(SF.create_map(SF.lit(1), SF.lit("a")))
 

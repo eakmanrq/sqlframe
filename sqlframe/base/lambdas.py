@@ -13,6 +13,7 @@ import typing as t
 from uuid import uuid4
 
 from sqlglot import exp
+from sqlglot.schema import MappingSchema
 
 # Set on the identifiers of a parameter, where the lambda declares it and where its body uses it.
 # The value is unique to the parameter, because nested lambdas can use the same name.
@@ -44,17 +45,22 @@ def lambda_parameter(variable: exp.Identifier) -> exp.Pseudocolumn:
     return exp.Pseudocolumn(this=reference)
 
 
-def rename_ambiguous_parameters(expression: exp.Lambda) -> exp.Lambda:
+def rename_ambiguous_parameters(
+    expression: exp.Lambda, other_names: t.Iterable[str] = ()
+) -> exp.Lambda:
     """
     Rename the parameters of a Python lambda that share a name with a column, a table or an outer
     lambda's parameter that its body uses. In SQL these would all refer to the parameter.
+
+    Also rename the parameters that have one of the `other_names`.
     """
     nested = [
         variable for child in expression.this.find_all(exp.Lambda) for variable in child.expressions
     ]
     local_ids = {_parameter_id(variable) for variable in (*expression.expressions, *nested)}
     references = [x for x in expression.this.find_all(exp.Identifier) if is_lambda_parameter(x)]
-    used_names = {x.name.lower() for x in references if _parameter_id(x) not in local_ids}
+    used_names = {name.lower() for name in other_names}
+    used_names.update(x.name.lower() for x in references if _parameter_id(x) not in local_ids)
     for column in expression.this.find_all(exp.Column):
         if not is_lambda_parameter(column):
             used_names.update(part.name.lower() for part in column.parts)
@@ -74,7 +80,29 @@ def rename_ambiguous_parameters(expression: exp.Lambda) -> exp.Lambda:
     return expression
 
 
-def prepare_lambdas(expression: exp.Expr) -> None:
+def _get_readable_names(
+    lambda_: exp.Lambda, query: exp.Query, schema: MappingSchema
+) -> t.List[str]:
+    """
+    Get the names of the columns and tables that a lambda could read once the optimizer has merged
+    the CTEs. The lambda's own CTE and those that read its result don't add any.
+    """
+    own_cte = lambda_.find_ancestor(exp.CTE)
+    results: t.Set[str] = set()
+    names: t.List[str] = []
+    for cte in query.ctes:
+        tables = list(cte.find_all(exp.Table))
+        if cte is own_cte or any(table.name in results for table in tables):
+            results.add(cte.alias)
+            continue
+        names.extend(cte.this.named_selects)
+        names.extend(source.alias_or_name for source in cte.find_all(exp.Table, exp.DerivedTable))
+        for table in tables:
+            names.extend(schema.find(table, raise_on_missing=False) or ())
+    return names
+
+
+def prepare_lambdas(expression: exp.Query, schema: MappingSchema) -> None:
     """
     Get the lambdas of a query ready for SQLGlot's optimizer and type annotator. `restore_lambdas`
     reverts this.
@@ -87,6 +115,10 @@ def prepare_lambdas(expression: exp.Expr) -> None:
         for column in list(lambda_.this.find_all(exp.Pseudocolumn)):
             if is_lambda_parameter(column):
                 column.replace(column.this)
+        if lambda_.this.find(exp.Struct):
+            # In `x -> {'f': x}`, DuckDB 1.x reads a column or table that is called `x`.
+            names = _get_readable_names(lambda_, expression, schema)
+            rename_ambiguous_parameters(lambda_, names)
         function = lambda_.parent
         if isinstance(function, exp.Reduce) and not function.args.get("initial"):
             # SQLGlot 30.41 reads the type of the initial value, which DuckDB's aggregate omits.
