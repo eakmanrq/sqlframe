@@ -34,19 +34,6 @@ def parse_preserving_bracket_offsets(
     return query.copy() if copy_expr else query
 
 
-def separate_lambda_parameters(expression: exp.Expr) -> exp.Expr:
-    """
-    Turn the parameters in the bodies of lambdas into plain identifiers, which is how SQLGlot parses
-    them. SQLFrame uses columns, which would get the type of a real column with the same name.
-    """
-    for lambda_ in expression.find_all(exp.Lambda):
-        names = {variable.name for variable in lambda_.expressions}
-        for column in list(lambda_.this.find_all(exp.Column)):
-            if not column.table and column.name in names:
-                column.replace(column.this)
-    return expression
-
-
 def _extract_struct_field_type(
     field: t.Optional[exp.Expression],
 ) -> t.Optional[exp.DataType]:
@@ -264,6 +251,9 @@ class ContainerTypeAnnotator(TypeAnnotator):
                 }
                 for percentile in (exp.ApproxQuantile, exp.PercentileCont, exp.Quantile)
             },
+            exp.Pseudocolumn: {
+                "annotator": lambda annotator, expression: annotator._annotate_parameter(expression)
+            },
             exp.Reduce: {
                 "annotator": lambda annotator, expression: annotator._annotate_reduce(expression)
             },
@@ -286,7 +276,7 @@ class ContainerTypeAnnotator(TypeAnnotator):
         functions that SQLFrame writes by name, such as map_filter. `_annotate_parameter` does.
         """
 
-    def _annotate_parameter(self, parameter: exp.Identifier) -> None:
+    def _annotate_parameter(self, parameter: t.Union[exp.Identifier, exp.Pseudocolumn]) -> None:
         """Give a lambda's parameter the type of the elements, keys or values it stands for."""
         self._set_type(parameter, exp.DataType.Type.UNKNOWN)
         lambda_ = parameter.find_ancestor(exp.Lambda)

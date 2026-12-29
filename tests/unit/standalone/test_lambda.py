@@ -1,4 +1,4 @@
-"""The SQL text of lookups. tests/lambda_cases.py has the rows that such SQL returns."""
+"""The SQL text of Python lambdas. tests/lambda_cases.py has the rows that such SQL returns."""
 
 import pytest
 
@@ -6,6 +6,63 @@ from sqlframe.standalone import StandaloneSession
 from sqlframe.standalone import functions as SF
 
 pytest_plugins = ["tests.common_fixtures", "tests.unit.standalone.fixtures"]
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        (SF.transform("a", lambda x: x + 1), "TRANSFORM(a, x -> (x + 1))"),
+        (SF.transform("a", lambda x: x + SF.col("y")), "TRANSFORM(a, x -> (x + y))"),
+        (SF.transform("a", lambda x: x + SF.col("x")), "TRANSFORM(a, x_1 -> (x_1 + x))"),
+        (
+            SF.transform("a", lambda x: x + SF.col("x") + SF.col("x_1")),
+            "TRANSFORM(a, x_2 -> ((x_2 + x) + x_1))",
+        ),
+        (
+            SF.zip_with("a", "b", lambda x, y: x + y + SF.col("y")),
+            "ZIP_WITH(a, b, (x, y_1) -> ((x + y_1) + y))",
+        ),
+        (
+            SF.zip_with("a", "b", lambda x, x_1: x + x_1 + SF.col("x")),
+            "ZIP_WITH(a, b, (x_2, x_1) -> ((x_2 + x_1) + x))",
+        ),
+    ],
+)
+def test_parameter_is_renamed_only_when_names_clash(expression, expected):
+    assert expression.column_expression.sql(dialect="spark") == expected
+
+
+def test_parameter_is_renamed_when_only_the_case_differs(sqlf_sf: StandaloneSession):
+    expression = SF.transform("a", lambda x: x + SF.col("x")).column_expression
+
+    assert expression.sql(dialect="snowflake") == "TRANSFORM(A, X_1 -> (X_1 + X))"
+
+
+@pytest.mark.parametrize(
+    "dialect, optimize, expected",
+    [
+        ("spark", True, "TRANSFORM(`t`.`a`, `e` -> ABS(`e`) + `t`.`x`)"),
+        ("spark", False, "TRANSFORM(`a`, `e` -> (ABS(`e`) + `x`))"),
+        ("oracle", True, 'TRANSFORM("t"."a", "e" -> ABS("e") + "t"."x")'),
+        ("oracle", False, 'TRANSFORM("A", "E" -> (ABS("E") + "X"))'),
+    ],
+)
+def test_parameter_is_quoted_like_a_column(
+    standalone_session: StandaloneSession, dialect, optimize, expected
+):
+    standalone_session.catalog.add_table("t", {"x": "BIGINT", "a": "ARRAY<BIGINT>"})
+    df = standalone_session.table("t").select(
+        SF.transform("a", lambda e: SF.abs(e) + SF.col("x")).alias("r")
+    )
+
+    assert expected in df.sql(dialect=dialect, optimize=optimize, pretty=False)
+
+
+def test_parameter_does_not_change_automatic_names():
+    expression = SF.transform("a", lambda v: SF.struct(SF.greatest(SF.col("b"), v)))
+
+    expected = "TRANSFORM(a, v -> STRUCT(GREATEST(b, v) AS greatest__b__))"
+    assert expression.column_expression.sql(dialect="spark") == expected
 
 
 def _filtered(name):
@@ -185,23 +242,39 @@ def _typed_table(session: StandaloneSession):
     return session.table("t")
 
 
+@pytest.mark.parametrize("optimize", [True, False])
 @pytest.mark.parametrize("build, expected", INDEXES.values(), ids=INDEXES)
-def test_index_of_parameter(standalone_session: StandaloneSession, build, expected):
+def test_index_of_parameter(standalone_session: StandaloneSession, build, expected, optimize):
     df = _typed_table(standalone_session).select(build().alias("r"))
 
-    assert expected in df.sql(dialect="trino", optimize=False, pretty=False)
+    assert expected in df.sql(dialect="trino", optimize=optimize, pretty=False)
 
 
+@pytest.mark.parametrize("optimize", [True, False])
 @pytest.mark.parametrize("build", ARRAYS_OF_MAPS.values(), ids=ARRAYS_OF_MAPS)
-def test_index_after_function(standalone_session: StandaloneSession, build):
-    df = _typed_table(standalone_session)
-    direct, in_lambda = build()[0][1], SF.transform(build(), lambda x: x[1])
+def test_index_after_function(standalone_session: StandaloneSession, build, optimize):
+    df = _typed_table(standalone_session).select(
+        build()[0][1].alias("direct"), SF.transform(build(), lambda x: x[1]).alias("in_lambda")
+    )
+    sql = df.sql(dialect="trino", optimize=optimize, pretty=False)
 
-    for optimize in (True, False):
-        sql = df.select(direct.alias("r")).sql(dialect="trino", optimize=optimize, pretty=False)
-        assert '[1][1] AS "r"' in sql
-    sql = df.select(in_lambda.alias("r")).sql(dialect="trino", optimize=False, pretty=False)
+    assert '[1][1] AS "direct"' in sql
     assert '"x" -> "x"[1]' in sql
+
+
+def test_parameter_in_struct(standalone_session: StandaloneSession):
+    # In `x -> {'f': x}`, DuckDB before 2.0.1 would read the column `x` or a table with this name.
+    _typed_table(standalone_session)
+    df = standalone_session.sql("SELECT arrays, maps, texts FROM t").select(
+        SF.transform("arrays", lambda x: SF.struct(x.alias("f"))),
+        SF.transform("texts", lambda t: SF.struct(t.alias("f"))),
+        SF.transform("maps", lambda v: SF.struct(v.alias("f"))).alias("v"),
+    )
+    sql = df.select("*").select("*").sql(dialect="spark", pretty=False)
+
+    assert "`x_1` -> STRUCT(`x_1` AS `f`)) AS `transform__arrays__`" in sql
+    assert "`t_1` -> STRUCT(`t_1` AS `f`)) AS `transform__texts__`" in sql
+    assert "`v` -> STRUCT(`v` AS `f`)) AS `v`" in sql
 
 
 def test_index_of_parameter_in_column_sql():

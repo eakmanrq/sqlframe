@@ -15,6 +15,8 @@ from sqlglot.helper import flatten as _flatten
 from sqlframe.base.column import Column
 from sqlframe.base.decorators import func_metadata as meta
 from sqlframe.base.exceptions import UnsupportedOperationError
+from sqlframe.base.lambdas import lambda_parameter as _lambda_parameter
+from sqlframe.base.lambdas import rename_ambiguous_parameters as _rename_ambiguous_parameters
 from sqlframe.base.util import (
     get_func_from_session,
 )
@@ -7737,16 +7739,10 @@ def _get_lambda_from_func(lambda_expression: t.Callable):
     # Check if this looks like a column function (single 'col' parameter)
     if len(param_names) == 1 and param_names[0] in ["col", "column"]:
         # Wrap column functions to work with transform
-        variables = [expression.to_identifier("x", quoted=_lambda_quoted("x"))]
-        result = lambda_expression(Column("x"))
-        return expression.Lambda(
-            this=result.column_expression,
-            expressions=variables,
-        )
-
+        var_names = ["x"]
     # Handle regular functions, lambdas, AND built-in functions
     # Check if function has __code__ attribute (regular Python functions/lambdas)
-    if hasattr(lambda_expression, "__code__"):
+    elif hasattr(lambda_expression, "__code__"):
         # Use __code__ for regular functions and lambdas (preserves exact parameter names)
         import types as _types
 
@@ -7760,11 +7756,13 @@ def _get_lambda_from_func(lambda_expression: t.Callable):
     variables = [expression.to_identifier(x, quoted=_lambda_quoted(x)) for x in var_names]
 
     # Call with Column objects for each parameter
-    result = lambda_expression(*[Column(x) for x in var_names])
+    result = lambda_expression(*[Column(_lambda_parameter(x)) for x in variables])
 
-    return expression.Lambda(
-        this=result.column_expression,
-        expressions=variables,
+    return _rename_ambiguous_parameters(
+        expression.Lambda(
+            this=result.column_expression,
+            expressions=variables,
+        )
     )
 
 

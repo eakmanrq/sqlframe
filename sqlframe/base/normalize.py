@@ -7,6 +7,7 @@ import typing as t
 from sqlglot import expressions as exp
 
 from sqlframe.base.column import Column
+from sqlframe.base.lambdas import is_lambda_parameter
 from sqlframe.base.util import get_tables_from_expression_with_join
 
 if t.TYPE_CHECKING:
@@ -26,6 +27,8 @@ def normalize(
     for expression in expressions:
         identifiers = expression.find_all(exp.Identifier)
         for identifier in identifiers:
+            if is_lambda_parameter(identifier):
+                continue
             identifier.transform(session.input_dialect.normalize_identifier)
             replace_alias_name_with_cte_name(
                 session,

@@ -12,8 +12,23 @@ def session():
 
 
 @pytest.mark.parametrize("build, expected", CASES)
-def test_lookups(session, build, expected):
-    assert_rows(session, build(session, Functions(session)), expected)
+def test_lambda_parameter_names(request, session, build, expected):
+    assert_rows(session, build(session, Functions(session, request)), expected)
+
+
+def test_initcap_on_table_with_lambda_parameter_names(session):
+    # DuckDB's initcap is written with lambdas
+    df = session.createDataFrame([("ab cd", "w", "x", "y")], ["a", "w", "x", "y"])
+
+    assert_rows(session, df.select(F.initcap("a").alias("r")), [("Ab Cd",)])
+
+
+def test_aggregate_next_to_array_index(session):
+    df = session.createDataFrame([(10, 20, [1, 2])], ["x", "y", "a"])
+
+    result = df.select(F.aggregate("a", F.lit(0), lambda x, y: x + y).alias("r"), F.col("a")[0])
+
+    assert_rows(session, result, [(3, 1)])
 
 
 def test_index_of_text(session):
@@ -60,3 +75,38 @@ def test_index_of_variant(session):
     df = session.table("t")
 
     assert_rows(session, df.select(F.col("v")[1].cast("int")), [(4,)])
+
+
+def test_struct_of_parameter_named_like_table(session):
+    # The exported SQL reads the table itself, with the column that the query doesn't select.
+    session._conn.execute("CREATE TABLE item AS SELECT [1, 2] AS a, 10 AS x")
+    session.catalog.add_table("item")
+
+    result = session.sql("SELECT a FROM item").select(
+        F.transform("a", lambda x: F.struct(x.alias("f"))).alias("r"),
+        F.transform("a", lambda item: F.struct(item.alias("f"))).alias("s"),
+    )
+
+    assert_rows(session, result, [([(1,), (2,)], [(1,), (2,)])])
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        lambda x: x == F.col("x"),
+        lambda v, x: v > F.col("x"),
+        # SQL reads these names as something else.
+        lambda null: null > 1,
+        lambda case, i: i == 0,
+    ],
+)
+def test_statement_refuses_parameter_that_sql_would_misread(session, parameters):
+    session._conn.execute("CREATE TABLE t AS SELECT 1 AS x, [1, 2] AS a")
+    df = session.table("t")
+    where = F.size(F.filter("a", parameters)) == 1
+
+    for statement in (lambda: df.delete(where), lambda: df.update({"x": 5}, where=where)):
+        with pytest.raises(ValueError, match="Give the parameter another name"):
+            statement().execute()
+
+    assert session._conn.execute("SELECT * FROM t").fetchall() == [(1, [1, 2])]
