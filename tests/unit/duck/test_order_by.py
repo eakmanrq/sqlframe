@@ -49,10 +49,14 @@ def test_order_by_original_column_of_a_distinct_literal(name):
 
 def test_order_by_original_column_of_distinct_random_values():
     source = DuckDBSession().createDataFrame([(i,) for i in range(500)], "a int")
-    digit = F.floor(F.rand() * 10).alias("digit")
 
-    for digits in (source.select(digit), source.select("a", digit).select("digit")):
-        df = digits.distinct().orderBy(source.a)
-        for optimize in (True, False):
-            rows = df.session._collect(df.sql(dialect="duckdb", optimize=optimize))
-            assert sorted(row.digit for row in rows) == list(range(10))
+    for value, expected in (
+        (F.floor(F.rand() * 10), list(range(10))),
+        (F.substring(F.expr("uuid()").cast("string"), 1, 1), list("0123456789abcdef")),
+    ):
+        value = value.alias("value")
+        for values in (source.select(value), source.select("a", value).select("value")):
+            df = values.distinct().orderBy(source.a)
+            for optimize in (True, False):
+                rows = df.session._collect(df.sql(dialect="duckdb", optimize=optimize))
+                assert sorted(row.value for row in rows) == expected

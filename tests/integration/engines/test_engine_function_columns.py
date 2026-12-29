@@ -8,6 +8,7 @@ alias in SQL, and Spark ignores it there. The tests also run on PySpark, which c
 from __future__ import annotations
 
 import datetime
+import itertools
 import typing as t
 
 import pytest
@@ -703,6 +704,30 @@ def test_order_by_original_column_of_distinct_ranks(
     for df in (ranked.distinct(), ranked.distinct().where("id > 0")):
         assert_ordered_rows(df.orderBy(source.a), [(3, 4), (1, 1), (2, 3)])
         assert_ordered_rows(df.orderBy(source.a.desc()).limit(2), [(2, 3), (1, 1)])
+
+
+def test_order_by_original_column_of_distinct_random_values(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    floor, rand, substring, uuid = (
+        get_func(name, session) for name in ("floor", "rand", "substring", "uuid")
+    )
+    source = session.createDataFrame([(i, [1, 2, 3]) for i in range(500)], "a int, b array<int>")
+    values = [
+        (floor(rand() * 3), [0, 1, 2]),
+        (substring(uuid().cast("string"), 1, 1), list("0123456789abcdef")),
+    ]
+    if isinstance(session, (SparkSession, PySparkSession)):
+        shuffle, uniform = (get_func(name, session) for name in ("shuffle", "uniform"))
+        values += [
+            (uniform(0, 3), [0, 1, 2]),
+            (shuffle("b"), [list(items) for items in itertools.permutations([1, 2, 3])]),
+        ]
+
+    for value, expected in values:
+        # If the SQL computed a value again to find the duplicates, some would stay
+        df = source.select(value.alias("value")).distinct().orderBy(source.a)
+        for rows in get_results(df):
+            assert sorted(row[0] for row in rows) == expected
 
 
 def test_order_by_column_of_distinct_rows_from_an_unknown_source(

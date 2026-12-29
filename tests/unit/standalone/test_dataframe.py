@@ -894,6 +894,20 @@ def test_order_by_adds_an_original_column_to_distinct_rows(standalone_session: S
         assert ordered.sql() == df.orderBy(source.value).sql()
 
 
+@pytest.mark.parametrize("name", ["rand", "randn", "shuffle", "uniform", "uuid"])
+def test_order_by_keeps_distinct_for_random_values(
+    standalone_session: StandaloneSession, name: str
+):
+    source = _id_value_dataframe(standalone_session)
+    arguments = {"shuffle": ["value"], "uniform": [0, 3]}.get(name, [])
+    value = getattr(F, name)(*arguments).alias("random_value")
+
+    for df in (source.select("id", value), source.select("id", "value", value).drop("value")):
+        ordered = df.distinct().orderBy(source.value)
+        # SQLGlot's optimizer would compute the value twice without it
+        assert " AS (SELECT DISTINCT id, " in _cte_texts(ordered)[-3]
+
+
 @pytest.mark.parametrize(
     "dialect, finds_table, finds_expression",
     [

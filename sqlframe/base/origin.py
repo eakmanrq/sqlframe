@@ -25,6 +25,9 @@ if t.TYPE_CHECKING:
 # The key of a full join, `COALESCE(l.id, r.id)`, has no query but the IDs of both columns.
 ColumnId = t.Tuple[str, t.Union[int, str, t.Tuple[t.Any, ...]]]
 
+# The functions of SQLFrame that return another value for every call
+RANDOM_FUNCTIONS = {"GEN_RANDOM_UUID", "RAND", "RANDN", "RANDSTR", "SHUFFLE", "UNIFORM", "UUID"}
+
 
 def set_new_id(node: exp.Expr) -> None:
     """
@@ -128,9 +131,9 @@ def _replace_distinct(
     result = exp.select(*numbers).from_(exp.table_(numbers_name))
     result = result.where(exp.column(number, table=numbers_name).eq(1))
 
-    # Old versions of SQLGlot would merge a random value into the window, which then gets another one. They
-    # don't merge a query that has DISTINCT, and the rows of the result are the same with it.
-    if not with_expression.find(exp.Rand, exp.Randn):
+    # SQLGlot would merge a random value into the window, which then gets another one. It doesn't merge a
+    # query that has DISTINCT, and the rows of the result are the same with it.
+    if not _has_random_value(with_expression):
         query.set("distinct", None)
     is_limited = _is_limited(query)
     tables = get_cte_names_from_from_clause(query)
@@ -158,6 +161,15 @@ def _replace_distinct(
 
 def _is_limited(query: exp.Query) -> bool:
     return bool(query.args.get("limit") or query.args.get("offset"))
+
+
+def _has_random_value(expression: exp.Expr) -> bool:
+    return any(
+        # Old versions of SQLGlot don't have a class for every one of them
+        (function.name if isinstance(function, exp.Anonymous) else function.sql_name()).upper()
+        in RANDOM_FUNCTIONS
+        for function in expression.find_all(exp.Func)
+    )
 
 
 class Output(t.NamedTuple):
