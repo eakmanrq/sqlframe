@@ -27,10 +27,12 @@ from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.operations import Operation, operation
+from sqlframe.base.origin import add_hidden_columns, get_output_name
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
     parenthesize_bitwise_not,
     replace_id_value,
+    set_input_tables,
 )
 from sqlframe.base.util import (
     build_drop,
@@ -875,6 +877,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             ).assert_is(exp.Select)
             self._set_display_names(select_expression)
             if optimize:
+                set_input_tables(select_expression)
                 select_expression = t.cast(
                     exp.Select,
                     self.session._optimize(select_expression, quote_identifiers=quote_identifiers),
@@ -1492,10 +1495,36 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         return new_df
 
+    def _move_projection_to_cte(self, hidden: t.List[exp.Expr]) -> t.Tuple[Self, t.List[str]]:
+        """Move the projection to a CTE that has some hidden columns, too. This also returns their names."""
+        expression = _copy_sharing_ctes(self.expression)
+        names = [name.lower() for name in expression.named_selects]
+        taken_names = get_names(expression.selects)
+        aliases: t.Dict[str, exp.Identifier] = {}
+        selects: t.List[exp.Expr] = []
+
+        def add_name(name: str) -> str:
+            name = find_new_name(taken_names, name)
+            taken_names.add(name)
+            return name
+
+        for select in expression.selects:
+            if names.count(select.alias_or_name.lower()) > 1:
+                # The columns of a CTE need different names
+                name = add_name("__column__")
+                aliases[name] = get_output_name(select)
+                select = exp.alias_(select.unalias(), name)
+            selects.append(select)
+        expression.set("expressions", selects)
+        hidden_columns = {add_name("__hidden__"): column for column in hidden}
+        df = self.copy(expression=expression)._convert_leaf_to_cte()
+        add_hidden_columns(df.expression.args["with_"], {df.latest_cte_name: hidden_columns})
+        return df._with_aliases(aliases) if aliases else df, list(hidden_columns)
+
     @operation(Operation.ORDER_BY)
     def orderBy(
         self,
-        *cols: t.Union[str, Column],
+        *cols: t.Union[str, Column, t.List[t.Union[str, Column]]],
         ascending: t.Optional[t.Union[t.Any, t.List[t.Any]]] = None,
     ) -> Self:
         """
@@ -1503,10 +1532,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         has irregular behavior and can result in runtime errors. Users shouldn't be mixing the two anyways so this
         is unlikely to come up.
         """
-        columns = self._ensure_and_normalize_cols(cols)
-        pre_ordered_col_indexes = [
-            i for i, col in enumerate(columns) if isinstance(col.expression, exp.Ordered)
-        ]
+        from sqlframe.base.ordering import OrderResolver, is_constant
+
+        df, columns = OrderResolver(self).resolve(list(flatten(cols)))
         if ascending is None:
             ascending = [True] * len(columns)
         elif not isinstance(ascending, list):
@@ -1515,7 +1543,17 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         assert len(columns) == len(ascending), (
             "The length of items in ascending must equal the number of columns provided"
         )
-        col_and_ascending = list(zip(columns, ascending))
+        col_and_ascending = [
+            # Every function has an alias, which SQL doesn't allow in an ordering
+            ((col.asc() if asc else col.desc()) if col.is_alias else col, asc)
+            for col, asc in zip(columns, ascending)
+            # Without its alias, SQL would take a number as the position of a column
+            if not (col.is_alias and is_constant(col.column_expression))
+        ]
+        columns = [col for col, _ in col_and_ascending]
+        pre_ordered_col_indexes = [
+            i for i, col in enumerate(columns) if isinstance(col.expression, exp.Ordered)
+        ]
         order_by_columns = [
             (
                 sqlglot.parse_one(
@@ -1528,7 +1566,13 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             )
             for i, (col, asc) in enumerate(col_and_ascending)
         ]
-        return self.copy(expression=self.expression.order_by(*order_by_columns))
+        if not order_by_columns:
+            return df.copy()
+        expression = df.expression.order_by(*order_by_columns)
+        if df is not self:
+            # The changed sort can read the same column as the projection
+            expression.meta["repeats_columns"] = True
+        return df.copy(expression=expression)
 
     sort = orderBy
 

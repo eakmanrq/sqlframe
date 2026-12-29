@@ -1,0 +1,76 @@
+"""
+Sorts by the results of functions and by constants, checked by the rows.
+
+CI runs these with the oldest supported SQLGlot, too. More engines and cases are in
+`test_engine_function_columns.py`.
+"""
+
+import duckdb
+import pytest
+
+from sqlframe.duckdb import DuckDBSession
+from sqlframe.duckdb import functions as F
+
+
+def get_results(df):
+    """The rows of the DataFrame, and the ones of its SQL with and without SQLGlot's optimizer"""
+    yield [tuple(row) for row in df.collect()]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        yield [tuple(row) for row in df.session._collect(sql)]
+
+
+def assert_ordered_rows(df, expected):
+    for rows in get_results(df):
+        assert rows == expected
+
+
+def get_source_and_calls(values):
+    """
+    A DataFrame with the IDs 0 to 3, and the IDs that its SQL function `take` was called with.
+
+    Each call returns the next value. SQLGlot doesn't know the function, and DuckDB that it can't repeat it.
+    """
+    calls = []
+
+    def take(id):
+        calls.append(id)
+        return values[(len(calls) - 1) % len(values)]
+
+    connection = duckdb.connect(config={"threads": 1})
+    connection.create_function("take", take, ["INTEGER"], "INTEGER", side_effects=True)
+    source = DuckDBSession(conn=connection).createDataFrame([(i,) for i in range(4)], "id int")
+    return source, calls
+
+
+def assert_called_once(df, calls, expected):
+    """The same rows from every query, which calls the function once for each row of the source"""
+    for rows in get_results(df):
+        assert (rows, calls) == (expected, [0, 1, 2, 3])
+        calls.clear()
+
+
+@pytest.mark.parametrize("name", ["id", "value"])
+def test_order_by_function_of_function_results(name):
+    source, calls = get_source_and_calls([3, 1, 2, 0, 0, 2, 3, 1])
+    taken = source.select(F.col("id").alias("n"), F.expr("take(id)").alias(name))
+    expected = [(3, 0), (1, 1), (2, 2), (0, 3)]
+
+    for df in (taken, taken.where("n >= 0"), taken.select("n", name)):
+        for column in (F.abs(name), F.abs(df[name])):
+            assert_called_once(df.orderBy(column), calls, expected)
+            assert_called_once(df.orderBy(F.col("n") * 0, column).limit(2), calls, expected[:2])
+
+
+@pytest.mark.parametrize("name", ["id", "value"])
+@pytest.mark.parametrize("constant", [0, 1, "text", None])
+def test_order_by_constant_column(constant, name):
+    # The first column has the opposite order, so this fails if the constant 1 is read as its position
+    source = DuckDBSession().createDataFrame([(1, 2, 3), (2, 1, 4)], "id int, a int, b int")
+    df = source.select("a", F.lit(constant).alias(name), "b")
+    without_b = source.select("a", F.lit(constant).alias(name))
+
+    assert_ordered_rows(df.orderBy(df[name], df.b), [(2, constant, 3), (1, constant, 4)])
+    assert_ordered_rows(
+        without_b.orderBy(without_b[name], source.b), [(2, constant), (1, constant)]
+    )

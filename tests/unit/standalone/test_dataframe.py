@@ -3,8 +3,15 @@ import typing as t
 import pytest
 import sqlglot
 from sqlglot import expressions as exp
+from sqlglot.errors import OptimizeError
 
 from sqlframe.base.exceptions import UnsupportedOperationError
+from sqlframe.base.function_alternatives import (
+    array_max_from_subquery,
+    array_min_from_subquery,
+    slice_bgutil,
+    sort_array_bgutil,
+)
 from sqlframe.standalone import functions as F
 from sqlframe.standalone.dataframe import StandaloneDataFrame
 from sqlframe.standalone.session import StandaloneSession
@@ -616,19 +623,328 @@ def test_join_hint_leaves_the_hinted_ctes_intact(standalone_session: StandaloneS
 
 
 @pytest.mark.parametrize("alias", [None, "other"])
-def test_join_by_function_without_its_alias(
+def test_join_and_order_by_function_without_its_alias(
     standalone_session: StandaloneSession, alias: t.Optional[str]
 ):
+    def aliased(column):
+        return column.alias(alias) if alias else column
+
     left = _id_value_dataframe(standalone_session).alias("a")
     right = _id_value_dataframe(standalone_session).alias("b")
     condition = F.coalesce(F.col("a.id") == F.col("b.id"), F.lit(False))
 
-    joined = left.join(right, condition.alias(alias) if alias else condition)
+    joined = left.join(right, aliased(condition))
+    ordered = left.orderBy(aliased(F.abs("value")), aliased(F.abs("id")), ascending=[False, True])
 
     on = joined.expression.args["joins"][-1].args["on"]
-    for column in on.find_all(exp.Column):
+    order = ordered.expression.args["order"]
+    for column in [*on.find_all(exp.Column), *order.find_all(exp.Column)]:
         column.set("table", None)
     assert on.sql(dialect="spark") == "COALESCE(id = id, FALSE)"
+    assert order.sql(dialect="spark").strip() == "ORDER BY ABS(value) DESC, ABS(id) ASC"
+
+
+def _order_text(df: StandaloneDataFrame) -> str:
+    return df.expression.args["order"].sql(dialect="spark").strip()
+
+
+def test_order_by_keeps_sql_that_finds_the_right_column(standalone_session: StandaloneSession):
+    # The source has no `size`, and the projection has no `value`
+    df = _id_value_dataframe(standalone_session).select("id", F.length("value").alias("size"))
+
+    for columns, expected in (
+        (["id", "size"], "ORDER BY id, size"),
+        ([F.col("size").desc()], "ORDER BY size DESC"),
+        ([F.abs("size").desc()], "ORDER BY ABS(size) DESC"),
+        ([F.col("size") * 2, F.abs("id").asc()], "ORDER BY (size * 2), ABS(id) ASC"),
+        ([F.abs("value").desc()], "ORDER BY ABS(value) DESC"),
+        ([1, F.lit(2)], "ORDER BY 1, 2"),
+    ):
+        ordered = df.orderBy(*columns)
+
+        assert _order_text(ordered) == expected
+        assert _cte_texts(ordered) == _cte_texts(df)
+
+
+def test_order_by_keeps_sql_after_a_join(standalone_session: StandaloneSession):
+    left = _id_value_dataframe(standalone_session)
+    right = standalone_session.createDataFrame([(1, 3)], ["id", "size"])
+    joined = left.join(right, "id")
+    # The projection has the same `value`, but without the name of its table
+    grouped = joined.groupBy("value").agg(F.max("size").alias("size"))
+    table = joined.expression.args["from_"].this.name
+
+    for df in (joined, grouped):
+        for column, expected in (
+            ("value", f"ORDER BY {table}.value"),
+            (F.length("value").desc(), f"ORDER BY LENGTH({table}.value) DESC"),
+            (F.length("value"), f"ORDER BY LENGTH({table}.value) ASC"),
+        ):
+            ordered = df.orderBy(column)
+
+            assert _order_text(ordered) == expected
+            assert _cte_texts(ordered) == _cte_texts(df)
+
+    # Both sides have the same `id` here, so it doesn't matter which one it uses
+    selected = left.join(right, left.id == right.id).select(right.id)
+    ordered = selected.orderBy("id")
+    assert _order_text(ordered) == f"ORDER BY {table}.id"
+    assert _cte_texts(ordered) == _cte_texts(selected)
+
+
+def test_order_by_reads_a_replaced_column_from_a_cte(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    df = source.select("id", F.length("value").alias("value"))
+
+    for column in (F.abs("value"), F.abs(df.value), F.abs(df.value).asc()):
+        ordered = df.orderBy(column)
+
+        cte_name = ordered.expression.ctes[-1].alias
+        assert len(ordered.expression.ctes) == len(df.expression.ctes) + 1
+        assert _order_text(ordered) == f"ORDER BY ABS({cte_name}.value) ASC"
+
+
+def test_order_by_keeps_the_inputs_of_the_projection(standalone_session: StandaloneSession):
+    source = standalone_session.createDataFrame([(1, 5), (2, 3)], "id int, value int")
+    df = source.where("id > 1").select(F.col("value").alias("ID"), F.col("id").alias("key"))
+
+    # SQLGlot before version 30.22 can take an earlier output, like the new `ID`, for an input
+    for column, expected in (
+        (df.ID, "`a1`.`value`"),
+        ("ID", "`a1`.`value`"),
+        (df.ID + 1, "`a1`.`value` + 1"),
+        (F.abs("ID"), "ABS(`a1`.`value`)"),
+        (F.abs(df.ID).alias("key"), "ABS(`a1`.`value`)"),
+    ):
+        assert df.orderBy(column).sql(pretty=False) == (
+            "SELECT `a1`.`value` AS `ID`, `a1`.`id` AS `key`"
+            " FROM VALUES (1, 5), (2, 3) AS `a1`(`id`, `value`)"
+            f" WHERE `a1`.`id` > 1 ORDER BY {expected}"
+        )
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres", "spark"])
+def test_order_by_keeps_the_values_of_the_unsorted_query(dialect: str):
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", dialect).getOrCreate()
+    source = session.createDataFrame([(1, 5, 7), (2, 3, 8)], "id int, value int, other int")
+    first = source.select(
+        F.col("other").alias("value"), F.col("value").alias("id"), source.value.alias("old")
+    )
+    # SQLGlot before version 30.22 takes both `value` above and `id` here for the output before them.
+    # The second mistake hides the first one, so a sort can't prevent only one of them.
+    second = first.select(
+        F.col("old").alias("id"), F.col("old").alias("value"), (F.col("id") * -1).alias("key")
+    )
+
+    for df in (first, first.where("old > 0"), second, second.where("key < 0")):
+        selects = sqlglot.parse_one(df.sql(), read=dialect).assert_is(exp.Select).selects
+        for column in ("value", df.value, df.value + 1, F.abs("value"), F.abs("value").desc()):
+            query = sqlglot.parse_one(df.orderBy(column).sql(), read=dialect).assert_is(exp.Select)
+
+            assert query.args.get("order")
+            assert query.selects == selects
+
+
+def test_order_by_keeps_a_reference_to_an_earlier_output(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    # The source has no `next`
+    df = source.select((F.col("id") + 1).alias("next"), (F.col("next") * 2).alias("ID"))
+
+    ordered = df.orderBy(F.abs("ID"))
+
+    assert "(next * 2) AS id FROM" in _cte_texts(ordered)[-1]
+
+
+def test_order_by_keeps_the_inputs_of_an_unknown_source(standalone_session: StandaloneSession):
+    source = standalone_session.sql("SELECT * FROM READ_FILES('x.csv')")
+    df = source.select(F.col("value").alias("ID"), F.col("id").alias("key"))
+    table = df.expression.args["from_"].this.name
+
+    for column in ("ID", df.ID, F.col("ID") + 1, F.abs("ID")):
+        ordered = df.orderBy(column)
+
+        # Without an `id` in the source, this would be a reference to the new `ID`. The engine finds out.
+        assert f"SELECT value AS id, id AS key FROM {table}" in _cte_texts(ordered)[-1]
+        assert f"{ordered.expression.ctes[-1].alias}.id" in _order_text(ordered)
+
+
+def test_order_by_keeps_the_inputs_of_an_unknown_source_in_optimized_sql(
+    standalone_session: StandaloneSession,
+):
+    source = standalone_session.sql("SELECT * FROM READ_FILES('x.csv')")
+    df = source.select(F.col("value").alias("ID"), F.col("id").alias("key"))
+    try:
+        df.sql()
+    except OptimizeError:
+        pytest.skip("This version of SQLGlot has to know the columns")
+
+    for column in ("ID", df.ID, F.col("ID") + 1, F.abs("ID")):
+        for ordered in (df.orderBy(column), df.orderBy(column).where("key > 0")):
+            query = sqlglot.parse_one(ordered.sql(), read="spark").assert_is(exp.Select)
+
+            assert [select.unalias().name for select in query.selects] == ["value", "id"]
+
+
+@pytest.mark.parametrize(
+    "dialect, finds_source_first",
+    [
+        ("bigquery", False),
+        ("databricks", False),
+        ("snowflake", False),
+        ("spark", False),
+        ("duckdb", True),
+        ("postgres", True),
+        ("redshift", True),
+    ],
+)
+def test_order_by_keeps_sql_that_finds_a_replaced_column(dialect: str, finds_source_first: bool):
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", dialect).getOrCreate()
+    df = _id_value_dataframe(session).select("id", F.length("value").alias("value"))
+
+    ordered = df.orderBy(F.abs("value").desc())
+
+    if finds_source_first:
+        cte_name = ordered.expression.ctes[-1].alias
+        assert len(ordered.expression.ctes) == len(df.expression.ctes) + 1
+        assert _order_text(ordered) == f"ORDER BY ABS({cte_name}.value) DESC"
+    else:
+        assert _order_text(ordered) == "ORDER BY ABS(value) DESC"
+        assert _cte_texts(ordered) == _cte_texts(df)
+
+
+@pytest.mark.parametrize(
+    "function",
+    ["OTHER(id)", "RAND()", "RANDN()", "SHUFFLE(value)", "UNIFORM(0, 3)", "UPPER(value)", "UUID()"],
+)
+def test_order_by_repeats_no_function(standalone_session: StandaloneSession, function: str):
+    source = standalone_session.createDataFrame([(1, 2)], "id int, value int")
+    computed = source.select("id", F.expr(function).alias("value"))
+    name = function.split("(")[0]
+
+    for df, column in (
+        (computed, F.abs("value")),
+        (computed, F.abs(computed.value)),
+        (computed.where("id > 0"), F.abs("value")),
+        (computed.where("id > 0").select("id", F.col("value").alias("z")), F.abs("z")),
+    ):
+        ordered = df.orderBy(column)
+        for sql in (ordered.sql().upper(), ordered.sql(optimize=False).upper()):
+            # An engine can return another value for each time that the SQL calls the function
+            assert sql.count(f"{name}(") == 1
+
+
+def test_order_by_keeps_the_optimized_sql_of_other_steps(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    computed = source.withColumn("other", F.upper("id")).where("value > 0")
+
+    for df, column, cte_count in (
+        # The sort reads the result again
+        (computed, F.abs("other"), 1),
+        # Only one of the columns reads it
+        (computed, F.abs("value"), 0),
+        (computed.select("id", "value"), F.abs("value"), 0),
+    ):
+        ordered = df.orderBy(column).withColumn("one", F.lit(1))
+        expression = sqlglot.parse_one(ordered.sql(), dialect="spark", into=exp.Select)
+
+        assert len(expression.ctes) == cte_count
+        # An engine doesn't have to keep the order of a CTE
+        assert expression.args.get("order")
+
+
+@pytest.mark.parametrize(
+    "dialect, finds_table, finds_expression",
+    [
+        ("bigquery", True, True),
+        ("databricks", False, True),
+        ("duckdb", True, True),
+        ("postgres", True, False),
+        ("redshift", True, False),
+        ("snowflake", True, True),
+        ("spark", False, True),
+    ],
+)
+def test_order_by_keeps_sql_that_sorts_distinct_rows(
+    dialect: str, finds_table: bool, finds_expression: bool
+):
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", dialect).getOrCreate()
+    df = _id_value_dataframe(session).distinct()
+
+    for column, is_kept in (
+        ("value", True),
+        (F.col("value").desc(), True),
+        (df.value, finds_table),
+        (F.col("value") + 1, finds_expression),
+        (df.value + 1, finds_table and finds_expression),
+    ):
+        ordered = df.orderBy(column)
+
+        assert bool(ordered.expression.args.get("distinct")) == is_kept
+        assert (_cte_texts(ordered) == _cte_texts(df)) == is_kept
+
+
+def test_order_by_keeps_sql_if_only_the_case_of_a_name_changed():
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", "duckdb").getOrCreate()
+    df = _id_value_dataframe(session).withColumnRenamed("value", "VALUE")
+
+    ordered = df.orderBy(F.length("VALUE").desc())
+
+    assert _order_text(ordered) == "ORDER BY LENGTH(value) DESC"
+    assert _cte_texts(ordered) == _cte_texts(df)
+
+
+def test_order_by_keeps_the_variables_of_a_lambda(standalone_session: StandaloneSession):
+    df = _id_value_dataframe(standalone_session).select(
+        (F.col("id") * 2).alias("id"), F.split("value", ",").alias("value")
+    )
+
+    ordered = df.orderBy(F.size(F.filter("value", lambda value: value > F.col("id"))))
+
+    cte_name = ordered.expression.ctes[-1].alias
+    assert _order_text(ordered) == (
+        f"ORDER BY SIZE(FILTER({cte_name}.value, value -> value > {cte_name}.id)) ASC"
+    )
+
+
+@pytest.mark.parametrize(
+    "dialect, get_column, expected",
+    [
+        (
+            "postgres",
+            lambda: array_max_from_subquery("a"),
+            "(SELECT MAX(x) FROM UNNEST({cte}.a) AS x)",
+        ),
+        (
+            "postgres",
+            lambda: array_min_from_subquery("x"),
+            "(SELECT MIN(x) FROM UNNEST({cte}.x) AS x)",
+        ),
+        (
+            "bigquery",
+            lambda: F.size(sort_array_bgutil("x")),
+            "ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST({cte}.x) AS x ORDER BY x ASC))",
+        ),
+        (
+            "bigquery",
+            lambda: F.size(slice_bgutil("a", F.col("id"), 2)),
+            "ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST({cte}.a) AS x WITH OFFSET AS offset"
+            " WHERE offset BETWEEN ({cte}.id - 1) AND ({cte}.id + 2)))",
+        ),
+        # These are columns of the table
+        ("spark", lambda: F.abs(F.expr("(SELECT MAX(a) FROM t)")), "ABS((SELECT MAX(a) FROM t))"),
+    ],
+)
+def test_order_by_keeps_the_names_in_a_query(
+    standalone_session: StandaloneSession, dialect: str, get_column: t.Callable, expected: str
+):
+    source = _id_value_dataframe(standalone_session)
+    arrays = source.select("id", F.array("id").alias("a"), F.array("value").alias("x"))
+    df = arrays.select((F.col("id") * 2).alias("id"), F.col("x").alias("a"), F.col("a").alias("x"))
+
+    ordered = df.orderBy(get_column())
+
+    key = ordered.expression.args["order"].expressions[0].this
+    assert key.sql(dialect=dialect) == expected.format(cte=ordered.expression.ctes[-1].alias)
 
 
 @pytest.mark.parametrize("dialect", ["spark", "snowflake"])
