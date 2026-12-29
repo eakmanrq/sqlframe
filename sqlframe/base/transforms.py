@@ -39,6 +39,98 @@ def truncates_casts(dialect: Dialect) -> bool:
     return isinstance(dialect, sqlglot.dialects.Hive)
 
 
+def sqlglot_version() -> t.Tuple[int, ...]:
+    return tuple(map(int, sqlglot.__version__.split(".")[:2]))  # type: ignore
+
+
+def mark_stars_next_to_pivots(expression: exp.Expr) -> None:
+    """
+    Mark the pivots of a query with a star that SQLGlot can't expand correctly.
+
+    SQLGlot before 30.24 fails if a pivoted table has another alias, and before 30.33 if the alias
+    has column names. Without that error, the result of such a query would have the wrong columns.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    if sqlglot_version() >= (30, 33) or not expression.find(exp.Pivot):
+        return
+    for scope in traverse_scope(expression):
+        select = scope.expression
+        pivots = [pivot for table in scope.tables for pivot in table.args.get("pivots") or []]
+        if pivots and select.is_star:
+            # Only `SELECT *` from a single simple pivot is safe
+            values = [value for key in pivots[0].fields for value in key.expressions]
+            is_safe = (
+                select.expressions == [exp.Star()]
+                and len(scope.references) == len(pivots) == 1
+                and not pivots[0].args.get("group")
+                and values
+                and all(isinstance(value, (exp.Literal, exp.PivotAlias)) for value in values)
+            )
+        elif any(isinstance(column, exp.Star) for column in select.expressions):
+            # Older versions put the columns of tables before those of subqueries
+            sources = [select.args.get("from_"), *(select.args.get("joins") or [])]
+            is_table = [isinstance(source.this, exp.Table) for source in sources if source]
+            is_safe = is_table == sorted(is_table, reverse=True)
+        else:
+            continue
+        if not is_safe:
+            for pivot in expression.find_all(exp.Pivot):
+                pivot.set("next_to_star", True)
+            return
+
+
+def alias_pivoted_ctes(expression: exp.Expr) -> None:
+    """
+    Use the name of the CTE as the alias of a pivoted table.
+
+    SQLGlot before 30.24 looks up the CTE by this alias. Before 30.33, it can lose the column names
+    of an alias.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    if sqlglot_version() >= (30, 33) or not expression.find(exp.Pivot):
+        return
+    for scope in traverse_scope(expression):
+        source_names = [name for name, _ in scope.references]
+        for table in scope.tables:
+            pivots, alias = table.args.get("pivots"), table.args.get("alias")
+            if not pivots or pivots[0].unpivot or not alias or table.name not in scope.cte_sources:
+                continue
+            cte = scope.cte_sources[table.name].expression.find_ancestor(exp.CTE)
+            own_name = cte.args.get("own_name") if cte else None
+            # SQLGlot would find this CTE if SQLFrame hadn't renamed it
+            is_own_name = own_name == alias.name != pivots[-1].alias
+            next_to_star = pivots[0].args.get("next_to_star")
+            if next_to_star and not is_own_name:
+                continue
+            columns = [column for pivot in pivots for column in pivot.find_all(exp.Column)]
+            if source_names.count(alias.name) == 1:
+                stars = [star for star in scope.stars if isinstance(star, exp.Column)]
+                columns = scope.columns + stars
+            for column in columns:
+                if len(column.parts) > 1 and column.parts[0].name == alias.name:
+                    column.parts[0].replace(table.this.copy())
+            alias.set("this", table.this.copy())
+            if alias.columns and not next_to_star:
+                query = exp.select("*").from_(exp.Table(this=table.this.copy()))
+                table.replace(exp.Subquery(**{**table.args, "this": query}))
+
+
+def wrap_table_aliases(expression: exp.Expr) -> exp.Expr:
+    """
+    Optimizer rule that has to run before `merge_subqueries`.
+
+    SQLGlot sets a plain identifier as the alias where it moves a nested CTE to the top. Since 30.33,
+    it can't rename such an alias.
+    """
+    for table in expression.find_all(exp.Table):
+        alias = table.args.get("alias")
+        if isinstance(alias, exp.Identifier):
+            table.set("alias", exp.TableAlias(this=alias))
+    return expression
+
+
 def _extract_struct_field_type(
     field: t.Optional[exp.Expression],
 ) -> t.Optional[exp.DataType]:

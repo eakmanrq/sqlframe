@@ -435,7 +435,7 @@ def test_reader_and_query_of_the_same_file(duckdb_session: DuckDBSession, tmp_pa
         df = duckdb_session.sql(f"SELECT r.a AS r, q.a AS q FROM {sources}")
         assert rows(duckdb_session, df) == [(2, 1)]
 
-    # The same reader twice still needs the file only once
+    # The SQL has the file of a reader only once, even if the reader is used twice
     read().createOrReplaceTempView("again")
     df = duckdb_session.sql("SELECT r.a AS r, again.a AS again FROM r CROSS JOIN again")
     assert rows(duckdb_session, df) == [(2, 2)]

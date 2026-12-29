@@ -415,14 +415,16 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         return self.session
 
     def _replace_cte_names_with_hashes(
-        self, expression: exp.Expr, views: t.Optional[t.Dict[str, exp.Identifier]] = None
+        self, expression: exp.Expr, views: t.Optional[t.Dict[str, exp.CTE]] = None
     ):
         """
         Name CTEs after their content.
 
-        For SQL that is being imported, `views` has the name of the CTE to read each temporary view
-        from. The CTEs of such SQL keep their own name as `own_name`.
+        For SQL that is being imported, `views` has the CTE to read each temporary view from. The
+        CTEs of such SQL keep their own name as `own_name`.
         """
+        view_names = {name: cte.args["alias"].this for name, cte in (views or {}).items()}
+        view_columns = {name: cte.this.named_selects for name, cte in (views or {}).items()}
 
         def hash_cte(cte: exp.CTE) -> str:
             columns = cte.args["alias"].args.get("columns") or []
@@ -455,7 +457,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         if views is None:
                             cte_hash = hash_cte(cte)
                         else:
-                            cte.set("own_name", old_name)
+                            cte.set("own_name", cte.args.get("own_name") or old_name)
                             content = [cte.copy()]
                             if with_expression.args.get("recursive"):
                                 # It still has the old names, so add what they stand for
@@ -478,7 +480,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     with_expression.set("expressions", unique_ctes)
 
                 if isinstance(node, exp.Select):
-                    qualifiers = qualifiers.copy()
+                    # Imported SQL: the name of an outer view can also be a column of an inner table
+                    qualifiers = qualifiers.copy() if views is None else dict.fromkeys(qualifiers)
                     sources = [node.args.get("from_"), *(node.args.get("joins") or [])]
                     for source in sources:
                         if source is None:
@@ -488,7 +491,19 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                             old_name = table.name
                             alias = table.alias
                             if not alias and not table.db and not table.catalog:
-                                qualifiers[old_name] = visible_ctes.get(old_name)
+                                hashed_name = visible_ctes.get(old_name)
+                                is_own_cte = hashed_name is not view_names.get(old_name)
+                                pivots = table.args.get("pivots") or []
+                                if views is not None and is_own_cte:
+                                    # Columns and hints can still use the name of the query's own CTE
+                                    table.set("alias", exp.TableAlias(this=table.this.copy()))
+                                    hashed_name = None
+                                elif views is not None and pivots and pivots[-1].alias == old_name:
+                                    # Outside of the pivot, this is the name of its result
+                                    for pivot in pivots:
+                                        rename(pivot, visible_ctes, {old_name: hashed_name})
+                                    hashed_name = None
+                                qualifiers[old_name] = hashed_name
                             else:
                                 qualifiers[alias or old_name] = None
                         elif table.alias:
@@ -508,9 +523,22 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 hashed_name = (qualifiers if is_alias else visible_ctes).get(node.name)
                 if hashed_name is not None:
                     node.set("this", hashed_name.copy())
-                    if views is not None and node.args.get("pivots"):
-                        # SQLGlot 30.2 looks up the CTE of a pivoted table by the alias
-                        node.set("alias", None)
+            elif isinstance(node, exp.Column) and node.table and views is not None:
+                view, column, *fields = node.parts
+                hashed_name = qualifiers.get(view.name)
+                if hashed_name is not None and column.is_star:
+                    select = node.parent_select
+                    # Next to a pivot, Spark and DuckDB don't agree on the columns of `a.*`
+                    if select and not select.find(exp.Pivot):
+                        node.set("table", hashed_name.copy())
+                # `a.b.c` can also be in the column `a`, or in the table `b` of the database `a`
+                elif (
+                    hashed_name is not None
+                    and column.name in view_columns[view.name]
+                    and (not fields or qualifiers.get(column.name, hashed_name))
+                ):
+                    column = exp.column(column, table=hashed_name)
+                    node.replace(exp.Dot.build([column, *fields]) if fields else column)
             elif isinstance(node, exp.Column) and node.table:
                 hashed_name = qualifiers.get(node.table)
                 if hashed_name is not None:
@@ -519,7 +547,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             for child in node.iter_expressions():
                 rename(child, visible_ctes, qualifiers)
 
-        rename(expression, views or {}, {})
+        rename(expression, view_names, {})
 
         return expression
 
@@ -798,6 +826,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             else:
                 main_select_ctes.append(cte)
         main_select = self.expression.copy()
+        if any(column.args.get("has_all_columns") for column in main_select.expressions):
+            # Only later steps need the names of the columns next to this star
+            main_select.set("expressions", [exp.Star()])
         if main_select_ctes:
             main_select.set("with_", exp.With(expressions=main_select_ctes, recursive=recursive))
         expression_select_pair = (type(self.output_expression_container), main_select)
