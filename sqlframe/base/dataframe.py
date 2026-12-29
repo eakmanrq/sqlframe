@@ -771,6 +771,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             else:
                 main_select_ctes.append(cte)
         main_select = self.expression.copy()
+        if any(column.args.get("has_all_columns") for column in main_select.expressions):
+            # Only later steps need the names of the columns next to this star
+            main_select.set("expressions", [exp.Star()])
         if main_select_ctes:
             main_select.set("with_", exp.With(expressions=main_select_ctes, recursive=recursive))
         expression_select_pair = (type(self.output_expression_container), main_select)

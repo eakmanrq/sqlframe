@@ -601,6 +601,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             raise ValueError(
                 "Unknown expression type provided in the SQL. Please create an issue with the SQL."
             )
+        if self._is_duckdb:
+            # `df` selects `*, w` from a query such as `SELECT *, 1 AS w`, which would repeat `w`
+            for column in df.expression.expressions:
+                if column.is_star:
+                    column.set("has_all_columns", True)
         return df
 
     @property
