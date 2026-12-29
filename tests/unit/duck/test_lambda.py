@@ -64,9 +64,11 @@ def test_index_of_json(session):
         F.transform("jsons", lambda j: j[1]),
         F.filter("jsons", lambda v: v.isNotNull())[0][1],
         F.col("j")[0][1],
+        # DuckDB returns a list for several paths.
+        F.col("j")[F.array(F.lit("$[0][0]"), F.lit("$[0][1]"))][1],
     )
 
-    assert_rows(session, result, [("8", ["8"], ["8"], "8", "6")])
+    assert_rows(session, result, [("8", ["8"], ["8"], "8", "6", "6")])
 
 
 def test_index_of_variant(session):

@@ -6,7 +6,7 @@ import typing as t
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
-from sqlglot.dialects import Postgres
+from sqlglot.dialects import DuckDB, Postgres
 from sqlglot.errors import OptimizeError, SchemaError
 from sqlglot.helper import ensure_list, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
@@ -280,6 +280,11 @@ class ContainerTypeAnnotator(TypeAnnotator):
                 )
             },
         }
+        if isinstance(statement_engine, DuckDB):
+            # SQLGlot merges the types of `x` and `path` in `x -> path`. For any `x`, DuckDB returns
+            # JSON or, if the path has a wildcard, an array.
+            for function in (exp.JSONExtract, exp.JSONExtractScalar):
+                self.expression_metadata[function] = {"returns": exp.DataType.Type.UNKNOWN}
         self._scope: t.Any = None
 
     def annotate_scope(self, scope: t.Any) -> None:
@@ -405,8 +410,10 @@ class ContainerTypeAnnotator(TypeAnnotator):
             if any(_is_inferred(argument.type) for argument in arguments):
                 self._set_type(expression, _infer_type(expression.type))
             containers |= {x.type.this for x in arguments if x.is_type(*CONTAINER_TYPES)}
-        if self._is_statement and len(containers) > 1:
-            # The engine decides what it makes of, for example, an array and JSON.
+        several = isinstance(expression, (exp.Max, exp.Min)) and expression.expressions
+        if self._is_statement and (len(containers) > 1 or several):
+            # The engine decides what it makes of, for example, an array and JSON. DuckDB returns
+            # an array for max(x, 2).
             self._set_type(expression, exp.DataType.Type.UNKNOWN)
         return expression
 
@@ -441,8 +448,12 @@ class ContainerTypeAnnotator(TypeAnnotator):
             value_type = seq_get(container_type.expressions, 1)
             self._set_type(expression, value_type.copy() if value_type else None)
             return expression
-        if container_type and container_type.is_type(
-            exp.DataType.Type.JSON, exp.DataType.Type.JSONB
+        index = expression.expressions[0]
+        if (
+            container_type
+            and container_type.is_type(exp.DataType.Type.JSON, exp.DataType.Type.JSONB)
+            # DuckDB returns an array for several paths.
+            and not index.is_type(exp.DataType.Type.ARRAY)
         ):
             # A part of a JSON value is JSON too, and only JSON arrays count from 0.
             self._set_type(expression, container_type.copy())
@@ -450,7 +461,6 @@ class ContainerTypeAnnotator(TypeAnnotator):
         super()._annotate_bracket(expression)
         if expression.type and expression.type.parent is not None:
             self._set_type(expression, expression.type.copy())
-        index = expression.expressions[0]
         if index.is_string and expression.is_type(exp.DataType.Type.UNKNOWN):
             # SQLGlot before 30.41 doesn't type a struct's fields.
             fields = _extract_struct_fields_from_expr(expression.this) or []

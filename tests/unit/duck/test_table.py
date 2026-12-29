@@ -102,6 +102,40 @@ UNKNOWN = {
         2,
         None,
     ),
+    # Here DuckDB makes JSON of a list, and a list of JSON.
+    "json path": (
+        "orders2",
+        lambda t: F.get_json_object(F.array("a"), "$[0]")[1] == '"one"',
+        2,
+        None,
+    ),
+    "json path from column": (
+        "orders2",
+        lambda t: F.expr("json_extract(array(a), id - id)[1] = '\"one\"'"),
+        2,
+        None,
+    ),
+    "json path with wildcard": (
+        "orders2",
+        lambda t: F.get_json_object("j", "$[*]")[1] == '"one"',
+        1,
+        2,
+    ),
+    "several json paths": (
+        "orders2",
+        lambda t: t["j"][F.array(F.lit("$[0]"), F.lit("$[1]"))][1] == '"one"',
+        1,
+        2,
+    ),
+    # DuckDB returns a list of the two largest values.
+    "two maximums": (
+        "orders2",
+        lambda t: F.expr(
+            '(SELECT max(o.j, 2) FROM orders2 AS o WHERE o.id = orders2.id)[0] = \'["one", "two"]\''
+        ),
+        None,
+        1,
+    ),
     # PySpark doesn't have positions in a text, so there is no right answer.
     "text": ("orders2", lambda t: t["a"][0][1] == "n", None, 1),
     # SQLGlot always takes the result of split for an array.
