@@ -1,8 +1,8 @@
 """
 Find list functions that can return something else on DuckDB or Postgres than in Spark.
 
-`prepare_statement` checks the statements with this in which it corrects a lookup. Many of them found
-no rows before, and could now write the wrong ones. Queries and other statements aren't checked.
+This is for an UPDATE, DELETE or MERGE with a lookup that SQLFrame corrects. Many of these found no
+rows before, and could now write the wrong ones. Queries and other statements don't need it.
 """
 
 from __future__ import annotations
@@ -105,6 +105,18 @@ def _get_postgres_difference(node: exp.Expr) -> t.Optional[str]:
         can_be_negative = not (index.is_int and index.to_py() >= 0)
         if can_be_negative and node.this.is_type(exp.DataType.Type.ARRAY):
             return "a position below 0 doesn't count from the end of the array"
+
+    # Postgres has no arrays of arrays, but arrays with several dimensions.
+    if isinstance(node, exp.Bracket) and not _is_slice(node):
+        if _is_slice(node.this):
+            return "a position in a slice is taken for another dimension of the array"
+        is_looked_up = isinstance(node.parent, exp.Bracket) and node.arg_key == "this"
+        if node.is_type(exp.DataType.Type.ARRAY) and not is_looked_up:
+            return "a row of an array with two dimensions is NULL"
+    is_argument = isinstance(node.parent, exp.Func) and not isinstance(node.parent, exp.Cast)
+    if is_argument and node.type and node.type.is_type(exp.DataType.Type.ARRAY):
+        if any(element.is_type(exp.DataType.Type.ARRAY) for element in node.type.expressions):
+            return "a function gets all elements of an array with two dimensions"
     return None
 
 
@@ -236,6 +248,11 @@ def _is_order_ignored(array: exp.Expr) -> bool:
     )
 
 
+def _is_slice(node: exp.Expr) -> bool:
+    """Whether this is a slice such as `a[1:3]`."""
+    return isinstance(node, exp.Bracket) and isinstance(node.expressions[0], exp.Slice)
+
+
 def _is_wrong_slice(node: exp.Expr) -> bool:
     """
     Whether this is `slice(array, start, length)` and something reads more than its beginning.
@@ -243,7 +260,7 @@ def _is_wrong_slice(node: exp.Expr) -> bool:
     SQLFrame writes it with `start + length` as the end, which is one element too many.
     """
     arguments = node.expressions[1:]
-    if isinstance(node, exp.Bracket) and isinstance(node.expressions[0], exp.Slice):
+    if _is_slice(node):
         arguments = [node.expressions[0].this, node.expressions[0].expression]
     elif _get_name(node) != "LIST_SLICE":
         # SQLGlot takes the length for the end before 30.22.

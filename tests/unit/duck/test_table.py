@@ -25,7 +25,8 @@ from tests.statement_checks import (
 
 # If the type of `x` is unknown, SQLGlot writes `x[1]` as it is since 30.41, which is right for a
 # map. Before, it writes `x[2]`, which is right for an array.
-UNKNOWN_IS_MAP = tuple(map(int, version("sqlglot").split(".")[:2])) >= (30, 41)
+SQLGLOT_VERSION = tuple(map(int, version("sqlglot").split(".")[:2]))
+UNKNOWN_IS_MAP = SQLGLOT_VERSION >= (30, 41)
 
 DUCKDB_VERSION = tuple(map(int, duckdb.__version__.split(".")[:2]))
 HAS_MERGE = DUCKDB_VERSION >= (1, 4)
@@ -662,21 +663,43 @@ def test_condition_that_selects_the_same_rows_as_spark(session, condition):
     check(session, "lists", lambda t: changed_lookups(t) & condition(t), [1])
 
 
-@pytest.mark.parametrize(
-    "condition",
-    [
+# Next to a lookup that changes, these select row 1, but older versions leave out NULL.
+# (condition, whether the version is new enough, a part of the error)
+LEAVES_OUT_NULL = {
+    "size of array_distinct": (
         lambda t: F.size(F.array_distinct(t["d"])) == 2,
+        DUCKDB_VERSION >= (1, 3),
+        "before DuckDB 1.3",
+    ),
+    "sorted array_distinct": (
         lambda t: F.sort_array(F.array_distinct(t["d"]))[1] == 10,
+        DUCKDB_VERSION >= (1, 3),
+        "before DuckDB 1.3",
+    ),
+    "element of array_distinct": (
         lambda t: F.array_contains(F.array_distinct(t["d"]), 10),
-    ],
-    ids=["size", "sorted", "element"],
+        DUCKDB_VERSION >= (1, 3),
+        "before DuckDB 1.3",
+    ),
+    "array_remove": (
+        lambda t: F.size(F.array_remove(t["b"], 5)) == 2,
+        SQLGLOT_VERSION >= (30, 34),
+        "before SQLGlot 30.34",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "condition, is_right, reason", LEAVES_OUT_NULL.values(), ids=LEAVES_OUT_NULL
 )
-def test_array_distinct_if_the_order_makes_no_difference(session, sent, condition):
+def test_function_that_leaves_out_null_in_older_versions(
+    session, sent, condition, is_right, reason
+):
     changing = lambda t: changed_lookups(t) & condition(t)
-    if DUCKDB_VERSION >= (1, 3):
+    if is_right:
         check(session, "lists", changing, [1])
     else:
-        check_refused(session, sent, "lists", changing, "leaves out NULL before DuckDB 1.3")
+        check_refused(session, sent, "lists", changing, reason)
 
 
 def test_slice_in_sql(session, sent):

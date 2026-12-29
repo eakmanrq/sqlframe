@@ -39,9 +39,10 @@ class PostgresCatalog(
     TEMP_SCHEMA_FILTER = exp.column("table_schema").like("pg_temp_%")
 
     def _get_column_types(self, table: str) -> t.Dict[str, str]:
+        # The type is `integer[]` for all dimensions. Tables created with AS don't have their number.
         columns = self.session._collect(
-            "SELECT attname, pg_catalog.format_type(atttypid, atttypmod) AS type "
-            "FROM pg_catalog.pg_attribute "
+            "SELECT attname, pg_catalog.format_type(atttypid, atttypmod) "
+            "|| repeat('[]', attndims - 1) AS type FROM pg_catalog.pg_attribute "
             f"WHERE attrelid = pg_catalog.to_regclass({exp.Literal.string(table).sql('postgres')}) "
             "AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
         )

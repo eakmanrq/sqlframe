@@ -8,8 +8,6 @@ from sqlglot import Dialect
 from sqlglot import expressions as exp
 from sqlglot.helper import ensure_list, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
-from sqlglot.optimizer.qualify import qualify
-from sqlglot.schema import MappingSchema
 
 
 def parse_preserving_bracket_offsets(

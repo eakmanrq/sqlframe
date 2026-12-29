@@ -112,7 +112,9 @@ def test_lookup_in_source_of_merge(postgres_session, tables, lookup, native, pla
 # `a[0]` in Python, `a[1]` in Postgres and `j[0]` in both are 'one' in row 1, and the next in row 2.
 WORDS = """SELECT id, 0 AS x, ARRAY[first, second] AS a, JSONB_BUILD_ARRAY(first, second) AS j
 FROM (VALUES (1, 'one', 'two'), (2, 'two', 'one'), (3, 'three', 'four')) AS v(id, first, second)"""
-# Postgres computes some lists from these differently than Spark.
+# Postgres computes some lists from these differently than Spark. It only knows the dimensions of `v`
+# if the table is created with them.
+LISTS_TYPES = "id INT, x INT, a INT[], b INT[], v INT[][], n INT, j JSONB"
 LISTS = """SELECT * FROM (VALUES
     (1, 0, ARRAY[30, 10, 20], ARRAY[1, 2], ARRAY[[10, 20], [30, 40]], 1, '["one"]'::JSONB),
     (4, 0, NULL, ARRAY[5, 6], ARRAY[[1, 2], [3, 4]], NULL, NULL),
@@ -127,7 +129,8 @@ def session(postgres_session):
     run("CREATE TABLE unread AS SELECT * FROM orders")
     # The same names as in `unread`, but other types
     run("CREATE TABLE swapped AS SELECT id, x, j AS a, a AS j FROM orders")
-    run(f"CREATE TABLE lists AS {LISTS}")
+    run(f"CREATE TABLE lists ({LISTS_TYPES})")
+    run(f"INSERT INTO lists {LISTS}")
     # SQLFrame doesn't know what this returns.
     run("CREATE FUNCTION same(value ANYELEMENT) RETURNS ANYELEMENT LANGUAGE sql AS 'SELECT value'")
     postgres_session._conn.commit()
@@ -270,6 +273,12 @@ DIFFERENT = {
     "element_at from end": (lambda t: F.element_at(t["a"], -1) == 20, "position below 0", []),
     "less than": (lambda t: t["b"] < F.array(F.lit(701), F.lit(5)), "another order", [1, 4]),
     "list as text": (lambda t: t["a"].cast("string") == "{30,10,20}", "as text", [1]),
+    # Spark compares `[20, 5]` with the rows of the array, and Postgres 20 and 5 with all elements.
+    "two dimensions": (
+        lambda t: F.arrays_overlap(t["v"], F.array(F.array(F.lit(20), F.lit(5)))),
+        "all elements",
+        [1],
+    ),
 }
 
 
@@ -285,16 +294,32 @@ def test_condition_that_could_select_other_rows(session, sent, condition, reason
     check(session, "lists", condition, ids)
 
 
-def test_position_from_column(session, sent):
+# Postgres selects other rows than Spark with these, now that they get the right position.
+# (condition, a part of the error, the ids that the statement changes before SQLGlot 30.41)
+RISKY = {
     # This is 30 in Spark, and Postgres would read the 10 from `v[1][1]`.
-    condition = lambda t: t["v"][t["n"]][0] == 10
+    "position from column": (lambda t: t["v"][t["n"]][0] == 10, "plain numbers", [1]),
+    # No list has four elements, but in Postgres `a[3:5][2]` is a slice with two dimensions.
+    "position in slice": (
+        lambda t: F.slice(t["a"], 3, 2)[1].isNotNull(),
+        "another dimension",
+        [1, 9],
+    ),
+    "row of array": (lambda t: t["v"][0].isNull(), "two dimensions", [1, 4, 9]),
+}
+
+
+@pytest.mark.parametrize("condition, reason, ids_before", RISKY.values(), ids=RISKY)
+def test_condition_with_lookup_that_could_select_other_rows(
+    session, sent, condition, reason, ids_before
+):
     changing = lambda t: changed_lookups(t) & condition(t)
-    check_refused(session, sent, "lists", changing, "plain numbers")
+    check_refused(session, sent, "lists", changing, reason)
     if UNKNOWN_IS_JSON:
-        check_refused(session, sent, "lists", condition, "plain numbers")
+        check_refused(session, sent, "lists", condition, reason)
     else:
-        # SQLGlot already wrote the 0 as 1 before, so this still changes the wrong row.
-        check(session, "lists", condition, [1])
+        # SQLGlot already wrote these lookups like this before, so the statement still runs.
+        check(session, "lists", condition, ids_before)
 
 
 # Next to a lookup that changes, Spark and Postgres select row 1 with these.
@@ -309,6 +334,8 @@ SAFE = {
     "array_min": lambda t: F.array_min(t["a"]) == 10,
     "concat of text": lambda t: F.concat(t["a"][0].cast("string"), F.lit("!")) == "30!",
     "two dimensions": lambda t: t["v"][1][0] == 30,
+    "two dimensions with cast": lambda t: t["v"].cast("array<array<int>>")[1][0] == 30,
+    "not NULL": lambda t: t["v"].isNotNull() & t["a"][1].isNotNull(),
 }
 
 
