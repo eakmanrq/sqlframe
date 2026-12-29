@@ -730,6 +730,16 @@ def test_order_by_keeps_sql_that_finds_a_replaced_column(dialect: str, finds_sou
         assert _cte_texts(ordered) == _cte_texts(df)
 
 
+def test_order_by_keeps_sql_if_only_the_case_of_a_name_changed():
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", "duckdb").getOrCreate()
+    df = _id_value_dataframe(session).withColumnRenamed("value", "VALUE")
+
+    ordered = df.orderBy(F.length("VALUE").desc())
+
+    assert _order_text(ordered) == "ORDER BY LENGTH(value) DESC"
+    assert _cte_texts(ordered) == _cte_texts(df)
+
+
 def test_order_by_keeps_the_variables_of_a_lambda(standalone_session: StandaloneSession):
     df = _id_value_dataframe(standalone_session).select(
         (F.col("id") * 2).alias("id"), F.split("value", ",").alias("value")
@@ -782,6 +792,19 @@ def test_order_by_keeps_the_names_in_a_query(
 
     key = ordered.expression.args["order"].expressions[0].this
     assert key.sql(dialect=dialect) == expected.format(cte=ordered.expression.ctes[-1].alias)
+
+
+@pytest.mark.parametrize("dialect", ["spark", "snowflake"])
+def test_unpivot_leaves_out_a_column_with_the_name_of_an_id(dialect: str):
+    # Snowflake turns names into upper case
+    session = StandaloneSession.builder.config("sqlframe.input.dialect", dialect).getOrCreate()
+    df = session.createDataFrame([(1, 2, 3)], ["id", "n", "v"])
+
+    for column in (F.col("v").alias("n"), F.abs("v").alias("n")):
+        unpivoted = df.unpivot(column, None, "var", "value")
+
+        literals = unpivoted.expression.find_all(exp.Literal)
+        assert {x.name.lower() for x in literals if x.is_string} == {"id", "v"}
 
 
 def test_dropna_sql_avoids_num_nulls_helper_and_preserves_user_column(

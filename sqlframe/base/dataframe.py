@@ -1498,7 +1498,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     def _move_projection_to_cte(self, hidden: t.List[exp.Expr]) -> t.Tuple[Self, t.List[str]]:
         """Move the projection to a CTE that has some hidden columns, too. This also returns their names."""
         expression = _copy_sharing_ctes(self.expression)
-        names = expression.named_selects
+        names = [name.lower() for name in expression.named_selects]
         taken_names = get_names(expression.selects)
         aliases: t.Dict[str, t.Optional[exp.Expr]] = {}
         selects: t.List[exp.Expr] = []
@@ -1511,7 +1511,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             return name
 
         for select in expression.selects:
-            if names.count(select.alias_or_name) > 1:
+            if names.count(select.alias_or_name.lower()) > 1:
                 # The columns of a CTE need different names
                 add_select(select.unalias(), "__column__", select.args.get("alias") or select.this)
             else:
@@ -2348,7 +2348,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         df = self._convert_leaf_to_cte()
         id_columns = df._ensure_and_normalize_cols(id_columns)
         if not values:
-            id_names = {aliases.get(x.alias_or_name, x).alias_or_name for x in id_columns}
+            id_names = {aliases.get(x.alias_or_name.lower(), x).alias_or_name for x in id_columns}
             outer_selects = self._get_outer_select_columns(self.expression)
             values = [column for column in outer_selects if column.alias_or_name not in id_names]
         value_columns = df._ensure_and_normalize_cols(list(flatten([values])))

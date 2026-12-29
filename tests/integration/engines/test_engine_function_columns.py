@@ -243,6 +243,32 @@ def test_order_by_replaced_dataframe_column(get_engine_session_and_spark, get_fu
     assert_ordered_rows(grouped.orderBy(grouped.id), [("z", 1), ("c", 2), ("y", 3)])
 
 
+@pytest.mark.parametrize("new_name", ["a", "A"])
+def test_order_by_renamed_column(get_engine_session_and_spark, get_func, aliased, new_name):
+    session = get_engine_session_and_spark()
+    abs, col, length, max = (get_func(name, session) for name in ("abs", "col", "length", "max"))
+    source = session.createDataFrame(
+        [(1, "zz", "b"), (2, "c", "d"), (3, "y", "ee")], "id int, a string, b string"
+    )
+    renamed = source.drop("a").withColumnRenamed("b", new_name)
+    grouped = source.groupBy("id").agg(max("b").alias("b")).withColumnRenamed("b", new_name)
+    joined = source.select("id").join(renamed, "id").groupBy("id").agg(max(new_name).alias("a"))
+    by_position = source.toDF("id", "other", new_name)
+    negative = source.withColumn("id", col("id") * -1)
+
+    for df in (renamed, grouped, joined):
+        for column in (new_name, df[new_name]):
+            assert_ordered_ids(df.orderBy(aliased(length(column)), "id"), [1, 2, 3])
+            assert_ordered_ids(df.orderBy(length(column).desc(), "id"), [3, 1, 2])
+    assert_ordered_ids(by_position.orderBy(aliased(length(new_name)), "id"), [1, 2, 3])
+    # Two columns can have the same name, and Spark doesn't distinguish between `a` and `A`
+    for names in ({"b": new_name}, {"a": new_name, "b": new_name}):
+        assert_ordered_rows(
+            negative.withColumnsRenamed(names).orderBy(aliased(abs("id"))),
+            [(-1, "zz", "b"), (-2, "c", "d"), (-3, "y", "ee")],
+        )
+
+
 def test_order_by_replaced_array(get_engine_session_and_spark, get_func, aliased):
     session = get_engine_session_and_spark()
     col, size = (get_func(name, session) for name in ("col", "size"))

@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import expressions as exp
 from sqlglot.dialects import DuckDB, Postgres
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from sqlframe.base.column import Column
 from sqlframe.base.normalize import get_cte_names_from_from_clause, normalize
@@ -91,10 +92,11 @@ class OrderResolver(t.Generic[DF]):
         self.column_tables: t.Dict[str, t.Set[str]] = {}
         for cte in expression.ctes:
             if cte.alias_or_name in self.tables:
-                for name in cte.this.named_selects:
+                for name in self._get_projection(cte.this).named_selects:
                     self.column_tables.setdefault(name, set()).add(cte.alias_or_name)
-        self.names = [] if expression.is_star else expression.named_selects
-        self.values = {select.alias_or_name: select.unalias() for select in expression.selects}
+        projection = self._get_projection(expression)
+        self.names = [] if expression.is_star else projection.named_selects
+        self.values = {select.alias_or_name: select.unalias() for select in projection.selects}
         self.is_distinct = bool(expression.args.get("distinct"))
         group = expression.args.get("group")
         self.has_grouping_sets = bool(group and group.args.get("grouping_sets"))
@@ -103,6 +105,23 @@ class OrderResolver(t.Generic[DF]):
             isinstance(dialect, (DuckDB, Postgres))
             for dialect in (df.session.execution_dialect, df.session.output_dialect)
         )
+
+    def _get_projection(self, query: exp.Query) -> exp.Select:
+        """
+        The names and the plain columns of a projection, without other expressions, which may be large.
+
+        This normalizes the names, because `withColumnRenamed` leaves them as the user wrote them.
+        """
+        projection = exp.Select(
+            expressions=[
+                exp.alias_(exp.null(), select.args["alias"])
+                if isinstance(select, exp.Alias) and not isinstance(select.this, exp.Column)
+                else select.copy()
+                for select in query.selects
+            ]
+        )
+        normalize_identifiers(projection, dialect=self.df.session.input_dialect)
+        return projection
 
     def resolve(self, cols: t.List[t.Any]) -> t.Tuple[DF, t.List[Column]]:
         """The DataFrame to sort, and the columns to sort it by"""
