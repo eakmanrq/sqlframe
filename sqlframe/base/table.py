@@ -9,6 +9,7 @@ from sqlglot.helper import object_to_dict
 
 from sqlframe.base.dataframe import DF, SESSION, BaseDataFrame
 from sqlframe.base.lambdas import rename_ambiguous_parameters
+from sqlframe.base.transforms import prepare_lookups
 
 if sys.version_info >= (3, 11):
     from typing import Self
@@ -185,6 +186,7 @@ class LazyExpression:
         # Columns have a table name by now, and a lambda's parameter can have the same name.
         for lambda_ in expression.find_all(exp.Lambda):
             rename_ambiguous_parameters(lambda_)
+        prepare_lookups(expression, session.catalog._schema, session.input_dialect)
         self._expression = expression
         self._session = session
 

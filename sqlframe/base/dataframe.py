@@ -29,8 +29,8 @@ from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.lambdas import is_lambda_parameter, prepare_lambdas, restore_lambdas
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.transforms import (
-    ContainerTypeAnnotator,
     parenthesize_bitwise_not,
+    prepare_lookups,
     replace_id_value,
 )
 from sqlframe.base.util import (
@@ -880,61 +880,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             if select_expression.find(exp.BitwiseNot):
                 parenthesize_bitwise_not(select_expression)
 
-            if select_expression.find(exp.Bracket) or select_expression.find(exp.DPipe):
-                # Bracket generation needs container types to distinguish map keys
-                # from array positions, even when query optimization is disabled.
-                # Array DPipe also needs ARRAY types so dialects like Trino do not
-                # coerce array `||` to VARCHAR CONCAT.
-                typed_expression = select_expression.copy()
-                # Adding projection aliases can change traversal order.
-                bracket_pairs = list(
-                    zip(
-                        select_expression.find_all(exp.Bracket),
-                        typed_expression.find_all(exp.Bracket),
-                    )
-                )
-                dpipe_pairs = list(
-                    zip(
-                        select_expression.find_all(exp.DPipe),
-                        typed_expression.find_all(exp.DPipe),
-                    )
-                )
-                if not optimize:
-                    qualify(
-                        typed_expression,
-                        dialect=self.session.input_dialect,
-                        schema=self.session.catalog._schema,
-                        expand_alias_refs=False,
-                        expand_stars=False,
-                        validate_qualify_columns=False,
-                        quote_identifiers=False,
-                        identify=False,
-                    )
-                ContainerTypeAnnotator(schema=self.session.catalog._schema).annotate(
-                    typed_expression
-                )
-                # Keep index expressions and the original query structure unchanged.
-                for bracket, typed_bracket in bracket_pairs:
-                    container_type = typed_bracket.this.type
-                    if isinstance(
-                        bracket.this,
-                        (
-                            exp.Binary,
-                            exp.Between,
-                            exp.In,
-                            exp.Exists,
-                            exp.Not,
-                            exp.BitwiseNot,
-                            exp.Case,
-                            exp.Cast,
-                        ),
-                    ):
-                        bracket.set("this", exp.Paren(this=bracket.this))
-                    bracket.this.type = container_type
-                for dpipe, typed_dpipe in dpipe_pairs:
-                    if typed_dpipe.type and typed_dpipe.type.is_type(exp.DataType.Type.ARRAY):
-                        dpipe.set("safe", False)
-
+            prepare_lookups(
+                select_expression,
+                self.session.catalog._schema,
+                self.session.input_dialect,
+                is_qualified=optimize,
+            )
             restore_lambdas(select_expression)
             select_expression = df._replace_cte_names_with_hashes(select_expression)
 
