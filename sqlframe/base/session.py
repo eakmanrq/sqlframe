@@ -489,6 +489,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         sqlQuery: t.Union[str, exp.Expr],
         dialect: DialectType = None,
         qualify: bool = True,
+        truncates: t.Optional[bool] = None,
     ) -> DF:
         dialect = Dialect.get_or_raise(dialect or self.input_dialect)
         expression = parse_preserving_bracket_offsets(sqlQuery, dialect)
@@ -547,9 +548,12 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 ),
                 dialect=self.input_dialect,
             )
-        if self._is_duckdb and truncates_casts(dialect) != truncates_casts(self.input_dialect):
+        if truncates is None:
+            truncates = truncates_casts(dialect)
+        if self._is_duckdb and truncates != truncates_casts(self.input_dialect):
             for cast in expression.find_all(exp.Cast):
-                cast.set("truncates", truncates_casts(dialect))
+                # SQLGlot ignores False when it compares expressions, but not 0
+                cast.set("truncates", truncates or 0)
         if qualify:
             expression = qualify_func(
                 expression,
@@ -558,7 +562,9 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 identify=False,
                 schema=self.catalog._schema,
             )
-        if self.temp_views:
+        if self._is_duckdb:
+            expression = self._resolve_ctes_and_temp_views(expression)
+        elif self.temp_views:
             replacement_mapping = {}
             expression_ctes = {cte.alias_or_name: cte for cte in expression.ctes}  # type: ignore
             ctes_to_add = []
@@ -605,6 +611,35 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 "Unknown expression type provided in the SQL. Please create an issue with the SQL."
             )
         return df
+
+    def _resolve_ctes_and_temp_views(self, expression: exp.Expr) -> exp.Expr:
+        """
+        Name the CTEs of a query after their content and add those of the temporary views it reads.
+
+        On DuckDB, casts in the same SQL can round or cut off, depending on its dialect. With the
+        names from the SQL, such CTEs could be mixed up when views or DataFrames are combined.
+        """
+        views = {
+            table.name: self.temp_views[table.name].expression.ctes
+            for table in expression.find_all(exp.Table)
+            if table.name in self.temp_views
+        }
+        if not views and not expression.find(exp.With):
+            return expression
+        expression = self._create_df(exp.Select())._replace_cte_names_with_hashes(
+            expression, {name: ctes[-1].args["alias"].this for name, ctes in views.items()}
+        )
+        tables = {table.name for table in expression.find_all(exp.Table)}
+        # A CTE of the query can hide a view
+        view_ctes = [
+            cte for ctes in views.values() if ctes[-1].alias_or_name in tables for cte in ctes
+        ]
+        if view_ctes:
+            unique_ctes: t.Dict[str, exp.CTE] = {}
+            for cte in view_ctes + expression.ctes:
+                unique_ctes.setdefault(cte.alias_or_name, cte)
+            expression.set("with_", exp.With(expressions=list(unique_ctes.values())))
+        return expression
 
     @property
     def _auto_incrementing_name(self) -> str:

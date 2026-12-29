@@ -401,3 +401,224 @@ def test_only_the_casts_of_a_reader_keep_the_rounding_of_duckdb(
 
     assert rows(duckdb_session, read) == [(2,)]
     assert rows(duckdb_session, query) == [(1,)]
+
+
+def test_reader_and_query_of_the_same_file(duckdb_session: DuckDBSession, tmp_path):
+    path = str(tmp_path / "a.parquet")
+    duckdb_session.createDataFrame([(1.9,)], "a double").write.parquet(path)
+
+    def read():
+        return duckdb_session.read.load(path, format="parquet", schema="a int")
+
+    reader = read()
+    query = duckdb_session.sql(
+        "SELECT CAST(_sqlframe_source.a AS INT) AS a"
+        f" FROM read_parquet(['{path}']) AS _sqlframe_source"
+    )
+    assert reader.sql() == query.sql()  # So only the rounding tells them apart
+    assert rows(duckdb_session, reader) == [(2,)]
+    assert rows(duckdb_session, query) == [(1,)]
+
+    for first, second in ((reader, query), (query, reader)):
+        assert rows(duckdb_session, first.union(second).orderBy("a")) == [(1,), (2,)]
+    labeled = [
+        df.select(F.lit(label).alias("label"), "a")
+        for label, df in (("reader", reader), ("query", query))
+    ]
+    for first, second in (labeled, reversed(labeled)):
+        union = first.union(second).orderBy("label")
+        assert rows(duckdb_session, union) == [("query", 1), ("reader", 2)]
+
+    reader.createOrReplaceTempView("r")
+    query.createOrReplaceTempView("q")
+    for sources in ("r CROSS JOIN q", "q CROSS JOIN r"):
+        df = duckdb_session.sql(f"SELECT r.a AS r, q.a AS q FROM {sources}")
+        assert rows(duckdb_session, df) == [(2, 1)]
+
+    # The same reader twice still needs the file only once
+    read().createOrReplaceTempView("again")
+    df = duckdb_session.sql("SELECT r.a AS r, again.a AS again FROM r CROSS JOIN again")
+    assert rows(duckdb_session, df) == [(2, 2)]
+    assert df.sql(optimize=False).count(path) == 1
+
+
+@pytest.mark.parametrize("cast", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize("value, native, spark", [("1.9", 2, 1), ("-1.9", -2, -1)])
+@pytest.mark.parametrize(
+    "names, other_names",
+    [
+        (("src", "dep"), ("src", "dep")),
+        (("a", "b"), ("a", "b")),  # These are also the names of the columns
+        (("src", "dep"), ("other_src", "other_dep")),
+    ],
+)
+def test_queries_with_the_same_cte_names(
+    duckdb_session: DuckDBSession, cast, value, native, spark, names, other_names
+):
+    def query(src, dep):
+        return (
+            f"WITH {src} AS (SELECT {cast}({value} AS INT) AS a),"
+            f" {dep} AS (SELECT {src}.a * 10 AS a FROM {src})"
+            f" SELECT {src}.a, {dep}.a AS b FROM {src} CROSS JOIN {dep}"
+        )
+
+    n = duckdb_session.sql(query(*names), dialect="duckdb")
+    s = duckdb_session.sql(query(*other_names), dialect="spark")
+    n.createOrReplaceTempView("n")
+    s.createOrReplaceTempView("s")
+
+    for sources in ("n CROSS JOIN s", "s CROSS JOIN n"):
+        df = duckdb_session.sql(f"SELECT n.a AS a, n.b AS b, s.a AS c, s.b AS d FROM {sources}")
+        assert rows(duckdb_session, df) == [(native, native * 10, spark, spark * 10)]
+    for union in (n.union(s), s.union(n)):
+        expected = sorted([(native, native * 10), (spark, spark * 10)])
+        assert rows(duckdb_session, union.orderBy("a")) == expected
+
+
+def test_queries_with_a_cte_named_like_their_table(duckdb_session: DuckDBSession):
+    duckdb_session._conn.execute("CREATE TABLE t AS SELECT 1.9::DOUBLE AS a")
+    query = "WITH t AS (SELECT CAST(t.a AS INT) AS a FROM t) SELECT t.a FROM t"
+    n = duckdb_session.sql(query, dialect="duckdb")
+    s = duckdb_session.sql(query)
+    n.createOrReplaceTempView("n")
+    s.createOrReplaceTempView("s")
+
+    for union in (n.union(s), s.union(n)):
+        assert rows(duckdb_session, union.orderBy("a")) == [(1,), (2,)]
+    for sources in ("n, s, t", "t, s, n"):
+        df = duckdb_session.sql(f"SELECT n.a AS n, s.a AS s, t.a AS t FROM {sources}")
+        assert rows(duckdb_session, df) == [(2, 1, 1.9)]
+    # The name of the CTE can still be used
+    assert rows(duckdb_session, s.where("t.a = 1").select("t.a")) == [(1,)]
+
+
+def test_hint_with_the_name_of_a_cte(duckdb_session: DuckDBSession):
+    duckdb_session._conn.execute("CREATE TABLE t AS SELECT 1 AS a")
+    query = (
+        "WITH c AS (SELECT t.a FROM t) SELECT /*+ BROADCAST(c) */ c.a FROM t JOIN c ON c.a = t.a"
+    )
+    sql = duckdb_session.sql(query).sql(dialect="spark")
+    assert "BROADCAST(`t_2`)" in sql and "JOIN `t` AS `t_2`" in sql
+
+
+def test_pivot_of_a_cte(duckdb_session: DuckDBSession):
+    select = "SELECT 'a' AS k, CAST(1.9 AS INT) AS x"
+    duckdb_session.sql(select).createOrReplaceTempView("v")
+    for query in (f"WITH c AS ({select}) SELECT * FROM c", "SELECT * FROM v"):
+        df = duckdb_session.sql(f"{query} PIVOT (SUM(x) FOR k IN ('a'))")
+        assert rows(duckdb_session, df) == [(1,)]
+
+
+def test_union_of_queries_with_a_field_named_like_a_cte(duckdb_session: DuckDBSession):
+    query = "WITH a AS (SELECT {} AS s) SELECT a.s.a FROM a"
+    n = duckdb_session.sql(query.format("{'a': CAST(1.9 AS INT)}"), dialect="duckdb")
+    s = duckdb_session.sql(query.format("STRUCT(CAST(1.9 AS INT) AS a)"))
+
+    for union in (n.union(s), s.union(n)):
+        assert rows(duckdb_session, union.orderBy("a")) == [(1,), (2,)]
+
+
+def test_exported_sql_next_to_its_view(duckdb_session: DuckDBSession):
+    native = duckdb_session.sql("SELECT CAST(1.9 AS INT) AS a", dialect="duckdb")
+    native.createOrReplaceTempView("n")
+    # This has the CTE names of the view, but its cast is one of Spark
+    exported = duckdb_session.table("n").sql(dialect="spark", optimize=False, pretty=False)
+    duckdb_session.sql(exported).createOrReplaceTempView("s")
+    ctes, _, name = exported.rpartition(" SELECT `a` FROM ")
+
+    for query in (
+        "SELECT n.a AS n, s.a AS s FROM n CROSS JOIN s",
+        "SELECT n.a AS n, s.a AS s FROM s CROSS JOIN n",
+        f"{ctes} SELECT n.a AS n, s.a AS s FROM n CROSS JOIN {name} AS s",
+        f"{ctes} SELECT n.a AS n, s.a AS s FROM {name} AS s CROSS JOIN n",
+    ):
+        assert rows(duckdb_session, duckdb_session.sql(query)) == [(2, 1)]
+
+
+def test_query_with_the_cte_names_of_a_view(duckdb_session: DuckDBSession):
+    query = "WITH src AS (SELECT CAST(1.9 AS INT) AS a) SELECT src.a FROM src"
+    duckdb_session.sql(query, dialect="duckdb").createOrReplaceTempView("n")
+    duckdb_session.sql(query.replace("1.9", "7.9")).createOrReplaceTempView("s")
+
+    df = duckdb_session.sql(
+        "WITH src AS (SELECT CAST(1.9 AS INT) AS a), own AS (SELECT src.a + n.a AS a FROM src, n)"
+        " SELECT n.a AS n, s.a AS s, src.a AS src, own.a FROM n, s, src, own"
+    )
+
+    assert rows(duckdb_session, df) == [(2, 7, 1, 3)]
+    # The names of the query itself can still be used
+    assert rows(duckdb_session, df.select("own.a")) == [(3,)]
+
+
+@pytest.mark.parametrize(
+    "view_dialect, dialect, view, own", [("spark", "duckdb", 1, 2), ("duckdb", "spark", 2, 1)]
+)
+def test_query_with_a_cte_named_like_a_view(
+    duckdb_session: DuckDBSession, view_dialect, dialect, view, own
+):
+    query = "SELECT CAST(1.9 AS INT) AS a"
+    duckdb_session.sql(query, dialect=view_dialect).createOrReplaceTempView("src")
+
+    # A CTE hides the view from what comes after it, but not from itself or the CTEs before it
+    df = duckdb_session.sql(
+        f"WITH dep AS (SELECT src.a FROM src), src AS ({query})"
+        " SELECT dep.a AS dep, src.a AS src FROM dep CROSS JOIN src",
+        dialect=dialect,
+    )
+    same_name = duckdb_session.sql(
+        "WITH src AS (SELECT src.a + 10 AS a FROM src) SELECT a FROM src"
+    )
+
+    assert rows(duckdb_session, df) == [(view, own)]
+    assert rows(duckdb_session, same_name) == [(view + 10,)]
+
+    # The table that an INSERT writes to is neither of them
+    duckdb_session._conn.execute("CREATE TABLE src (a INT)")
+    insert = f"WITH src AS ({query}) INSERT INTO src SELECT src.a FROM src"
+    duckdb_session.sql(insert, dialect=dialect).collect()
+    assert duckdb_session._conn.execute("SELECT a FROM src").fetchall() == [(own,)]
+
+
+@pytest.mark.parametrize("with_", ["WITH", "WITH RECURSIVE"])
+def test_queries_that_read_a_replaced_view(duckdb_session: DuckDBSession, with_):
+    for name, dialect in (("n", "duckdb"), ("s", "spark")):
+        view = duckdb_session.sql("SELECT CAST(1.9 AS INT) AS a", dialect=dialect)
+        view.createOrReplaceTempView("v")
+        query = duckdb_session.sql(f"{with_} src AS (SELECT v.a FROM v) SELECT src.a FROM src")
+        query.createOrReplaceTempView(name)
+
+    for sources in ("n CROSS JOIN s", "s CROSS JOIN n"):
+        df = duckdb_session.sql(f"SELECT n.a AS n, s.a AS s FROM {sources}")
+        assert rows(duckdb_session, df) == [(2, 1)]
+
+
+def test_views_share_equal_ctes(duckdb_session: DuckDBSession):
+    query = "WITH src AS (SELECT CAST(1.9 AS INT) AS a) SELECT src.a FROM src"
+    duckdb_session.sql(query).createOrReplaceTempView("v")
+    duckdb_session.sql(query + " WHERE src.a = 1").createOrReplaceTempView("w")
+    duckdb_session.sql(query, dialect="duckdb").createOrReplaceTempView("n")
+
+    same = duckdb_session.sql("SELECT v.a AS v, w.a AS w FROM v CROSS JOIN w")
+    own = duckdb_session.sql(query.replace("src.a FROM src", "src.a, v.a AS b FROM src, v"))
+    other = duckdb_session.sql("SELECT v.a AS v, n.a AS n, w.a AS w FROM v, n, w")
+
+    for df in (same, own):
+        assert rows(duckdb_session, df) == [(1, 1)]
+        assert df.sql(optimize=False).count("1.9") == 1
+    assert rows(duckdb_session, other) == [(1, 2, 1)]
+    assert other.sql(optimize=False).count("1.9") == 2
+
+
+def test_optimizer_keeps_casts_apart(duckdb_session: DuckDBSession):
+    duckdb_session.createDataFrame([(1.9,)], "a double").createOrReplaceTempView("t")
+    query = "SELECT t.a, CAST(t.a AS INT) AS n FROM t"
+    native = duckdb_session.sql(query, dialect="duckdb")
+    native.createOrReplaceTempView("v")
+
+    # SQLGlot turns equal subqueries into one, and drops a condition that follows from another one
+    subquery = duckdb_session.sql(f"SELECT v.n, s.n AS s FROM v CROSS JOIN ({query}) AS s")
+    spark = F.col("a").cast("int")
+    condition = native.where((F.col("n") == 2) & ((spark == 2) | (F.col("a") > 5)))
+
+    assert rows(duckdb_session, subquery) == [(2, 1)]
+    assert rows(duckdb_session, condition) == []

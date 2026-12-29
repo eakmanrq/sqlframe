@@ -108,7 +108,7 @@ def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp
         if type(cast) not in (exp.Cast, exp.TryCast) or not cast.args.get("truncates", by_default):
             continue
         target, depth = _unwrap(cast.to)
-        if target.this not in _WHOLE_NUMBERS or cast.args.get("applies_schema"):
+        if target.this not in _WHOLE_NUMBERS:
             continue
         source = types.get(cast.this)
         if source == (_Kind.NULL, 0):

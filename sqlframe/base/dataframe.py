@@ -414,7 +414,16 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     def sparkSession(self) -> SESSION:
         return self.session
 
-    def _replace_cte_names_with_hashes(self, expression: exp.Select):
+    def _replace_cte_names_with_hashes(
+        self, expression: exp.Expr, views: t.Optional[t.Dict[str, exp.Identifier]] = None
+    ):
+        """
+        Name CTEs after their content.
+
+        For SQL that is being imported, `views` has the name of the CTE to read each temporary view
+        from. The CTEs of such SQL keep their own name as `own_name`.
+        """
+
         def hash_cte(cte: exp.CTE) -> str:
             columns = cte.args["alias"].args.get("columns") or []
             if columns:
@@ -429,11 +438,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             return self._create_hash_from_expression(cte.this)
 
         def rename(
-            node: exp.Expression,
+            node: exp.Expr,
             visible_ctes: t.Dict[str, exp.Identifier],
             qualifiers: t.Dict[str, t.Optional[exp.Identifier]],
         ) -> None:
-            if isinstance(node, exp.Query):
+            if isinstance(node, (exp.Query, exp.DDL)):
                 visible_ctes = visible_ctes.copy()
                 with_expression = node.args.get("with_")
                 if with_expression:
@@ -443,7 +452,17 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         old_name = cte.alias_or_name
                         if not with_expression.args.get("recursive"):
                             rename(cte.this, visible_ctes, qualifiers)
-                        cte_hash = hash_cte(cte)
+                        if views is None:
+                            cte_hash = hash_cte(cte)
+                        else:
+                            cte.set("own_name", old_name)
+                            content = [cte.copy()]
+                            if with_expression.args.get("recursive"):
+                                # It still has the old names, so add what they stand for
+                                content += [name.copy() for name in visible_ctes.values()]
+                            cte_hash = self._create_hash_from_expression(
+                                exp.Tuple(expressions=content)
+                            )
                         hashed_name = seen_hashes.get(cte_hash)
                         if hashed_name is None:
                             old_identifier = cte.args["alias"].this
@@ -476,16 +495,22 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                             qualifiers[table.alias] = None
 
                 for key, child in node.args.items():
-                    if key != "with_":
+                    # An INSERT or CREATE writes to the table in `this`
+                    if key != "with_" and not (key == "this" and isinstance(node, exp.DDL)):
                         for item in child if isinstance(child, list) else [child]:
                             if isinstance(item, exp.Expression):
                                 rename(item, visible_ctes, qualifiers)
                 return
 
             if isinstance(node, exp.Table) and not node.db and not node.catalog:
-                hashed_name = visible_ctes.get(node.name)
+                # Hints have the aliases of tables
+                is_alias = views is not None and isinstance(node.parent, exp.JoinHint)
+                hashed_name = (qualifiers if is_alias else visible_ctes).get(node.name)
                 if hashed_name is not None:
                     node.set("this", hashed_name.copy())
+                    if views is not None and node.args.get("pivots"):
+                        # SQLGlot 30.2 looks up the CTE of a pivoted table by the alias
+                        node.set("alias", None)
             elif isinstance(node, exp.Column) and node.table:
                 hashed_name = qualifiers.get(node.table)
                 if hashed_name is not None:
@@ -494,7 +519,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             for child in node.iter_expressions():
                 rename(child, visible_ctes, qualifiers)
 
-        rename(expression, {}, {})
+        rename(expression, views or {}, {})
 
         return expression
 
