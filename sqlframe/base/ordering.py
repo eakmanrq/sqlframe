@@ -167,10 +167,9 @@ class OrderResolver(t.Generic[DF]):
             # PostgreSQL can only sort by the columns themselves after DISTINCT
             needs_change |= self.is_distinct and isinstance(self.engine, Postgres)
             operands.extend(self._find_operands(key))
-        if self.is_distinct and not all(operand.output for operand in operands):
-            # The distinct rows don't have this column, so this leaves the error to the engine
-            return self.df, self.df._ensure_and_normalize_cols(cols)
-        needs_change |= any(operand.is_misread for operand in operands)
+        needs_change |= any(
+            operand.is_misread or (self.is_distinct and not operand.output) for operand in operands
+        )
         if not needs_change:
             return self.df, self.df._ensure_and_normalize_cols(cols)
 
@@ -207,10 +206,6 @@ class OrderResolver(t.Generic[DF]):
         ]
         if not columns:
             return
-        queries = [self.df.expression, *(cte.this.unnest() for cte in self.df.expression.ctes)]
-        if any(isinstance(x, exp.Select) and x.args.get("distinct") for x in queries):
-            # This can't follow a column through DISTINCT, so its name has to be enough
-            return
         lineage = Lineage(self.df.expression, self.df.session.input_dialect)
         for column in columns:
             earlier_column = self._find_earlier_column(column, lineage)
@@ -244,7 +239,8 @@ class OrderResolver(t.Generic[DF]):
         named = named.find(exp.Column) or named
         named_id = lineage.query.get_input_id(named)
         is_same = earlier_id == named_id and not is_inner_reader
-        if not earlier_id or is_same:
+        # After DISTINCT, only the projection has the column
+        if not earlier_id or (is_same and not self.is_distinct):
             return None
         if lineage.get_unclear_ids(named, named_id) - set(get_query_ids(earlier_id)):
             # It can be the same column
@@ -253,7 +249,7 @@ class OrderResolver(t.Generic[DF]):
         is_grouped = lineage.query.is_grouped()
         output = None if is_inner_reader else lineage.query.find_output(earlier_id, name.name)
         earlier_column: t.Optional[exp.Expr] = None
-        if output and (is_grouped or earlier_id[0] == lineage.query.id):
+        if output and (self.is_distinct or is_grouped or earlier_id[0] == lineage.query.id):
             earlier_column = exp.column(output.name.copy(), table=self.df.branch_id)
             earlier_column.meta["join_on_uuid"] = self.df.join_on_uuid
         elif not is_grouped or column.find_ancestor(exp.AggFunc):
