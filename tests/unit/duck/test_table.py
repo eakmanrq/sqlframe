@@ -264,7 +264,6 @@ def test_update_stores_lookup(session, table, value, text, text_before):
     assert stored(session, table) == [(1, expected), (2, "0"), (3, "0")]
 
 
-@pytest.mark.skipif(not HAS_MERGE, reason="MERGE needs DuckDB 1.4")
 @pytest.mark.parametrize(
     "table, value, text, text_before",
     [
@@ -274,6 +273,8 @@ def test_update_stores_lookup(session, table, value, text, text_before):
     ],
 )
 def test_merge_stores_lookup(session, table, value, text, text_before):
+    if not HAS_MERGE:
+        pytest.skip("MERGE needs DuckDB 1.4")
     session._conn.execute("CREATE TABLE target AS SELECT unnest([1, 2]) AS id, '0' AS x")
     target, source = session.table("target"), session.table("orders2")
     if table == "Orders":
