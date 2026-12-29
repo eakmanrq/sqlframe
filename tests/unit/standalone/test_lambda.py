@@ -65,6 +65,10 @@ def test_parameter_does_not_change_automatic_names():
     assert expression.column_expression.sql(dialect="spark") == expected
 
 
+def _filtered(name):
+    return SF.map_filter(name, lambda k, v: k > "a")
+
+
 # The columns `maps` and `map` have maps with whole numbers as keys. `arrays` has arrays.
 INDEXES = {
     "transform": (lambda: SF.transform("maps", lambda v: v[1]), '"v" -> "v"[1]'),
@@ -98,19 +102,135 @@ INDEXES = {
         lambda: SF.aggregate("maps", SF.array(SF.lit(0)), lambda v, w: v, lambda v: v[1]),
         '"v" -> "v"[2]',
     ),
+    "map_of_arrays_first": (
+        lambda: SF.map_zip_with(_filtered("map_arrays"), "map_arrays", lambda k, v, w: v[1]),
+        '-> "v"[2]',
+    ),
+    "map_of_arrays_second": (
+        lambda: SF.map_zip_with("map_arrays", _filtered("map_arrays"), lambda k, v, w: w[1]),
+        '-> "w"[2]',
+    ),
+    "map_of_maps_first": (
+        lambda: SF.map_zip_with(_filtered("map"), "map", lambda k, v, w: v[1]),
+        '-> "v"[1]',
+    ),
+    "map_of_maps_second": (
+        lambda: SF.map_zip_with("map", _filtered("map"), lambda k, v, w: w[1]),
+        '-> "w"[1]',
+    ),
+    "unknown_map_of_arrays": (
+        lambda: SF.map_zip_with(SF.expr("udf(map_arrays)"), "map", lambda k, v, w: v[1]),
+        '-> "v"[2]',
+    ),
+    "map_after_unknown_map": (
+        lambda: SF.map_zip_with(SF.expr("udf(map)"), "map", lambda k, v, w: w[1]),
+        '-> "w"[1]',
+    ),
+    # Trino can also look up a field by its position.
+    "field": (lambda: SF.transform("structs", lambda v: v[0]), '"v" -> "v"[1]'),
+    "field_of_first": (
+        lambda: SF.coalesce("structs", SF.filter("structs", lambda v: v == v))[0][1],
+        '[1][2] AS "r"',
+    ),
+    # Lookups in the result
+    "transform_result": (lambda: SF.transform("maps", lambda v: v)[0][1], '[1][1] AS "r"'),
+    "filter_result": (lambda: SF.filter("maps", lambda v: v == v)[0][1], '[1][1] AS "r"'),
+    "zip_with_result": (lambda: SF.zip_with("maps", "maps", lambda v, w: w)[0][1], '[1][1] AS "r"'),
+    "map_filter_result": (lambda: _filtered("map")["b"][1], "['b'][1] AS"),
+    "transform_keys_result": (
+        lambda: SF.transform_keys("map", lambda k, v: SF.length(k))[1],
+        ')[1] AS "r"',
+    ),
+    "transform_values_result": (
+        lambda: SF.transform_values("map", lambda k, v: v)["b"][1],
+        "['b'][1] AS",
+    ),
+    "map_zip_with_result": (
+        lambda: SF.map_zip_with("map_arrays", "map", lambda k, v, w: w)["b"][1],
+        "['b'][1] AS",
+    ),
+    "aggregate_result": (
+        lambda: SF.aggregate("maps", SF.col("maps")[0], lambda v, w: w, lambda v: v)[1],
+        ')[1] AS "r"',
+    ),
+    "aggregate_finish_result": (
+        lambda: SF.aggregate("x", SF.lit(0), lambda v, w: v, lambda v: SF.create_map(v, v))[1],
+        ')[1] AS "r"',
+    ),
+    "aggregate_array_result": (
+        lambda: SF.aggregate("arrays", SF.col("arrays")[0], lambda v, w: w, lambda v: v)[1],
+        ')[2] AS "r"',
+    ),
+    "concat_result": (lambda: SF.concat("maps", "maps")[0][1], '[1][1] AS "r"'),
+    "concat_operator_result": (lambda: SF.expr("maps || udf(maps)")[0][1], '[1][1] AS "r"'),
+    # The first array doesn't say that its elements are texts. They can be arrays too.
+    "unknown_concat_result": (
+        lambda: SF.expr("coalesce(array(udf(x) || udf(x)), filter(arrays, v -> v = v))")[0][1],
+        '[1][2] AS "r"',
+    ),
+    "reverse_result": (lambda: SF.reverse("maps")[0][1], '[1][1] AS "r"'),
+    "filtered_concat_result": (
+        lambda: SF.filter(SF.concat("arrays", "arrays"), lambda v: v == v)[1][1],
+        '[2][2] AS "r"',
+    ),
+    "map_concat_result": (lambda: SF.map_concat("map", "map")["b"][1], "['b'][1] AS"),
+    "empty_map_concat_result": (lambda: SF.expr("map_concat()")[1], 'MAP_CONCAT()[1] AS "r"'),
+    "map_from_arrays_result": (
+        lambda: SF.map_from_arrays("texts", "maps")["b"][1],
+        "['b'][1] AS",
+    ),
 }
+# SQLGlot has no type for these functions, or only in newer versions.
+ARRAYS_OF_MAPS = {
+    "array_append": lambda: SF.array_append("maps", SF.col("maps")[0]),
+    "array_compact": lambda: SF.array_compact("maps"),
+    "array_prepend": lambda: SF.array_prepend("maps", SF.col("maps")[0]),
+    "array_sort": lambda: SF.array_sort("maps"),
+    "first": lambda: SF.first("maps"),
+    "first_ignorenulls": lambda: SF.first("maps", ignorenulls=True),
+    "first_value": lambda: SF.first_value("maps"),
+    "flatten": lambda: SF.flatten(SF.array("maps", "maps")),
+    "lag": lambda: SF.lag("maps"),
+    "last": lambda: SF.last("maps"),
+    "lead": lambda: SF.lead("maps"),
+    "map_values": lambda: SF.map_values("map"),
+    "max_by": lambda: SF.max_by("maps", "x"),
+    "max_by_count": lambda: SF.expr("max_by(maps[0], x, 2)"),
+    "min_by": lambda: SF.min_by("maps", "x"),
+    "mode": lambda: SF.mode("maps"),
+    "nth_value": lambda: SF.nth_value("maps", 1),
+    "nvl2": lambda: SF.nvl2("x", SF.lit(None), "maps"),
+    "shuffle": lambda: SF.shuffle("maps"),
+}
+
+
+def _typed_table(session: StandaloneSession):
+    map_type = "MAP<BIGINT, STRING>"
+    columns = {"map": f"MAP<STRING, {map_type}>", "maps": f"ARRAY<{map_type}>", "x": "BIGINT"}
+    columns.update({"arrays": "ARRAY<ARRAY<BIGINT>>", "map_arrays": "MAP<STRING, ARRAY<BIGINT>>"})
+    columns.update({"structs": "ARRAY<STRUCT<f: BIGINT, g: STRING>>", "texts": "ARRAY<STRING>"})
+    session.catalog.add_table("t", columns)
+    return session.table("t")
 
 
 @pytest.mark.parametrize("optimize", [True, False])
 @pytest.mark.parametrize("build, expected", INDEXES.values(), ids=INDEXES)
 def test_index_of_parameter(standalone_session: StandaloneSession, build, expected, optimize):
-    map_type = "MAP<BIGINT, STRING>"
-    columns = {"map": f"MAP<STRING, {map_type}>", "maps": f"ARRAY<{map_type}>"}
-    columns.update({"arrays": "ARRAY<ARRAY<BIGINT>>", "x": "BIGINT"})
-    standalone_session.catalog.add_table("t", columns)
-    df = standalone_session.table("t").select(build().alias("r"))
+    df = _typed_table(standalone_session).select(build().alias("r"))
 
     assert expected in df.sql(dialect="trino", optimize=optimize, pretty=False)
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+@pytest.mark.parametrize("build", ARRAYS_OF_MAPS.values(), ids=ARRAYS_OF_MAPS)
+def test_index_after_function(standalone_session: StandaloneSession, build, optimize):
+    df = _typed_table(standalone_session).select(
+        build()[0][1].alias("direct"), SF.transform(build(), lambda x: x[1]).alias("in_lambda")
+    )
+    sql = df.sql(dialect="trino", optimize=optimize, pretty=False)
+
+    assert '[1][1] AS "direct"' in sql
+    assert '"x" -> "x"[1]' in sql
 
 
 def test_index_of_parameter_in_column_sql():
@@ -118,3 +238,6 @@ def test_index_of_parameter_in_column_sql():
 
     assert "v -> v[1]" in SF.transform(maps, lambda v: v[1]).sql(dialect="trino")
     assert "v -> v[2]" in SF.transform(SF.array(maps), lambda v: v[1]).sql(dialect="trino")
+
+    filtered = SF.filter(SF.concat(maps, maps), lambda v: v == v)
+    assert filtered[1][1].sql(dialect="trino").endswith(")[2][1]")

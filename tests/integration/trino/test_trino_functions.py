@@ -8,6 +8,7 @@ from sqlframe.base.types import Row
 from sqlframe.trino import Window
 from sqlframe.trino import functions as F
 from tests.integration.trino.test_trino_live import trino_session as trino_session
+from tests.lambda_cases import QUERIES, assert_rows
 
 pytestmark = pytest.mark.trino
 
@@ -342,3 +343,12 @@ def test_compound_sort_outputs_remain_selectable(trino_session, name):
     aggregates = frame.agg(sort(F.collect_list("a")), sort(F.collect_list("b")))
     assert aggregates.collect()[0].asDict() == {f"{name}__a__": [3], f"{name}__b__": [1]}
     assert aggregates.select(f"{name}__b__").collect()[0][0] == [1]
+
+
+@pytest.mark.parametrize(
+    "name", ["where_on_position", "map_key_in_next_select", "index_in_map_functions"]
+)
+def test_index_next_to_lambda(trino_session, name):
+    session, _ = trino_session
+    build, expected = QUERIES[name]
+    assert_rows(session, build(session, F), expected)

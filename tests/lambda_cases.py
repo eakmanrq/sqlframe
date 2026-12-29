@@ -60,7 +60,7 @@ def words(F):
     return F.create_map(F.lit(1), F.lit("uno"), F.lit(2), F.lit("dos"))
 
 
-# Every parameter below is also a column of both sources.
+# The parameters x, y, k, v and v2 are also columns of both sources.
 FUNCTIONS: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "transform": (lambda F: F.transform("a", lambda x: x + 1), [2, 3]),
     "filter": (lambda F: F.filter("a", lambda x: x > 1), [2]),
@@ -159,6 +159,97 @@ FUNCTIONS: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         ),
         {1: "unouno"},
     ),
+    "map_key_of_new_map": (
+        lambda F: F.transform("a", lambda x: F.create_map(F.lit(1), x, F.lit(2), F.lit(0))[1]),
+        [1, 2],
+    ),
+    "map_key_after_array_compact": (
+        lambda F: F.transform(F.array_compact(F.array(words(F))), lambda x: x[1]),
+        ["uno"],
+    ),
+    "map_key_after_nvl2": (
+        lambda F: F.transform(F.nvl2("x", F.array(words(F)), F.array(words(F))), lambda x: x[1]),
+        ["uno"],
+    ),
+    "map_key_after_slice": (
+        lambda F: F.transform(F.slice(F.array(words(F), words(F)), 1, 2), lambda x: x[1]),
+        ["uno", "uno"],
+    ),
+    "map_key_in_struct_field": (
+        lambda F: F.transform(F.array(F.struct(words(F).alias("f"))), lambda x: x["f"][1]),
+        ["uno"],
+    ),
+    "map_key_after_struct_field": (
+        lambda F: F.transform(F.struct(F.array(words(F)).alias("f"))["f"], lambda x: x[1]),
+        ["uno"],
+    ),
+    # A position or a key in the result. Spark concatenates arrays with the function for text.
+    "position_in_filtered_concat": (
+        lambda F: F.filter(F.concat("a", "b"), lambda x: x > 1)[1],
+        6,
+    ),
+    "position_in_filtered_concat_without_clash": (
+        lambda F: F.filter(F.concat("a", "b"), lambda e: e > 1).getItem(1),
+        6,
+    ),
+    "position_in_filtered_concat_expr": (
+        # Looking up F.filter skips the engines that don't have it.
+        lambda F: F.filter and F.expr("filter(concat(a, b), x -> x > 1)[1]"),
+        6,
+    ),
+    "position_in_transformed_concat": (
+        lambda F: F.transform(F.array("a", "b"), lambda x: F.concat(x, F.col("b")))[0][1],
+        2,
+    ),
+    "position_in_each_transformed_concat": (
+        lambda F: F.transform(
+            F.transform(F.array("a", "b"), lambda x: F.concat(x, F.col("b"))), lambda x: x[0]
+        ),
+        [1, 6],
+    ),
+    # SQLGlot has no type for the result of sort_array.
+    "position_in_untyped_concat": (
+        lambda F: F.transform(
+            F.transform(F.array("a", "b"), lambda x: F.concat(F.sort_array(x), F.sort_array(x))),
+            lambda x: F.when(F.size(x) > 0, x)[0],
+        ),
+        [1, 5],
+    ),
+    "position_in_untyped_concat_without_clash": (
+        lambda F: F.transform(
+            F.transform(F.array("a", "b"), lambda e: F.concat(F.sort_array(e), F.sort_array(e))),
+            lambda e: F.coalesce(e, e)[0],
+        ),
+        [1, 5],
+    ),
+    # Next to the result of a lambda function, the type of the other array counts.
+    "position_in_untyped_concat_or_filtered": (
+        lambda F: F.coalesce(
+            F.array(F.concat(F.sort_array("a"), F.sort_array("b"))),
+            F.filter(F.array("a", "b"), lambda e: F.size(e) > 0),
+        )[0][1],
+        2,
+    ),
+    "map_key_in_filtered_concat": (
+        lambda F: F.filter(
+            F.concat(F.array(words(F)), F.array(words(F))), lambda x: x[1].isNotNull()
+        )[1][2],
+        "dos",
+    ),
+    "map_key_in_filtered_concat_without_clash": (
+        lambda F: F.filter(
+            F.concat(F.array(words(F)), F.array(words(F))), lambda e: e[1].isNotNull()
+        )[1][2],
+        "dos",
+    ),
+    "map_key_in_aggregate": (
+        lambda F: F.aggregate(F.array(words(F), words(F)), words(F), lambda x, y: y)[1],
+        "uno",
+    ),
+    "map_key_in_reduce_without_clash": (
+        lambda F: F.reduce(F.array(words(F), words(F)), words(F), lambda e, f: f)[1],
+        "uno",
+    ),
 }
 
 # BigQuery and Snowflake ignore the comparator.
@@ -255,6 +346,60 @@ def _struct_field(session, F):
     )
 
 
+def _where_on_position(session, F):
+    first = F.filter(F.concat("a", "b"), lambda x: x > 1)[0]
+    return table(session).where(first == 2).select("id")
+
+
+def _position_in_sql_query(session, F):
+    assert F.filter  # Skips the engines that don't have it.
+    table(session).createOrReplaceTempView("position_in_sql_query")
+    return session.sql("SELECT filter(concat(a, b), x -> x > 1)[1] AS r FROM position_in_sql_query")
+
+
+def _position_in_filtered_percentiles(session, F):
+    df = session.createDataFrame([(3,), (4,)], ["x"])
+    return df.select(F.filter(F.percentile("x", [0.0, 1.0]), lambda x: x > 3)[0].alias("r"))
+
+
+def _position_in_percentiles_or_transformed(session, F):
+    df = session.createDataFrame([(3,), (4,)], ["x"])
+    percentiles = F.array(F.percentile("x", [0.0, 1.0]))
+    lists = F.transform(F.array(F.collect_list("x")), lambda e: e)
+    return df.select(F.coalesce(percentiles, lists)[0][1].alias("r"))
+
+
+def _map_key_after_aggregates(session, F):
+    df = table(session).withColumn("maps", F.array(words(F)))
+    chosen = [F.first("maps"), F.last("maps"), F.mode("maps")]
+    chosen += [F.max_by("maps", "x"), F.min_by("maps", "x")]
+    keys = [F.transform(maps, lambda x: x[1]).alias(f"r{n}") for n, maps in enumerate(chosen)]
+    return df.groupBy("id").agg(*keys, F.first("maps")[0][1].alias("s"))
+
+
+def _map_key_in_next_select(session, F):
+    maps = F.concat(F.array(words(F)), F.array(words(F)))
+    df = table(session).select(F.filter(maps, lambda x: x.isNotNull()).alias("maps"))
+    return df.select(F.col("maps")[0][1].alias("r"))
+
+
+def _index_in_map_functions(session, F):
+    lists = F.create_map(F.lit("a"), F.array(F.lit(3), F.lit(4)))
+    maps = F.create_map(F.lit("a"), words(F))
+    same_lists = F.map_filter(lists, lambda k, v: v[1] > 3)
+    same_maps = F.map_filter(maps, lambda k, v: v[1] == "uno")
+    results = [
+        F.map_zip_with(same_lists, lists, lambda k, v, v2: v[1])["a"],
+        F.map_zip_with(lists, same_lists, lambda k, v, v2: v[0] + v2[0])["a"],
+        F.map_zip_with(same_maps, maps, lambda k, v, v2: v[1])["a"],
+        F.map_zip_with(maps, same_maps, lambda k, v, v2: v2[2])["a"],
+        F.transform_values(same_maps, lambda k, v: v)["a"][1],
+        F.transform(F.map_values(same_maps), lambda v: v[2])[0],
+        F.aggregate(F.array(words(F)), words(F), lambda v, v2: v2, lambda v: v)[1],
+    ]
+    return table(session).select(*(result.alias(f"r{n}") for n, result in enumerate(results)))
+
+
 QUERIES: t.Dict[str, t.Tuple[t.Callable, t.List[t.Tuple]]] = {
     "nested_helper": (_nested_helper, [([[201, 202], [103]],)]),
     "index_of_parameter": (_index_of_parameter, [([1, 3],)]),
@@ -270,6 +415,16 @@ QUERIES: t.Dict[str, t.Tuple[t.Callable, t.List[t.Tuple]]] = {
     ),
     "reserved_name": (_reserved_name, [([2, 3], [11, 12])]),
     "struct_field": (_struct_field, [([102],)]),
+    "where_on_position": (_where_on_position, [(1,)]),
+    "position_in_sql_query": (_position_in_sql_query, [(6,)]),
+    "position_in_filtered_percentiles": (_position_in_filtered_percentiles, [(4.0,)]),
+    "position_in_percentiles_or_transformed": (_position_in_percentiles_or_transformed, [(4.0,)]),
+    "map_key_after_aggregates": (_map_key_after_aggregates, [(1, *[["uno"]] * 5, "uno")]),
+    "map_key_in_next_select": (_map_key_in_next_select, [("uno",)]),
+    "index_in_map_functions": (
+        _index_in_map_functions,
+        [(4, 6, "uno", "dos", "uno", "dos", "uno")],
+    ),
 }
 
 

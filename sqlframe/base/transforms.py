@@ -6,7 +6,7 @@ import typing as t
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
-from sqlglot.helper import seq_get
+from sqlglot.helper import ensure_list, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 
 
@@ -138,12 +138,80 @@ def _align_struct_fields(
     ]
 
 
+# Functions that return their first argument, one of its rows or an array with its elements.
+# SQLGlot has no type for them, or only in newer versions.
+FUNCTIONS_TYPED_BY_FIRST_ARGUMENT = (
+    exp.ArgMax,
+    exp.ArgMin,
+    exp.ArrayAppend,
+    exp.ArrayCompact,
+    exp.ArrayFilter,
+    exp.ArrayPrepend,
+    exp.ArraySort,
+    exp.First,
+    exp.FirstValue,
+    exp.IgnoreNulls,
+    exp.Lag,
+    exp.Last,
+    exp.Lead,
+    exp.Mode,
+    exp.NthValue,
+    exp.Reverse,
+)
+
+
+def _infer_type(dtype: t.Optional[exp.Expr]) -> exp.DataType:
+    """
+    Copy a type for an expression that SQLGlot has no rule for, such as a lambda's parameter.
+
+    The copy is marked, because `_annotate_bracket` counts positions in it as in an unknown type.
+    """
+    if not isinstance(dtype, exp.DataType):
+        return exp.DataType(this=exp.DataType.Type.UNKNOWN)
+    dtype = dtype.copy()
+    for part in dtype.find_all(exp.DataType):
+        part.meta["inferred"] = True
+    return dtype
+
+
+def _infer_container_type(
+    container: exp.DataType.Type, *contents: t.Optional[exp.Expr]
+) -> exp.DataType:
+    return exp.DataType(
+        this=container, expressions=[_infer_type(dtype) for dtype in contents], nested=True
+    )
+
+
+def _is_inferred(dtype: t.Optional[exp.Expr]) -> bool:
+    return isinstance(dtype, exp.DataType) and "inferred" in dtype.meta
+
+
 class ContainerTypeAnnotator(TypeAnnotator):
     def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
         super().__init__(*args, **kwargs)
         self._base_anonymous_spec = self.expression_metadata.get(exp.Anonymous)
         self._base_array_spec = self.expression_metadata.get(exp.Array)
+        self._base_metadata = self.expression_metadata
         self.expression_metadata = {
+            # SQLGlot's own rules for these take precedence.
+            **{
+                function: {
+                    "annotator": lambda annotator, expression: annotator._infer_by_args(
+                        expression, "this"
+                    )
+                }
+                for function in FUNCTIONS_TYPED_BY_FIRST_ARGUMENT
+            },
+            exp.Flatten: {
+                "annotator": lambda annotator, expression: annotator._set_type(
+                    expression, _infer_type(annotator._get_content_types(expression)[0])
+                )
+            },
+            exp.Nvl2: {
+                "annotator": lambda annotator, expression: annotator._infer_by_args(
+                    expression, "true", "false"
+                )
+            },
             **self.expression_metadata,
             exp.Anonymous: {
                 "annotator": lambda annotator, expression: annotator._annotate_anonymous(expression)
@@ -151,27 +219,44 @@ class ContainerTypeAnnotator(TypeAnnotator):
             exp.Array: {
                 "annotator": lambda annotator, expression: annotator._annotate_array(expression)
             },
-            exp.ArrayFilter: {
-                "annotator": lambda annotator, expression: annotator._annotate_by_args(
-                    expression, "this"
-                )
+            exp.Concat: {
+                "annotator": lambda annotator, expression: annotator._annotate_concat(expression)
             },
             exp.DPipe: {
-                "annotator": lambda annotator, expression: annotator._annotate_dpipe(expression)
+                "annotator": lambda annotator, expression: annotator._annotate_concat(expression)
             },
             exp.Identifier: {
                 "annotator": lambda annotator, expression: annotator._annotate_parameter(expression)
+            },
+            exp.Lambda: {
+                "annotator": lambda annotator, expression: annotator._set_type(
+                    expression, expression.this.type
+                )
             },
             exp.MapFromEntries: {
                 "annotator": lambda annotator, expression: annotator._annotate_map_from_entries(
                     expression
                 )
             },
+            **{
+                percentile: {
+                    "annotator": lambda annotator, expression: annotator._annotate_percentile(
+                        expression
+                    )
+                }
+                for percentile in (exp.ApproxQuantile, exp.PercentileCont, exp.Quantile)
+            },
             exp.Pseudocolumn: {
                 "annotator": lambda annotator, expression: annotator._annotate_parameter(expression)
             },
+            exp.Reduce: {
+                "annotator": lambda annotator, expression: annotator._annotate_reduce(expression)
+            },
             exp.Transform: {
-                "annotator": lambda annotator, expression: annotator._annotate_transform(expression)
+                "annotator": lambda annotator, expression: annotator._set_type(
+                    expression,
+                    _infer_container_type(exp.DataType.Type.ARRAY, expression.expression.type),
+                )
             },
         }
         self._scope: t.Any = None
@@ -193,52 +278,114 @@ class ContainerTypeAnnotator(TypeAnnotator):
         while lambda_:
             names = [variable.name for variable in lambda_.expressions]
             if parameter.name in names and lambda_.parent:
-                types = self._get_parameter_types(lambda_.parent)
-                dtype = seq_get(types, names.index(parameter.name))
-                if isinstance(dtype, exp.DataType):
-                    self._set_type(parameter, dtype.copy())
+                types = self._get_content_types(lambda_.parent)
+                self._set_type(parameter, _infer_type(seq_get(types, names.index(parameter.name))))
                 return
             lambda_ = lambda_.find_ancestor(exp.Lambda)
 
-    def _get_parameter_types(self, function: exp.Expr) -> t.List[t.Optional[exp.Expr]]:
-        """Get the types of the values that a function passes to its lambda."""
+    def _get_content_types(self, function: exp.Expr) -> t.List[t.Optional[exp.Expr]]:
+        """Get the types of the elements, keys and values that a function passes to its lambda."""
         # SQLGlot types a lambda before the other arguments. The method was private before 30.25.
         annotate = getattr(self, "annotate_expression", None) or getattr(
             self, "_annotate_expression"
         )
-        contents: t.List[t.List[exp.Expr]] = []
+        types: t.List[exp.DataType] = []
         for argument in function.iter_expressions():
-            if isinstance(argument, exp.Lambda):
-                continue
-            annotate(argument, self._scope)
-            while isinstance(argument, (exp.Concat, exp.Reverse)):
-                # SQLGlot types these as text, but a lambda only gets the elements of an array.
-                argument = argument.this or argument.expressions[0]
-            contents.append(argument.type.expressions if argument.type else [])
+            if not isinstance(argument, exp.Lambda):
+                annotate(argument, self._scope)
+                types.append(argument.type or exp.DataType(this=exp.DataType.Type.UNKNOWN))
 
-        firsts = [seq_get(content, 0) for content in contents]
+        elements = [
+            seq_get(dtype.expressions, 0) if dtype.is_type(exp.DataType.Type.ARRAY) else None
+            for dtype in types
+        ]
         if isinstance(function, exp.Reduce):
             # The state and an element. DuckDB has no initial value and starts with an element.
             initial = function.args.get("initial")
             if not initial or isinstance(initial, exp.Placeholder):
-                return firsts[:1] * 2
-            return [initial.type, firsts[0]]
+                return elements[:1] * 2
+            return [initial.type, elements[0]]
         if isinstance(function, exp.ArraySort):
-            return firsts * 2
-        if contents and len(contents[0]) == 2:
-            # The key of a map and its value in each of the maps
-            return [firsts[0], *(seq_get(content, 1) for content in contents)]
-        return firsts
+            return elements[:1] * 2
+        maps = [
+            dtype.expressions if dtype.is_type(exp.DataType.Type.MAP) else [] for dtype in types
+        ]
+        if any(maps):
+            # The key, which all maps share, and the value in each of the maps
+            key = next(contents[0] for contents in maps if contents)
+            return [key, *(seq_get(contents, 1) for contents in maps)]
+        return elements
 
-    def _annotate_transform(self, expression: exp.Transform) -> None:
-        function = expression.expression
-        element_type = function.this.type if isinstance(function, exp.Lambda) else None
-        array_type = exp.DataType(
-            this=exp.DataType.Type.ARRAY,
-            expressions=[element_type.copy()] if element_type else [],
-            nested=True,
-        )
-        self._set_type(expression, array_type)
+    def _annotate_concat(self, expression: t.Union[exp.Concat, exp.DPipe]) -> None:
+        """Type a concatenation of arrays as an array. SQLGlot types all of them as text."""
+        operands = expression.expressions or [expression.this, expression.expression]
+        array_types = [arg.type for arg in operands if arg.is_type(exp.DataType.Type.ARRAY)]
+        if array_types:
+            self._set_type(expression, self._merge_data_types(array_types))
+        elif all(_is_placeholder_type(arg.type) for arg in operands):
+            self._set_type(expression, exp.DataType.Type.UNKNOWN)
+        else:
+            self._delegate_spec(self._base_metadata.get(type(expression)), expression)
+
+    def _annotate_map(self, expression: t.Any) -> t.Any:
+        # SQLGlot only knows the keys and values if both come from literal arrays of known types.
+        super()._annotate_map(expression)
+        if not expression.type.expressions:
+            contents = self._get_content_types(expression)
+            self._set_type(expression, _infer_container_type(exp.DataType.Type.MAP, *contents))
+        return expression
+
+    def _annotate_percentile(self, expression: exp.Expression) -> None:
+        """Type the percentiles for an array as an array. SQLGlot types all of them as a number."""
+        percentages = expression.args.get("quantile") or expression.args.get("expression")
+        percentages = percentages or expression.this
+        if percentages.is_type(*exp.DataType.NUMERIC_TYPES):
+            self._delegate_spec(self._base_metadata.get(type(expression)), expression)
+        else:
+            self._set_type(expression, percentages.type)
+
+    def _annotate_reduce(self, expression: exp.Reduce) -> None:
+        """The result is what the finish function returns, or else the state."""
+        finish, merge, initial = map(expression.args.get, ("finish", "merge", "initial"))
+        results = [finish] if finish else [merge, initial]
+        dtype = self._merge_data_types([result.type for result in results if result])
+        self._set_type(expression, _infer_type(dtype))
+
+    def _infer_anonymous_type(self, function: exp.Anonymous) -> t.Optional[exp.DataType]:
+        """Infer the type of a function that SQLFrame writes by name."""
+        # The element of an array, or the key and the value of a map
+        first, second, *_ = [*self._get_content_types(function), None, None]
+        result = function.expressions[-1].type if function.expressions else None
+        contents = {
+            "LIST_SLICE": (exp.DataType.Type.ARRAY, first),
+            "MAP_CONCAT": (exp.DataType.Type.MAP, first, second),
+            "MAP_FILTER": (exp.DataType.Type.MAP, first, second),
+            "MAP_VALUES": (exp.DataType.Type.ARRAY, second),
+            "MAP_ZIP_WITH": (exp.DataType.Type.MAP, first, result),
+            "SHUFFLE": (exp.DataType.Type.ARRAY, first),
+            "TRANSFORM_KEYS": (exp.DataType.Type.MAP, result, second),
+            "TRANSFORM_VALUES": (exp.DataType.Type.MAP, first, result),
+            "ZIP_WITH": (exp.DataType.Type.ARRAY, result),
+        }.get(function.name.upper())
+        return _infer_container_type(*contents) if contents else None
+
+    def _infer_by_args(self, expression: exp.Expression, *args: str) -> None:
+        """Type a function that SQLGlot has no rule for like these arguments."""
+        self._annotate_by_args(expression, *args)
+        dtype = _infer_type(expression.type)
+        if expression.args.get("count"):
+            # max_by and min_by return an array then.
+            dtype = _infer_container_type(exp.DataType.Type.ARRAY, dtype)
+        self._set_type(expression, dtype)
+
+    def _annotate_by_args(self, expression: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        """Mark the type of a function such as coalesce if the type of an argument is inferred."""
+        super()._annotate_by_args(expression, *args, **kwargs)
+        for arg in args:
+            arguments = ensure_list(expression.args.get(arg) if isinstance(arg, str) else arg)
+            if any(_is_inferred(argument.type) for argument in arguments):
+                self._set_type(expression, _infer_type(expression.type))
+        return expression
 
     def _delegate_spec(
         self,
@@ -252,28 +399,6 @@ class ContainerTypeAnnotator(TypeAnnotator):
         else:
             self._set_type(expression, exp.DataType.Type.UNKNOWN)
 
-    def _infer_array_dpipe_type(self, expression: exp.DPipe) -> t.Optional[exp.DataType]:
-        left_type = expression.left.type if expression.left else None
-        right_type = expression.right.type if expression.right else None
-        if (
-            left_type
-            and right_type
-            and left_type.is_type(exp.DataType.Type.ARRAY)
-            and right_type.is_type(exp.DataType.Type.ARRAY)
-        ):
-            return self._merge_data_types([left_type, right_type])
-        return None
-
-    def _annotate_dpipe(self, expression: exp.DPipe) -> exp.DPipe:
-        # SQLGlot defaults DPipe (`||`) to VARCHAR, which loses ARRAY container types
-        # on array concatenations like `a || b`.
-        array_type = self._infer_array_dpipe_type(expression)
-        if array_type is not None:
-            self._set_type(expression, array_type)
-            return expression
-        self._set_type(expression, exp.DataType.Type.VARCHAR)
-        return expression
-
     def _annotate_bracket(self, expression: exp.Bracket) -> exp.Bracket:
         # SQLGlot infers array elements but not values read from typed map columns.
         # Propagate a copy of the value/element type so chained lookups retain
@@ -283,15 +408,25 @@ class ContainerTypeAnnotator(TypeAnnotator):
             value_type = seq_get(container_type.expressions, 1)
             self._set_type(expression, value_type.copy() if value_type else None)
             return expression
-        # SQLGlot 30.41 stopped shifting integer subscripts on unknown containers.
-        # Preserve the array fallback for functions whose return type isn't known.
-        if expression.this.is_type(exp.DataType.Type.UNKNOWN) and expression.expressions[0].is_type(
-            *exp.DataType.INTEGER_TYPES
-        ):
-            self._set_type(expression.this, exp.DataType.Type.ARRAY)
         super()._annotate_bracket(expression)
         if expression.type and expression.type.parent is not None:
             self._set_type(expression, expression.type.copy())
+        index = expression.expressions[0]
+        if index.is_string and expression.is_type(exp.DataType.Type.UNKNOWN):
+            # SQLGlot before 30.41 doesn't type a struct's fields.
+            fields = _extract_struct_fields_from_expr(expression.this) or []
+            name = index.name.lower()
+            types = [dtype for field, dtype in fields if field and field.name.lower() == name]
+            self._set_type(expression, _infer_type(seq_get(types, 0)))
+        # SQLGlot 30.41 stopped shifting integer subscripts on unknown containers.
+        # Preserve the array fallback for functions whose return type isn't known. Inferred types
+        # need it too: DuckDB can look up a character that way and Trino a field, both from 1.
+        # Only JSON arrays count from 0.
+        is_array = expression.this.is_type(exp.DataType.Type.UNKNOWN) or (
+            _is_inferred(container_type) and not expression.this.is_type(exp.DataType.Type.JSON)
+        )
+        if is_array and index.is_type(*exp.DataType.INTEGER_TYPES):
+            self._set_type(expression.this, exp.DataType.Type.ARRAY)
         return expression
 
     def _annotate_anonymous(self, expression: exp.Anonymous) -> exp.Anonymous:
@@ -319,7 +454,10 @@ class ContainerTypeAnnotator(TypeAnnotator):
                     )
                     return expression
 
-        self._delegate_spec(self._base_anonymous_spec, expression)
+        if dtype := self._infer_anonymous_type(expression):
+            self._set_type(expression, dtype)
+        else:
+            self._delegate_spec(self._base_anonymous_spec, expression)
         return expression
 
     def _annotate_array(self, expression: exp.Array) -> exp.Array:
