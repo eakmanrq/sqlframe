@@ -446,3 +446,23 @@ def test_schema_lookup_leaves_no_temp_view(duckdb_employee: DuckDBDataFrame):
     for _ in range(3):
         assert duckdb_employee.schema is not None
     assert temp_view_count() == before
+
+
+def test_unix_millis_keeps_nulls_from_a_table(duckdb_session: DuckDBSession):
+    # Rows from createDataFrame do not trigger the DuckDB optimizer bug, a stored table does.
+    duckdb_session._conn.execute(
+        "CREATE OR REPLACE TABLE unix_millis_nulls AS SELECT * FROM (VALUES "
+        "(TIMESTAMP '2024-01-01 00:00:00.125'), (TIMESTAMP '1970-01-01'), (NULL)) AS v(t)"
+    )
+    try:
+        df = duckdb_session.table("unix_millis_nulls").select(F.unix_millis("t").alias("ms"))
+        assert df.filter(F.col("ms").isNull()).count() == 1
+        assert df.agg(F.count("ms").alias("n")).collect()[0]["n"] == 2
+        assert {row["ms"] for row in df.fillna(-5).collect()} == {1704067200125, 0, -5}
+        assert {row["ms"] for row in df.groupBy("ms").count().collect()} == {
+            1704067200125,
+            0,
+            None,
+        }
+    finally:
+        duckdb_session._conn.execute("DROP TABLE unix_millis_nulls")

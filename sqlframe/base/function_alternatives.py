@@ -1529,7 +1529,9 @@ def unix_millis_floor_epoch(col: ColumnOrName) -> Column:
     )
     # Infinite timestamps stay NULL; EPOCH_NS returns a number for them before DuckDB 2.0.
     use_nanos = (typeof(col) == "TIMESTAMP_NS") & millis.isNotNull()
-    return Column(when(use_nanos, floored_nanos).otherwise(millis).column_expression)
+    # DuckDB before 1.4.4 assumes DATE_TRUNC never returns NULL, so check the input instead.
+    not_null = Column.ensure_col(col).isNotNull()
+    return Column(when(use_nanos, floored_nanos).when(not_null, millis).column_expression)
 
 
 def unix_micros_multiply_epoch(col: ColumnOrName) -> Column:
