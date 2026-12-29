@@ -1,22 +1,53 @@
 """
-Sorts of distinct rows by columns that they left out, checked by the rows.
+Sorts by columns that distinct rows left out or that a later step replaced, checked by the rows.
 
 CI runs these with the oldest supported SQLGlot, too. More engines and cases are in
 `test_engine_function_columns.py`.
 """
 
+import duckdb
 import pytest
 
 from sqlframe.duckdb import DuckDBSession
 from sqlframe.duckdb import functions as F
 
 
-def assert_ordered_rows(df, expected):
+def get_results(df):
     """The rows of the DataFrame, and the ones of its SQL with and without SQLGlot's optimizer"""
-    assert [tuple(row) for row in df.collect()] == expected
+    yield [tuple(row) for row in df.collect()]
     for optimize in (True, False):
         sql = df.sql(dialect="duckdb", optimize=optimize)
-        assert [tuple(row) for row in df.session._collect(sql)] == expected
+        yield [tuple(row) for row in df.session._collect(sql)]
+
+
+def assert_ordered_rows(df, expected):
+    for rows in get_results(df):
+        assert rows == expected
+
+
+def get_source_and_calls(values):
+    """
+    A DataFrame with the IDs 0 to 3, and the IDs that its SQL function `take` was called with.
+
+    Each call returns the next value. SQLGlot doesn't know the function, and DuckDB that it can't repeat it.
+    """
+    calls = []
+
+    def take(id):
+        calls.append(id)
+        return values[(len(calls) - 1) % len(values)]
+
+    connection = duckdb.connect(config={"threads": 1})
+    connection.create_function("take", take, ["INTEGER"], "INTEGER", side_effects=True)
+    source = DuckDBSession(conn=connection).createDataFrame([(i,) for i in range(4)], "id int")
+    return source, calls
+
+
+def assert_called_once(df, calls, expected):
+    """The same rows from every query, which calls the function once for each row of the source"""
+    for rows in get_results(df):
+        assert (rows, calls) == (expected, [0, 1, 2, 3])
+        calls.clear()
 
 
 @pytest.mark.parametrize("is_reversed", [False, True])
@@ -60,3 +91,71 @@ def test_order_by_original_column_of_distinct_random_values():
             for optimize in (True, False):
                 rows = df.session._collect(df.sql(dialect="duckdb", optimize=optimize))
                 assert sorted(row.value for row in rows) == expected
+
+
+@pytest.mark.parametrize("name", ["id", "value"])
+def test_order_by_original_column_of_distinct_function_results(name):
+    source, calls = get_source_and_calls([0, 0, 1, 1, 0, 1, 0, 1])
+    df = source.select(F.expr("take(id)").alias(name)).distinct()
+
+    for ordered in (
+        df.orderBy(source.id),
+        df.orderBy(F.abs(source.id)),
+        df.orderBy(source.id).limit(3),
+        df.where(F.lit(True)).orderBy(source.id),
+    ):
+        assert_called_once(ordered, calls, [(0,), (1,)])
+
+
+def test_order_by_original_column_of_distinct_sequence_values():
+    session = DuckDBSession()
+    source = session.createDataFrame([(i,) for i in range(25)], "id int")
+    value = F.expr("floor((nextval('counter') - 1) / 5) % 5")
+
+    for name in ("id", "value"):
+        ordered = source.select(value.alias(name)).distinct().orderBy(source.id)
+        for df, expected in (
+            (ordered, [(0,), (1,), (2,), (3,), (4,)]),
+            (ordered.limit(3), [(0,), (1,), (2,)]),
+        ):
+            session._conn.execute("CREATE OR REPLACE SEQUENCE counter")
+            for rows in get_results(df):
+                assert rows == expected
+                # The query took a number for each of the 25 rows
+                assert session._conn.execute("SELECT nextval('counter')").fetchall() == [(26,)]
+                session._conn.execute("CREATE OR REPLACE SEQUENCE counter")
+
+
+def test_order_by_original_function_results():
+    # The numbers of the first four calls have another order than the ones of the next calls
+    source, calls = get_source_and_calls([3, 1, 2, 0, 0, 2, 3, 1])
+    taken = source.select("id", F.expr("take(id)").alias("value"))
+    replaced = taken.select("id", F.floor(taken.value / 2).alias("value"))
+    by_value = [(3, 0), (1, 0), (2, 1), (0, 1)]
+
+    for df, expected in (
+        (replaced.where("id >= 0"), by_value),
+        (replaced.limit(4), by_value),
+        (replaced.distinct(), by_value),
+        (replaced.where("id >= 0").distinct(), by_value),
+        (replaced.distinct().where("id >= 0"), by_value),
+        (replaced.select("value").distinct(), [(0,), (1,)]),
+    ):
+        assert_called_once(df.orderBy(taken.value), calls, expected)
+        assert_called_once(df.orderBy(taken.value).limit(1), calls, expected[:1])
+
+    # Two columns with the same value keep it, too
+    twice = taken.select("value", F.col("value").alias("other")).distinct()
+    assert_called_once(twice.orderBy(source.id), calls, [(3, 3), (1, 1), (2, 2), (0, 0)])
+
+
+@pytest.mark.parametrize("name", ["id", "value"])
+def test_order_by_function_of_function_results(name):
+    source, calls = get_source_and_calls([3, 1, 2, 0, 0, 2, 3, 1])
+    taken = source.select(F.col("id").alias("n"), F.expr("take(id)").alias(name))
+    expected = [(3, 0), (1, 1), (2, 2), (0, 3)]
+
+    for df in (taken, taken.where("n >= 0"), taken.select("n", name), taken.distinct()):
+        for column in (F.abs(name), F.abs(df[name])):
+            assert_called_once(df.orderBy(column), calls, expected)
+            assert_called_once(df.orderBy(source.id * 0, column).limit(2), calls, expected[:2])

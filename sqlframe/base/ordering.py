@@ -148,7 +148,7 @@ class OrderResolver(t.Generic[DF]):
         return projection
 
     def resolve(self, cols: t.List[t.Any]) -> t.Tuple[DF, t.List[Column]]:
-        """The DataFrame to sort, and the columns to sort it by"""
+        """The DataFrame to sort, or a copy if the sort has to change, and the columns to sort it by"""
         # Resolving a column changes it, so this uses copies. In a tuple, each of them can be replaced.
         keys = exp.Tuple(
             expressions=[x.expression.copy() for x in self.df._ensure_list_of_columns(cols)]
@@ -173,7 +173,7 @@ class OrderResolver(t.Generic[DF]):
         if not needs_change:
             return self.df, self.df._ensure_and_normalize_cols(cols)
 
-        df = self.df
+        df = self.df.copy()
         # DISTINCT only leaves the columns of the projection, and grouping sets change the ones they group by
         needs_cte = (
             self.is_distinct

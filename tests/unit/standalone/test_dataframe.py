@@ -894,18 +894,63 @@ def test_order_by_adds_an_original_column_to_distinct_rows(standalone_session: S
         assert ordered.sql() == df.orderBy(source.value).sql()
 
 
-@pytest.mark.parametrize("name", ["rand", "randn", "shuffle", "uniform", "uuid"])
-def test_order_by_keeps_distinct_for_random_values(
-    standalone_session: StandaloneSession, name: str
-):
-    source = _id_value_dataframe(standalone_session)
-    arguments = {"shuffle": ["value"], "uniform": [0, 3]}.get(name, [])
-    value = getattr(F, name)(*arguments).alias("random_value")
+@pytest.mark.parametrize(
+    "function",
+    ["OTHER(id)", "RAND()", "RANDN()", "SHUFFLE(value)", "UNIFORM(0, 3)", "UPPER(value)", "UUID()"],
+)
+def test_order_by_repeats_no_function(standalone_session: StandaloneSession, function: str):
+    source = standalone_session.createDataFrame([(1, 2)], "id int, value int")
+    computed = source.select("id", F.expr(function).alias("value"))
+    replaced = computed.select("id", F.struct("value").alias("value"))
+    renamed = computed.select("value", F.col("value").alias("other"))
+    name = function.split("(")[0]
 
-    for df in (source.select("id", value), source.select("id", "value", value).drop("value")):
-        ordered = df.distinct().orderBy(source.value)
-        # SQLGlot's optimizer would compute the value twice without it
-        assert " AS (SELECT DISTINCT id, " in _cte_texts(ordered)[-3]
+    for df, column in (
+        (computed.distinct(), source.value),
+        (computed.distinct().where("id > 0"), source.value),
+        (computed.where("id > 0").distinct(), source.value),
+        (computed.withColumnRenamed("value", "other").distinct(), source.value),
+        (replaced.distinct(), computed.value),
+        (replaced.where("id > 0"), computed.value),
+        (replaced.where("id > 0").withColumn("id", F.lit(1)), computed.value),
+        (renamed.distinct(), source.id),
+        (renamed.distinct().where("other > 0").orderBy(source.id), computed.id),
+        (computed, F.abs("value")),
+        (computed, F.abs(computed.value)),
+        (computed.where("id > 0"), F.abs("value")),
+        (computed.where("id > 0").select("id", F.col("value").alias("z")), F.abs("z")),
+    ):
+        ordered = df.orderBy(column)
+        for sql in (ordered.sql().upper(), ordered.sql(optimize=False).upper()):
+            # An engine can return another value for each time that the SQL calls the function
+            assert sql.count(f"{name}(") == 1
+            assert "DISTINCT" not in sql
+
+
+def test_order_by_keeps_the_optimized_sql_of_other_steps(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+
+    computed = source.withColumn("other", F.upper("id")).where("value > 0")
+
+    for df, column, cte_count in (
+        # The numbers of the rows need a query, and the function another one if they read its result
+        (source.select("id").distinct(), source.value, 1),
+        (source.select(F.upper("id").alias("id")).distinct(), source.value, 2),
+        (computed.select("id").distinct(), source.value, 1),
+        # The sort reads the result again
+        (computed, F.abs("other"), 1),
+        (computed.select(F.abs("other").alias("id")).where("id > 0"), computed.other, 1),
+        # Only one of the columns reads it
+        (computed, F.abs("value"), 0),
+        (computed.withColumn("value", F.lit(1)).where("id > 0"), source.value, 0),
+        (computed.withColumn("other", F.lit(1)).where("id > 0"), computed.other, 0),
+    ):
+        ordered = df.orderBy(column).withColumn("one", F.lit(1))
+        expression = sqlglot.parse_one(ordered.sql(), dialect="spark", into=exp.Select)
+
+        assert len(expression.ctes) == cte_count
+        # An engine doesn't have to keep the order of a CTE
+        assert expression.args.get("order")
 
 
 @pytest.mark.parametrize(

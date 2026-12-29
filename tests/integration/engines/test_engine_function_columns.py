@@ -415,11 +415,16 @@ def test_order_by_keeps_a_reference_to_an_earlier_output(
             (source.select(col("b").alias("A"), (col("a") + 1).alias("y")), [(10, 2), (20, 3)]),
         ):
             name = df.columns[0]
-            # SQLGlot can't optimize the reference to `X`, even without the sort
-            can_optimize = source is known and name == "A"
-            assert_sorted = assert_ordered_rows if can_optimize else assert_unoptimized_rows
-            for column in (name, df[name], col(name) + 1, abs(name), abs(df[name]), abs("y")):
-                assert_sorted(df.orderBy(column), expected)
+            for columns, can_optimize in (
+                # SQLGlot can't optimize the reference to `X` in the last query, even without the sort
+                ((name, col(name) + 1), name == "A"),
+                # These sorts move the reference to a CTE
+                ((df[name], abs(name), abs(df[name]), abs("y")), True),
+            ):
+                can_optimize = can_optimize and source is known
+                assert_sorted = assert_ordered_rows if can_optimize else assert_unoptimized_rows
+                for column in columns:
+                    assert_sorted(df.orderBy(column), expected)
 
 
 def get_replaced(session, col) -> t.Tuple[t.Any, t.Any]:
@@ -728,6 +733,64 @@ def test_order_by_original_column_of_distinct_random_values(get_engine_session_a
         df = source.select(value.alias("value")).distinct().orderBy(source.a)
         for rows in get_results(df):
             assert sorted(row[0] for row in rows) == expected
+
+
+def test_order_by_original_random_value(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, floor, rand = (get_func(name, session) for name in ("abs", "floor", "rand"))
+    source = session.createDataFrame([(i,) for i in range(50)], "id int")
+    values = [rand() * 5]
+    if isinstance(session, (SparkSession, PySparkSession)):
+        values.append(get_func("uniform", session)(0, 50) / 10)
+
+    for value in values:
+        random = source.select(value.alias("r"), "id")
+        replaced = random.select(floor(random.r).alias("r"), "id")
+        for df, column in (
+            (random, abs("r")),
+            (random.where("id >= 0"), abs("r")),
+            (replaced.limit(50), random.r),
+            (replaced.distinct(), random.r),
+            (replaced.distinct().where("id >= 0"), random.r),
+            (replaced.select("r").distinct(), random.r),
+        ):
+            # The rows only have this order if the sort reads the value that they were computed from
+            for rows in get_results(df.orderBy(column)):
+                assert [row[0] for row in rows] == sorted(row[0] for row in rows)
+                assert len(set(rows)) == len(rows)
+
+
+def test_order_by_original_map_of_distinct_rows(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    if not isinstance(session, (SparkSession, PySparkSession)):
+        pytest.skip("Other engines don't have maps, or can compare them")
+    array, col, create_map, floor, lit, rand, shuffle, size, struct, uniform, uuid = (
+        get_func(name, session)
+        for name in (
+            *("array", "col", "create_map", "floor", "lit", "rand", "shuffle", "size", "struct"),
+            *("uniform", "uuid"),
+        )
+    )
+    source = session.createDataFrame([(1, 3), (1, 3), (2, 1), (3, 2)], "id int, a int")
+    source = source.select("id", "a", create_map(lit("x"), col("a")).alias("m"))
+    replaced = struct(col("a").alias("x")).alias("m")
+    types = {"id": "int", "m": "struct<x:int>"}
+    expected = [(2, (1,)), (3, (2,)), (1, (3,))]
+
+    for value in (None, uuid(), uniform(0, 3), shuffle(array("id", "a")), rand()):
+        # The result doesn't have the random value, so it can't matter
+        original = source.withColumn("unused", value) if value is not None else source
+        df = original.select("id", replaced).distinct().where("id > 0")
+        for key in (original.m["x"], df.m["x"]):
+            assert_table(df.orderBy(key), types, expected)
+            assert_table(df.orderBy(key).limit(1), types, expected[:1])
+        assert_table(df.orderBy(size(original.m), df.m["x"]), types, expected)
+
+    # This one is always 0
+    visible = source.select("id", replaced, floor(rand()).alias("r")).distinct()
+    assert_table(
+        visible.orderBy(source.m["x"]), {**types, "r": "bigint"}, [(*row, 0) for row in expected]
+    )
 
 
 def test_order_by_column_of_distinct_rows_from_an_unknown_source(

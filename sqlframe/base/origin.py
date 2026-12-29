@@ -8,11 +8,13 @@ its ID, whatever they name it.
 from __future__ import annotations
 
 import typing as t
-from collections import Counter
+from collections import Counter, defaultdict
 from uuid import uuid4
 
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name
+from sqlglot.optimizer.merge_subqueries import merge_subqueries as merge_subqueries_func
+from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from sqlframe.base.normalize import get_cte_names_from_from_clause
 from sqlframe.base.util import get_names
@@ -24,9 +26,6 @@ if t.TYPE_CHECKING:
 # If both sides of a join have the same column, the right one has the ID of the join and `(former ID,)`.
 # The key of a full join, `COALESCE(l.id, r.id)`, has no query but the IDs of both columns.
 ColumnId = t.Tuple[str, t.Union[int, str, t.Tuple[t.Any, ...]]]
-
-# The functions of SQLFrame that return another value for every call
-RANDOM_FUNCTIONS = {"GEN_RANDOM_UUID", "RAND", "RANDN", "RANDSTR", "SHUFFLE", "UNIFORM", "UUID"}
 
 
 def set_new_id(node: exp.Expr) -> None:
@@ -93,6 +92,7 @@ def add_hidden_columns(
             query = cte.this.unnest()
             for name, column in columns.items():
                 query.append("expressions", exp.alias_(column, name))
+            query.meta["repeats_columns"] = True
             if query.args.get("distinct"):
                 ctes.extend(_replace_distinct(cte, len(columns), with_expression))
         ctes.append(cte)
@@ -123,18 +123,15 @@ def _replace_distinct(
     window = exp.Window(
         this=exp.RowNumber(),
         partition_by=visible_rows,
-        # This doesn't choose a row, but Spark and Snowflake need an order. It has every column because
-        # SQLGlot would merge a window function into PARTITION BY otherwise.
+        # This doesn't choose a row, but Spark and Snowflake need an order
         order=exp.Order(expressions=[column.copy() for column in visible_rows]),
     )
     numbers_query = exp.select(*rows, exp.alias_(window, number)).from_(exp.table_(rows_name))
+    numbers_query.meta["repeats_columns"] = True
     result = exp.select(*numbers).from_(exp.table_(numbers_name))
     result = result.where(exp.column(number, table=numbers_name).eq(1))
 
-    # SQLGlot would merge a random value into the window, which then gets another one. It doesn't merge a
-    # query that has DISTINCT, and the rows of the result are the same with it.
-    if not _has_random_value(with_expression):
-        query.set("distinct", None)
+    query.set("distinct", None)
     is_limited = _is_limited(query)
     tables = get_cte_names_from_from_clause(query)
     for key in ("order", "limit", "offset"):
@@ -163,13 +160,44 @@ def _is_limited(query: exp.Query) -> bool:
     return bool(query.args.get("limit") or query.args.get("offset"))
 
 
-def _has_random_value(expression: exp.Expr) -> bool:
-    return any(
-        # Old versions of SQLGlot don't have a class for every one of them
-        (function.name if isinstance(function, exp.Anonymous) else function.sql_name()).upper()
-        in RANDOM_FUNCTIONS
-        for function in expression.find_all(exp.Func)
-    )
+def merge_subqueries(expression: exp.Expr, *args: t.Any, **kwargs: t.Any) -> exp.Expr:
+    """
+    SQLGlot's rule with this name, but a column that `orderBy` reads in addition keeps its value.
+
+    To merge a CTE, SQLGlot copies the code of a column to every place that reads it. A function can
+    return another value in each of them, and then the order or the DISTINCT doesn't fit the rows.
+    SQLGlot only knows some of these functions, so this keeps every CTE that calls one for the column.
+    """
+    # The names of the columns that are read more than once, by the ID of their query
+    repeated_names: t.DefaultDict[int, t.Set[str]] = defaultdict(set)
+    offsets: t.List[exp.Offset] = []
+    # In this order, every query comes before the ones that it reads
+    for scope in reversed(traverse_scope(expression)):
+        query = scope.expression
+        if not isinstance(query, exp.Select):
+            continue
+        columns: t.List[exp.Column] = []
+        if query.meta.get("repeats_columns"):
+            counts = Counter((column.table, column.name) for column in scope.columns)
+            columns = [x for x in scope.columns if counts[(x.table, x.name)] > 1]
+        names = repeated_names[id(query)]
+        selects = [select for select in query.selects if select.alias_or_name in names]
+        functions = [x for select in selects for x in select.find_all(exp.Func)]
+        # `createDataFrame` has a cast for every column
+        if all(isinstance(function, exp.Cast) for function in functions):
+            columns += [x for select in selects for x in select.find_all(exp.Column)]
+        elif not _is_limited(query):
+            # SQLGlot doesn't merge a query with an offset, and this one has no effect
+            offsets.append(exp.Offset(expression=exp.Literal.number(0)))
+            query.set("offset", offsets[-1])
+        for column in columns:
+            source = scope.sources.get(column.table)
+            if isinstance(source, Scope):
+                repeated_names[id(source.expression)].add(column.name)
+    expression = merge_subqueries_func(expression, *args, **kwargs)
+    for offset in offsets:
+        offset.pop()
+    return expression
 
 
 class Output(t.NamedTuple):
