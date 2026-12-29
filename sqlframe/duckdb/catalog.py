@@ -41,6 +41,10 @@ class DuckDBCatalog(
 ):
     TEMP_CATALOG_FILTER = exp.column("table_catalog").eq("temp")
 
+    def _get_column_types(self, table: str) -> t.Dict[str, str]:
+        columns = self.session._collect(f"DESCRIBE {table}")
+        return {column["column_name"]: column["column_type"] for column in columns}
+
     def listFunctions(
         self, dbName: t.Optional[str] = None, pattern: t.Optional[str] = None
     ) -> t.List[Function]:

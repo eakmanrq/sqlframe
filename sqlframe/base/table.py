@@ -8,8 +8,7 @@ from sqlglot.expressions import _to_s
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.dataframe import DF, SESSION, BaseDataFrame
-from sqlframe.base.lambdas import rename_ambiguous_parameters
-from sqlframe.base.transforms import prepare_lookups
+from sqlframe.base.statements import prepare_statement, stores_lambda
 
 if sys.version_info >= (3, 11):
     from typing import Self
@@ -183,24 +182,18 @@ class LazyExpression:
         expression: exp.Expression,
         session: SESSION,
     ):
-        # Columns have a table name by now, and a lambda's parameter can have the same name.
-        for lambda_ in expression.find_all(exp.Lambda):
-            rename_ambiguous_parameters(lambda_)
-        prepare_lookups(
-            expression,
-            session.catalog._schema,
-            session.input_dialect,
-            statement_engine=session.execution_dialect,
-        )
         self._expression = expression
         self._session = session
+        if stores_lambda(expression):
+            self.expression  # Refuse a value that could be wrong right away.
 
     def execute(self) -> t.List["Row"]:
-        return self._session._collect(self._expression)
+        return self._session._collect(self.expression)
 
     @property
-    def expression(self) -> exp.Expression:
-        return self._expression
+    def expression(self) -> exp.Expr:
+        # The type of a column can change until the statement runs.
+        return prepare_statement(self._expression, self._session)
 
     def __str__(self) -> str:
         return self._expression.sql()

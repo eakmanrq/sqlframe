@@ -15,7 +15,7 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.schema import MappingSchema
 
 from sqlframe.base.exceptions import UnsupportedOperationError
-from sqlframe.base.transforms import ContainerTypeAnnotator
+from sqlframe.base.transforms import ContainerTypeAnnotator, mark_one_based_lookups
 from sqlframe.base.types import DataType
 from sqlframe.base.util import get_func_from_session, quote_preserving_alias_or_name
 
@@ -56,9 +56,12 @@ class Column:
         elif expression is None or not isinstance(expression, (str, exp.Expression)):
             expression = self._lit(expression).expression  # type: ignore[arg-type]
         elif not isinstance(expression, exp.Column):
-            expression = sqlglot.maybe_parse(
-                expression, dialect=_BaseSession().input_dialect
-            ).transform(_BaseSession().input_dialect.normalize_identifier, copy=False)
+            is_sql, dialect = isinstance(expression, str), _BaseSession().input_dialect
+            expression = sqlglot.maybe_parse(expression, dialect=dialect).transform(
+                dialect.normalize_identifier, copy=False
+            )
+            if is_sql:
+                mark_one_based_lookups(expression, dialect)
         if expression is None:
             raise ValueError(f"Could not parse {expression}")
 

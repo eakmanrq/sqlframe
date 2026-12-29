@@ -18,6 +18,7 @@ from sqlglot.schema import MappingSchema
 # Set on the identifiers of a parameter, where the lambda declares it and where its body uses it.
 # The value is unique to the parameter, because nested lambdas can use the same name.
 _PARAMETER = "lambda_parameter"
+_WAS_AMBIGUOUS = "was_ambiguous"
 _NO_INITIAL_VALUE = "no_initial_value"
 
 
@@ -37,6 +38,11 @@ def has_lambda_parameter(expression: exp.Expr) -> bool:
     return any(is_lambda_parameter(column) for column in expression.find_all(exp.Column))
 
 
+def had_ambiguous_parameter(expression: exp.Expr) -> bool:
+    """Whether a Python lambda would mean something else in SQL without its new parameter names."""
+    return any(_WAS_AMBIGUOUS in lambda_.meta for lambda_ in expression.find_all(exp.Lambda))
+
+
 def lambda_parameter(variable: exp.Identifier) -> exp.Pseudocolumn:
     """
     Create the reference to a lambda's variable that is passed to the Python function.
@@ -51,29 +57,38 @@ def lambda_parameter(variable: exp.Identifier) -> exp.Pseudocolumn:
 
 
 def rename_ambiguous_parameters(
-    expression: exp.Lambda, other_names: t.Iterable[str] = ()
+    expression: exp.Lambda,
+    other_names: t.Iterable[str] = (),
+    are_columns_qualified: bool = False,
 ) -> exp.Lambda:
     """
     Rename the parameters of a Python lambda that share a name with a column, a table or an outer
     lambda's parameter that its body uses. In SQL these would all refer to the parameter.
 
-    Also rename the parameters that have one of the `other_names`.
+    Also rename the parameters that have one of the `other_names`. If the columns already have the
+    name of their table, only that part can refer to the parameter.
     """
     nested = [
         variable for child in expression.this.find_all(exp.Lambda) for variable in child.expressions
     ]
     local_ids = {_parameter_id(variable) for variable in (*expression.expressions, *nested)}
     references = [x for x in expression.this.find_all(exp.Identifier) if is_lambda_parameter(x)]
+    # SQL takes these for the parameter. The name of a column can only be one if its table is missing.
+    ambiguous_names = {x.name.lower() for x in references if _parameter_id(x) not in local_ids}
     used_names = {name.lower() for name in other_names}
-    used_names.update(x.name.lower() for x in references if _parameter_id(x) not in local_ids)
     for column in expression.this.find_all(exp.Column):
         if not is_lambda_parameter(column):
-            used_names.update(part.name.lower() for part in column.parts)
+            names = [part.name.lower() for part in column.parts]
+            ambiguous_names.add(names[0])
+            used_names.update(names[:1] if are_columns_qualified else names)
+    used_names |= ambiguous_names
     reserved_names = {variable.name.lower() for variable in (*expression.expressions, *nested)}
 
     for variable in expression.expressions:
         name = variable.name
         if is_lambda_parameter(variable) and name.lower() in used_names:
+            if name.lower() in ambiguous_names:
+                expression.meta[_WAS_AMBIGUOUS] = True
             suffix = 1
             while f"{name}_{suffix}".lower() in used_names | reserved_names:
                 suffix += 1

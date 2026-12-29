@@ -38,6 +38,15 @@ class PostgresCatalog(
     CURRENT_CATALOG_EXPRESSION: exp.Expr = exp.column("current_catalog")
     TEMP_SCHEMA_FILTER = exp.column("table_schema").like("pg_temp_%")
 
+    def _get_column_types(self, table: str) -> t.Dict[str, str]:
+        columns = self.session._collect(
+            "SELECT attname, pg_catalog.format_type(atttypid, atttypmod) AS type "
+            "FROM pg_catalog.pg_attribute "
+            f"WHERE attrelid = pg_catalog.to_regclass({exp.Literal.string(table).sql('postgres')}) "
+            "AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
+        )
+        return {column["attname"]: column["type"] for column in columns}
+
     def listColumns(
         self, tableName: str, dbName: t.Optional[str] = None, include_temp: bool = False
     ) -> t.List[Column]:
