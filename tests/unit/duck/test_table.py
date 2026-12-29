@@ -773,11 +773,14 @@ def test_error_names_the_operation_and_the_way_out(session):
         (lambda i: i == F.col("i"), None),
         (lambda i: (i == F.col("i")) & (F.expr("same(a)")[0] == 30), "Can't tell if"),
         (lambda i, p: (i == F.col("i")) & (p == 1), "from 1"),
+        (lambda null: null == 30, None),
+        (lambda null, p: (null == 10) & (p == 1), "from 1"),
+        (lambda case, p: (case == 10) & (p == 1), "from 1"),
     ],
-    ids=["safe", "unknown type", "position"],
+    ids=["safe", "unknown type", "position", "null", "null and position", "case and position"],
 )
-def test_parameter_with_the_name_of_a_column(session, sent, condition, reason):
-    # Before, `i` always was the parameter, so there is no earlier result to keep.
+def test_parameter_that_sql_took_for_something_else(session, sent, condition, reason):
+    # Before, both `i` were the parameter and `null` was NULL, so there is no earlier result to keep.
     in_filter = lambda t: F.size(F.filter("a", condition)) == 1
     if reason:
         check_refused(session, sent, "lists", in_filter, reason)

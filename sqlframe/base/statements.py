@@ -417,7 +417,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     # These statements failed or were wrong before, so there is no earlier result to keep.
     is_new = (
         stores_lambda(statement)
-        or had_ambiguous_parameter(prepared)
+        or had_ambiguous_parameter(prepared, session.input_dialect)
         or (prepared != statement and to_sql(prepared) != to_sql(statement))
     )
 

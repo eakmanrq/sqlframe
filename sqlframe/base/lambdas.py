@@ -12,7 +12,9 @@ from __future__ import annotations
 import typing as t
 from uuid import uuid4
 
-from sqlglot import exp
+from sqlglot import exp, parse_one
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.errors import ParseError
 from sqlglot.schema import MappingSchema
 
 # Set on the identifiers of a parameter, where the lambda declares it and where its body uses it.
@@ -38,9 +40,23 @@ def has_lambda_parameter(expression: exp.Expr) -> bool:
     return any(is_lambda_parameter(column) for column in expression.find_all(exp.Column))
 
 
-def had_ambiguous_parameter(expression: exp.Expr) -> bool:
-    """Whether a Python lambda would mean something else in SQL without its new parameter names."""
-    return any(_WAS_AMBIGUOUS in lambda_.meta for lambda_ in expression.find_all(exp.Lambda))
+def had_ambiguous_parameter(expression: exp.Expr, dialect: Dialect) -> bool:
+    """Whether a Python lambda would mean something else in SQL without new or quoted names."""
+    return any(
+        _WAS_AMBIGUOUS in lambda_.meta
+        or any(
+            is_lambda_parameter(x) and not _is_column(x.name, dialect) for x in lambda_.expressions
+        )
+        for lambda_ in expression.find_all(exp.Lambda)
+    )
+
+
+def _is_column(name: str, dialect: Dialect) -> bool:
+    """Whether SQL takes a name for a column, unlike `null` or `case`."""
+    try:
+        return isinstance(parse_one(name, dialect=dialect), exp.Column)
+    except ParseError:
+        return False
 
 
 def lambda_parameter(variable: exp.Identifier) -> exp.Pseudocolumn:
