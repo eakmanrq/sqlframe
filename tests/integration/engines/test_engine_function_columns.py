@@ -11,9 +11,11 @@ import datetime
 import typing as t
 
 import pytest
+from pyspark.errors import AnalysisException
 from pyspark.sql import SparkSession as PySparkSession
 
 from sqlframe.base.dataframe import BaseDataFrame
+from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.session import _BaseSession
 from sqlframe.bigquery import BigQuerySession
 from sqlframe.duckdb import DuckDBSession
@@ -380,6 +382,359 @@ def test_order_by_keeps_a_reference_to_an_earlier_output(
                 if isinstance(session, _BaseSession):
                     sql = ordered.sql(dialect=session.execution_dialect, optimize=False)
                     assert [tuple(row) for row in session._collect(sql)] == expected
+
+
+def get_replaced(session, col) -> t.Tuple[t.Any, t.Any]:
+    """
+    A DataFrame, and a projection of it with another `a`.
+
+    The old `a` sorts the IDs as 2, 3, 1 and the new one as 3, 1, 2.
+    """
+    df = session.createDataFrame([(1, 9, 2), (2, 1, 3), (3, 5, 1)], "id int, a int, b int")
+    source = df.alias("source")
+    return source, source.select("id", col("b").alias("a"))
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        lambda df, lit: df,
+        lambda df, lit: df.where("id > 0"),
+        lambda df, lit: df.select("id", "a"),
+        lambda df, lit: df.withColumn("a", df.a + 0),
+        lambda df, lit: df.withColumn("n", lit(1)).drop("n"),
+        lambda df, lit: df.withColumnRenamed("a", "n").withColumnRenamed("n", "a"),
+        lambda df, lit: df.distinct(),
+        lambda df, lit: df.dropDuplicates(["id"]),
+        lambda df, lit: df.fillna(0),
+        lambda df, lit: df.limit(3),
+        lambda df, lit: df.where("id > 0").select("id", "a").distinct().where("a > 0"),
+    ],
+    ids=[
+        "none",
+        "where",
+        "select",
+        "replace",
+        "drop",
+        "rename",
+        "distinct",
+        "dropDuplicates",
+        "fillna",
+        "limit",
+        "chain",
+    ],
+)
+def test_order_by_original_column(get_engine_session_and_spark, get_func, step):
+    session = get_engine_session_and_spark()
+    abs, col, lit = (get_func(name, session) for name in ("abs", "col", "lit"))
+    source, replaced = get_replaced(session, col)
+    df = step(replaced, lit)
+    types = {"id": "int", "a": "int"}
+    rows = {1: (1, 2), 2: (2, 3), 3: (3, 1)}
+
+    for keys, expected in (
+        ([abs(source.a)], [2, 3, 1]),
+        ([abs("source.a").alias("id")], [2, 3, 1]),
+        ([source.a], [2, 3, 1]),
+        ([col("source.a").desc()], [1, 3, 2]),
+        ([abs("a") * 0, source.a + 1], [2, 3, 1]),
+        ([abs(source.a) * 0, "a"], [3, 1, 2]),
+        # The new `a`, which `b` has become
+        ([abs(replaced.a)], [3, 1, 2]),
+        ([abs(df.a).desc()], [2, 1, 3]),
+        ([abs(source.b)], [3, 1, 2]),
+        ([abs(source.id).desc()], [3, 2, 1]),
+    ):
+        assert_table(df.orderBy(*keys), types, [rows[id] for id in expected])
+    assert_table(df.orderBy(abs(source.a)).limit(1), types, [rows[2]])
+
+
+def test_order_by_original_array(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    col, lit, size = (get_func(name, session) for name in ("col", "lit", "size"))
+    source = session.createDataFrame(
+        [(1, [9, 8], [1]), (2, [9], [1, 2])], "id int, a array<int>, b array<int>"
+    )
+    replaced = source.select("id", col("b").alias("a"))
+    types = {"id": "int", "a": "array<int>"}
+
+    for df in (
+        replaced,
+        replaced.where("id > 0"),
+        replaced.select("id", "a"),
+        replaced.withColumn("n", lit(1)).drop("n"),
+        replaced.distinct(),
+    ):
+        old, new = df.orderBy(aliased(size(source.a))), df.orderBy(aliased(size(replaced.a)))
+        assert_table(old.limit(1), types, [(2, [1, 2])])
+        assert_table(new.limit(1), types, [(1, [1])])
+
+
+def test_order_by_original_column_of_duplicates(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    # Each row that `distinct` leaves has several rows with another old `a`, but in the same order
+    source = session.createDataFrame(
+        [(1, 8, 2), (1, 9, 2), (2, 1, 3), (2, 2, 3), (2, 1, 3), (3, 5, 1), (3, 5, 1)],
+        "id int, a int, b int",
+    )
+    replaced = source.select("id", col("b").alias("a"))
+    types = {"id": "int", "a": "int"}
+
+    for df in (
+        replaced.distinct(),
+        replaced.dropDuplicates(),
+        replaced.where("id > 0").distinct(),
+        replaced.distinct().where("id > 0"),
+        replaced.distinct().distinct(),
+    ):
+        for column in (source.a, abs(source.a), source.a + 1):
+            assert_table(df.orderBy(column), types, [(2, 3), (3, 1), (1, 2)])
+            assert_table(df.orderBy(column).limit(2), types, [(2, 3), (3, 1)])
+        assert_table(df.orderBy(abs("a")), types, [(3, 1), (1, 2), (2, 3)])
+
+
+def test_order_by_original_column_of_earlier_steps(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, replaced = get_replaced(session, col)
+    # Every step has another `a`
+    second = replaced.where("id > 0").select("id", (10 - col("a")).alias("a"))
+    third = second.where("id > 0").withColumn("a", col("id") * 1)
+    df = third.where("a > 0")
+
+    for column, expected in (
+        (source.a, [2, 3, 1]),
+        (replaced.a, [3, 1, 2]),
+        (second.a, [2, 1, 3]),
+        (third.a, [1, 2, 3]),
+    ):
+        assert_ordered_rows(df.orderBy(column), [(id, id) for id in expected])
+        assert_ordered_rows(df.orderBy(abs(column)), [(id, id) for id in expected])
+
+
+def test_order_by_original_column_after_a_rename(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, replaced = get_replaced(session, col)
+    computed = source.select("id", (col("b") * 2).alias("a"))
+
+    for df in (replaced, computed):
+        renamed = df.withColumnRenamed("a", "z")
+        for later in (renamed, renamed.where("id > 0")):
+            for column, expected in (
+                (source.a, [2, 3, 1]),
+                (df.a, [3, 1, 2]),
+                (renamed.z, [3, 1, 2]),
+            ):
+                assert later.orderBy(column).columns == ["id", "z"]
+                assert_ordered_ids(later.orderBy(column), expected)
+                assert_ordered_ids(later.orderBy(abs(column).desc()), expected[::-1])
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right"])
+def test_order_by_original_column_after_a_join(get_engine_session_and_spark, get_func, how):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    left = session.createDataFrame([(1, 9), (2, 1), (3, 5)], "id int, a int").alias("lhs")
+    right = session.createDataFrame([(1, 2), (2, 3), (3, 1)], "id int, a int").alias("rhs")
+    joined = left.join(right, left.id == right.id, how)
+
+    for df in (
+        joined.select(left.id, right.a),
+        joined.select(col("rhs.id"), col("lhs.a")),
+        joined.select(left.id, (left.a * 0 + 1).alias("a")),
+    ):
+        for later in (df, df.where("id > 0"), df.where("id > 0").select("id", "a"), df.distinct()):
+            for column, expected in (
+                (left.a, [2, 3, 1]),
+                (abs(left.a), [2, 3, 1]),
+                (abs("lhs.a"), [2, 3, 1]),
+                (right.a, [3, 1, 2]),
+                (abs(right.a).alias("id"), [3, 1, 2]),
+                (col("rhs.a").desc(), [2, 1, 3]),
+            ):
+                assert_ordered_ids(later.orderBy(column), expected)
+
+
+def test_order_by_original_column_after_a_self_join(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source = session.createDataFrame([(1, 2, 9), (2, 3, 1), (3, 1, 5)], "id int, other int, a int")
+    left, right = source.alias("lhs"), source.alias("rhs")
+    joined = left.join(right, col("lhs.other") == col("rhs.id"))
+
+    for df in (
+        joined.select(col("lhs.id"), col("rhs.a")),
+        joined.select(col("lhs.id"), col("lhs.a")),
+    ):
+        for later in (df, df.where("id > 0"), df.distinct()):
+            for column, expected in (
+                ("lhs.a", [2, 3, 1]),
+                ("rhs.a", [1, 2, 3]),
+                # Spark takes the left side for a column that both sides have
+                (source.a, [2, 3, 1]),
+            ):
+                assert_ordered_ids(later.orderBy(column), expected)
+                assert_ordered_ids(later.orderBy(abs(column).desc()), expected[::-1])
+
+    selected = joined.select(col("lhs.id"), col("rhs.a"))
+    replaced = selected.where("id > 0").select("id", (col("a") * -1).alias("a")).where("id > 0")
+    for df in (selected.where("id > 0"), replaced):
+        assert_ordered_ids(df.orderBy(selected.a), [1, 2, 3])
+        assert_ordered_ids(df.orderBy(abs(selected.a).desc()), [3, 2, 1])
+
+
+def test_order_by_original_key_of_a_full_join(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    left = session.createDataFrame([(1, 9), (2, 1), (4, 5)], "id int, x int")
+    right = session.createDataFrame([(1, 2), (3, 3), (0, 1)], "id int, y int")
+    # The key is in the left DataFrame, the right one or both
+    joined = left.join(right, "id", "full")
+    rows = [(None, 1), (9, 2), (1, None), (None, 3), (5, None)]
+
+    for df in (
+        joined.select("x", "y"),
+        joined.select(col("x").alias("id"), "y"),
+        joined.select(col("x").alias("id"), "y").where("y IS NULL OR y > 0"),
+        joined.select("x", "y").distinct(),
+    ):
+        for column in (joined.id, abs(joined.id), joined.id + 1):
+            assert_ordered_rows(df.orderBy(column), rows)
+        assert_ordered_rows(df.orderBy(joined.id.desc()), rows[::-1])
+
+
+def test_order_by_original_column_after_a_pivot(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    if isinstance(session, PostgresSession):
+        pytest.skip("Postgres doesn't support pivot")
+    abs, col, max = (get_func(name, session) for name in ("abs", "col", "max"))
+    source = session.createDataFrame(
+        [(1, "x", 9), (1, "y", 2), (2, "x", 1), (2, "y", 3), (3, "x", 5), (3, "y", 1)],
+        "id int, k string, a int",
+    )
+    pivoted = source.groupBy("id").pivot("k", ["x", "y"]).agg(max("a"))
+    df = pivoted.where("id > 0")
+    rows = {1: (1, 9, 2), 2: (2, 1, 3), 3: (3, 5, 1)}
+
+    for column, expected in (
+        (pivoted.x, [2, 3, 1]),
+        (abs(pivoted.y), [3, 1, 2]),
+        (source.id.desc(), [3, 2, 1]),
+        (abs(source.id).desc(), [3, 2, 1]),
+    ):
+        assert_ordered_rows(df.orderBy(column), [rows[id] for id in expected])
+
+    replaced = pivoted.select("id", col("y").alias("x")).where("id > 0")
+    assert_ordered_rows(replaced.orderBy(pivoted.x), [(2, 3), (3, 1), (1, 2)])
+    assert_ordered_rows(replaced.orderBy(abs(pivoted.y)), [(3, 1), (1, 2), (2, 3)])
+    replaced = pivoted.select((col("id") * -1).alias("id"), "x").where("x > 0")
+    assert_ordered_rows(replaced.orderBy(abs(pivoted.id)), [(-1, 9), (-2, 1), (-3, 5)])
+
+
+def test_order_by_original_column_after_an_unpivot(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, _ = get_replaced(session, col)
+    unpivoted = source.unpivot("id", ["a", "b"], "k", "a")
+    rows = [(2, "a", 1), (3, "b", 1), (1, "b", 2), (2, "b", 3), (3, "a", 5), (1, "a", 9)]
+    replaced = unpivoted.select("id", "k", (col("a") * -1).alias("a"))
+
+    for df, factor in ((unpivoted.where("id > 0"), 1), (replaced.where("id > 0"), -1)):
+        expected = [(id, k, a * factor) for id, k, a in rows]
+        assert_ordered_rows(df.orderBy(unpivoted.a, "id"), expected)
+        assert_ordered_rows(df.orderBy(abs(unpivoted.a), "id"), expected)
+        assert_ordered_ids(df.orderBy(source.id.desc(), "k"), [3, 3, 2, 2, 1, 1])
+    # The new `a` has the values of both columns
+    error = UnsupportedOperationError if isinstance(session, _BaseSession) else AnalysisException
+    for df in (unpivoted, unpivoted.where("id > 0")):
+        with pytest.raises(error):
+            df.orderBy(source.a).collect()
+
+
+def test_order_by_original_column_of_a_query(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, _ = get_replaced(session, col)
+    source.createOrReplaceTempView("order_by_original_column")
+    query = session.sql("SELECT id, b AS a FROM order_by_original_column")
+    projection = session.table("order_by_original_column").select("id", col("b").alias("a"))
+
+    for df in (query, query.where("id > 0"), projection.where("id > 0")):
+        assert_ordered_rows(df.orderBy(source.a), [(2, 3), (3, 1), (1, 2)])
+        assert_ordered_rows(df.orderBy(abs(source.a)), [(2, 3), (3, 1), (1, 2)])
+        assert_ordered_rows(df.orderBy(abs(df.a)), [(3, 1), (1, 2), (2, 3)])
+
+
+def test_order_by_original_struct_field(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    if isinstance(session, PostgresSession):
+        pytest.skip("Engine doesn't name the fields of a struct")
+    abs, col, struct = (get_func(name, session) for name in ("abs", "col", "struct"))
+    df, _ = get_replaced(session, col)
+    source = df.select("id", struct(col("a").alias("x")).alias("s")).alias("source")
+    replaced = source.select("id", struct(col("id").alias("x")).alias("s"))
+
+    for later in (replaced, replaced.where("id > 0"), replaced.distinct()):
+        for column in (source.s.x, source.s.x + 1, abs(source.s["x"])):
+            assert_ordered_ids(later.orderBy(column), [2, 3, 1])
+        assert_ordered_ids(later.orderBy(abs(replaced.s.x).desc()), [3, 2, 1])
+
+
+def test_order_by_reused_column(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, _ = get_replaced(session, col)
+    # Another method that gets the same column can add the name of a CTE to it, or remove it
+    column = source.a
+    selected = source.where(column > 0).select("id", column)
+    replaced = selected.select("id", (col("a") * -1).alias("a")).where("id > 0")
+
+    for _ in range(2):
+        assert_ordered_rows(selected.orderBy(column), [(2, 1), (3, 5), (1, 9)])
+        assert_ordered_rows(replaced.orderBy(column), [(2, -1), (3, -5), (1, -9)])
+        assert_ordered_rows(replaced.orderBy(abs(column).desc()), [(1, -9), (3, -5), (2, -1)])
+
+
+def test_order_by_original_column_stays_hidden(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, replaced = get_replaced(session, col)
+    other = session.createDataFrame([(1, "x"), (2, "y"), (3, "z")], "id int, n string")
+    ordered = replaced.where("id > 0").orderBy(abs(source.a))
+
+    assert ordered.columns == ["id", "a"]
+    assert_ordered_rows(ordered.select("*"), [(2, 3), (3, 1), (1, 2)])
+    assert_ordered_rows(ordered.alias("x").select("x.*").limit(2), [(2, 3), (3, 1)])
+    assert_rows(ordered.join(other, "id"), [(1, 2, "x"), (2, 3, "y"), (3, 1, "z")])
+    assert_rows(ordered.union(replaced).distinct(), [(1, 2), (2, 3), (3, 1)])
+    # This DataFrame must not have changed
+    assert_ordered_rows(replaced.orderBy(abs("a")), [(3, 1), (1, 2), (2, 3)])
+
+
+def test_order_by_rejects_a_column_that_is_gone(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col, max = (get_func(name, session) for name in ("abs", "col", "max"))
+    source, replaced = get_replaced(session, col)
+    error = UnsupportedOperationError if isinstance(session, _BaseSession) else AnalysisException
+    # This doesn't come from `replaced`
+    other = source.select("id", (col("b") * -1).alias("a"))
+
+    for df in (replaced, replaced.where("id > 0")):
+        for column in (other.a, abs(other.a)):
+            with pytest.raises(error):
+                df.orderBy(column)
+    for df in (
+        replaced.groupBy("id").agg(max("a").alias("a")).where("id > 0"),
+        replaced.union(replaced),
+        replaced.union(replaced).where("id > 0"),
+    ):
+        for column in (source.a, abs(source.a), abs("source.a").desc()):
+            with pytest.raises(error):
+                df.orderBy(column)
+        assert_ordered_ids(df.orderBy(abs("a"), "id").limit(1), [3])
+        assert_ordered_ids(df.orderBy(abs(df.a).desc(), "id").limit(1), [2])
 
 
 def test_order_by_replaced_array(get_engine_session_and_spark, get_func, aliased):

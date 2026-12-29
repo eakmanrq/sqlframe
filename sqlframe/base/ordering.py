@@ -3,12 +3,14 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import expressions as exp
-from sqlglot.dialects import DuckDB, Postgres
+from sqlglot.dialects import DuckDB, Postgres, Spark
 from sqlglot.helper import ensure_list
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from sqlframe.base.column import Column
+from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.normalize import get_cte_names_from_from_clause, normalize
+from sqlframe.base.origin import Lineage, Step, get_query_ids, is_aggregate
 
 if t.TYPE_CHECKING:
     from sqlframe.base.dataframe import BaseDataFrame
@@ -26,19 +28,6 @@ def build_column(
     """
     column = exp.column(name, table=t.cast(exp.Identifier, table))
     return exp.Dot.build([exp.paren(column), *fields]) if fields else column
-
-
-def is_aggregate(expression: exp.Expr) -> bool:
-    """Whether an expression is an aggregate function of a GROUP BY. SQLGlot doesn't know all of them."""
-    # IGNORE NULLS and FILTER, for example, are around the function
-    modifiers = (exp.Filter, exp.IgnoreNulls, exp.RespectNulls, exp.WithinGroup)
-    function = expression
-    while isinstance(function, modifiers):
-        function = function.this
-    while isinstance(expression.parent, modifiers):
-        expression = expression.parent
-    is_window_function = isinstance(expression.parent, exp.Window) and expression.arg_key == "this"
-    return isinstance(function, (exp.AggFunc, exp.Anonymous)) and not is_window_function
 
 
 def is_constant(expression: exp.Expr) -> bool:
@@ -123,10 +112,15 @@ class OrderResolver(t.Generic[DF]):
         self.is_distinct = bool(expression.args.get("distinct"))
         group = expression.args.get("group")
         self.has_grouping_sets = bool(group and group.args.get("grouping_sets"))
+        session = df.session
         # Redshift is a Postgres dialect, too
         self.finds_source_first = any(
             isinstance(dialect, (DuckDB, Postgres))
-            for dialect in (df.session.execution_dialect, df.session.output_dialect)
+            for dialect in (session.execution_dialect, session.output_dialect)
+        )
+        # The user runs the SQL of a standalone session
+        self.engine = (
+            session.output_dialect if session._is_standalone else session.execution_dialect
         )
 
     def _get_projection(self, query: exp.Query) -> exp.Select:
@@ -152,6 +146,8 @@ class OrderResolver(t.Generic[DF]):
         keys = exp.Tuple(
             expressions=[x.expression.copy() for x in self.df._ensure_list_of_columns(cols)]
         )
+        self._replace_earlier_columns(keys)
+        cols = [Column(key.copy()) for key in keys.expressions]
         # Every function has an alias. SQL doesn't allow that in an ordering, so there's no SQL to preserve.
         needs_change = any(isinstance(key, exp.Alias) for key in keys.expressions)
         operands = []
@@ -161,8 +157,12 @@ class OrderResolver(t.Generic[DF]):
             if isinstance(key, exp.Column):
                 operands.append(self._resolve_column(key, is_key=True))
                 continue
+            # PostgreSQL can only sort by the columns themselves after DISTINCT
+            needs_change |= self.is_distinct and isinstance(self.engine, Postgres)
             operands.extend(self._find_operands(key))
-        needs_change |= any(operand.is_misread for operand in operands)
+        needs_change |= any(
+            operand.is_misread or (self.is_distinct and not operand.output) for operand in operands
+        )
         if not needs_change:
             return self.df, self.df._ensure_and_normalize_cols(cols)
 
@@ -184,6 +184,81 @@ class OrderResolver(t.Generic[DF]):
                 source = build_column(df.latest_cte_name, name, *fields)
             operand.node.replace(source)
         return df, [Column(key.copy()) for key in keys.expressions]
+
+    def _replace_earlier_columns(self, keys: exp.Expr) -> None:
+        """
+        Find each column of an earlier DataFrame, like `earlier.a` or `"alias.a"`, if its name isn't enough.
+
+        A step in between can leave out the column, and use its name for another one.
+        """
+        columns = [
+            column
+            for column in find_columns(keys)
+            if column.meta.get("join_on_uuid") != self.df.join_on_uuid
+            and (column.table or "origin" in column.meta)
+        ]
+        if not columns:
+            return
+        lineage = Lineage(self.df.expression, self.df.session.input_dialect)
+        for column in columns:
+            earlier_column = self._find_earlier_column(column, lineage)
+            if earlier_column:
+                column.replace(earlier_column)
+        if lineage.hidden_columns:
+            join_on_uuid = self.df.join_on_uuid
+            self.df = self.df.copy()
+            # It's still the same DataFrame for the columns that come from it
+            self.df.join_on_uuid = join_on_uuid
+            with_expression = self.df.expression.args["with_"]
+            ctes = [lineage.add_columns(cte) for cte in with_expression.expressions]
+            with_expression.set("expressions", ctes)
+
+    def _find_earlier_column(self, column: exp.Column, lineage: Lineage) -> t.Optional[exp.Expr]:
+        """The column of an earlier DataFrame here, or nothing if its name is enough to find it"""
+        earlier_lineage = lineage
+        reader: t.Optional[Step] = None
+        origin = column.meta.get("origin")
+        if origin:
+            name, *fields = origin.parts
+            earlier_lineage = Lineage(origin.query, lineage.dialect, lineage)
+            output = earlier_lineage.query.get_output(name.name)
+            earlier_id = output.id if output else None
+        else:
+            table, name, *fields = column.parts
+            earlier_id, reader = lineage.find_alias(table.name, name.name)
+        is_inner_reader = bool(reader and reader.next)
+
+        # The column that its name means here
+        named = self.df._ensure_and_normalize_cols([Column(column.copy())])[0].expression
+        named = self._add_table(named)
+        named = named.find(exp.Column) or named
+        named_id = lineage.query.get_input_id(named)
+        is_same = earlier_id == named_id and not is_inner_reader
+        # After DISTINCT, only the projection has the column
+        if not earlier_id or (is_same and not self.is_distinct):
+            return None
+        if lineage.get_unclear_ids(named, named_id) - set(get_query_ids(earlier_id)):
+            # It can be the same column
+            return None
+
+        is_grouped = lineage.query.is_grouped()
+        output = None if is_inner_reader else lineage.query.find_output(earlier_id, name.name)
+        earlier_column: t.Optional[exp.Expr] = None
+        if output and (self.is_distinct or is_grouped or earlier_id[0] == lineage.query.id):
+            earlier_column = exp.column(output.name.copy(), table=self.df.branch_id)
+            earlier_column.meta["join_on_uuid"] = self.df.join_on_uuid
+        elif not is_grouped or column.find_ancestor(exp.AggFunc):
+            earlier_column = lineage.get_column(earlier_id, reader if is_inner_reader else None)
+        if earlier_column:
+            fields = [field.copy() for field in fields]
+            return exp.Dot.build([exp.paren(earlier_column), *fields]) if fields else earlier_column
+        definition = earlier_lineage.get_definition(earlier_id)
+        if named_id and definition and definition == lineage.get_definition(named_id):
+            return None
+        raise UnsupportedOperationError(
+            f"Cannot sort by `{name.name}` of another DataFrame: this one doesn't come from it, or a later"
+            " step like a grouping or a union left the column out. Keep it under another name to sort by it."
+        )
 
     def _add_tables_to_inputs(self) -> DF:
         """
@@ -263,7 +338,11 @@ class OrderResolver(t.Generic[DF]):
         source_column = source.find(exp.Column) or source
         value = self._add_table(self.values.get(output[0].name, exp.null()))
         if source_column.sql(identify=True) == value.sql(identify=True):
-            return Operand(column, source, output)
+            # Spark doesn't know the table of a column anymore after DISTINCT
+            is_misread = (
+                self.is_distinct and self._has_table(current) and isinstance(self.engine, Spark)
+            )
+            return Operand(column, source, output, is_misread=is_misread)
         is_written_differently = self._is_written_differently(output[0].name)
         finds_source_first = self.finds_source_first or is_written_differently
         # A name by itself always means the column of the projection. After a join, every name has a

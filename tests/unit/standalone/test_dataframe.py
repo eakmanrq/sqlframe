@@ -790,6 +790,178 @@ def test_order_by_keeps_sql_that_finds_a_replaced_column(dialect: str, finds_sou
         assert _cte_texts(ordered) == _cte_texts(df)
 
 
+def test_order_by_keeps_sql_that_finds_an_original_column(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session).alias("source")
+    numbered = source.withColumn("n", F.lit(1))
+    filtered = numbered.where("id > 0")
+    projected = filtered.select("value", "id").where("id > 1")
+    replaced = projected.withColumn("value", F.col("value") * 2).where("id > 2")
+    renamed = replaced.withColumnRenamed("value", "other").where("id > 3")
+
+    for df, column, name in (
+        (numbered, source.value, "value"),
+        (filtered, source.value, "value"),
+        (projected, source.value, "value"),
+        (projected, F.col("source.value"), "value"),
+        (projected, filtered.id, "id"),
+        (replaced, source.id, "id"),
+        (replaced, replaced.value, "value"),
+        (renamed, source.id, "id"),
+    ):
+        table = df.expression.args["from_"].this.name
+        for key, expected in (
+            (column, f"ORDER BY {table}.{name}"),
+            (column + 1, f"ORDER BY ({table}.{name} + 1)"),
+            (F.abs(column).desc(), f"ORDER BY ABS({table}.{name}) DESC"),
+        ):
+            ordered = df.orderBy(key)
+
+            assert _order_text(ordered) == expected
+            assert _cte_texts(ordered) == _cte_texts(df)
+
+
+def test_order_by_adds_an_original_column_to_the_ctes(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session).alias("source")
+    replaced = source.select("id", F.col("id").alias("value"))
+    filtered = replaced.where("id > 0").select("id", "value")
+    ctes = _cte_texts(filtered)
+
+    ordered = filtered.where("id > 1").orderBy(
+        F.abs(source.value), source.value + 1, F.col("source.value").desc(), replaced.value
+    )
+
+    table, first, second = (cte.alias for cte in ordered.expression.ctes[-3:])
+    assert _cte_texts(ordered)[-2:] == [
+        f"{first} AS (SELECT id, id AS value, {table}.value AS __hidden__ FROM {table})",
+        f"{second} AS (SELECT id, value, {first}.__hidden__ AS __hidden__ FROM {first} WHERE id > 0)",
+    ]
+    assert _order_text(ordered) == (
+        f"ORDER BY ABS({second}.__hidden__) ASC, ({second}.__hidden__ + 1),"
+        f" {second}.__hidden__ DESC, {second}.value"
+    )
+    assert ordered.columns == ["id", "value"]
+    # Both DataFrames shared these CTEs
+    assert _cte_texts(filtered) == ctes
+
+
+def test_order_by_adds_an_original_column_to_distinct_rows(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    distinct = source.select("id", F.col("id").alias("value")).distinct()
+
+    for df in (distinct, distinct.where("id > 0")):
+        ordered = df.orderBy(source.value)
+
+        table, name = (cte.alias for cte in ordered.expression.ctes[-2:])
+        cte = (
+            _cte_texts(ordered)[-1].replace(f"{table}.id", "id").replace(f"{table}.value", "value")
+        )
+        assert cte == (
+            f"{name} AS (SELECT id, value, ANY_VALUE({table}.__hidden__) AS __hidden__"
+            f" FROM {table} GROUP BY 1, 2)"
+        )
+        assert _order_text(ordered) == f"ORDER BY {name}.__hidden__"
+
+
+@pytest.mark.parametrize(
+    "dialect, finds_table, finds_expression",
+    [
+        ("bigquery", True, True),
+        ("databricks", False, True),
+        ("duckdb", True, True),
+        ("postgres", True, False),
+        ("redshift", True, False),
+        ("snowflake", True, True),
+        ("spark", False, True),
+    ],
+)
+def test_order_by_keeps_sql_that_sorts_distinct_rows(
+    dialect: str, finds_table: bool, finds_expression: bool
+):
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", dialect).getOrCreate()
+    source = _id_value_dataframe(session)
+    df = source.distinct()
+
+    for column, is_kept in (
+        ("value", True),
+        (F.col("value").desc(), True),
+        (df.value, finds_table),
+        (source.value, finds_table),
+        (F.col("value") + 1, finds_expression),
+        (source.value + 1, finds_table and finds_expression),
+    ):
+        ordered = df.orderBy(column)
+
+        assert bool(ordered.expression.args.get("distinct")) == is_kept
+        assert (_cte_texts(ordered) == _cte_texts(df)) == is_kept
+
+
+def test_order_by_keeps_the_name_of_a_column_that_distinct_rows_have_twice():
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", "duckdb").getOrCreate()
+    source = _id_value_dataframe(session).select("id", F.col("id").alias("value"))
+    df = source.distinct()
+
+    ordered = df.orderBy(source.value)
+
+    assert _order_text(ordered) == f"ORDER BY {df.expression.args['from_'].this.name}.value"
+    assert _cte_texts(ordered) == _cte_texts(df)
+
+
+def test_order_by_finds_an_original_column_of_an_unknown_source(
+    standalone_session: StandaloneSession,
+):
+    source = standalone_session.sql("SELECT * FROM READ_FILES('x.csv')")
+    df = source.select("id", F.col("other").alias("value")).where("id > 0")
+
+    ordered = df.orderBy(source.value, source.other, df.value)
+
+    table, name = (cte.alias for cte in ordered.expression.ctes[-2:])
+    assert _cte_texts(ordered)[-1] == (
+        f"{name} AS (SELECT id, other AS value, {table}.value AS __hidden__ FROM {table})"
+    )
+    assert _order_text(ordered) == f"ORDER BY {name}.__hidden__, {name}.value, {name}.value"
+
+
+def test_order_by_finds_a_column_of_the_same_code(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    first, second = (source.select("id", (source.value * 2).alias("value")) for _ in range(2))
+    df = first.where("id > 0")
+
+    # Spark doesn't accept this, but the column has the same values
+    ordered = df.orderBy(second.value)
+
+    assert _order_text(ordered) == f"ORDER BY {df.expression.args['from_'].this.name}.value"
+    assert _cte_texts(ordered) == _cte_texts(df)
+
+
+def test_order_by_rejects_an_original_column_that_is_gone(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    source.createOrReplaceTempView("rejects_a_column")
+    replaced = source.select("id", (source.value * 2).alias("value"))
+    other = source.select("id", (source.value * 3).alias("value"))
+    queries = (
+        "SELECT DISTINCT id, ROW_NUMBER() OVER (ORDER BY id) AS value FROM rejects_a_column",
+        "SELECT id, COUNT(value) AS value FROM rejects_a_column GROUP BY id",
+        "SELECT COUNT(id) AS id, MAX(value) AS value FROM rejects_a_column",
+    )
+
+    for df, column in (
+        (replaced.groupBy("id").agg(F.max("value").alias("value")), source.value),
+        (replaced.groupBy("id").agg(F.max("value").alias("value")).where("id > 0"), source.value),
+        (replaced.agg(F.max("value").alias("value")), source.value),
+        (replaced.union(replaced), source.value),
+        (replaced.intersect(replaced).where("id > 0"), source.value),
+        (source.join(replaced, "id", "left_semi"), replaced.value),
+        (replaced, other.value),
+        (replaced.where("id > 0"), other.value),
+        *((standalone_session.sql(query).where("id > 0"), source.value) for query in queries),
+    ):
+        for key in (column, column.desc(), F.abs(column)):
+            with pytest.raises(
+                UnsupportedOperationError, match="Cannot sort by `value` of another"
+            ):
+                df.orderBy(key)
+
+
 def test_order_by_keeps_sql_if_only_the_case_of_a_name_changed():
     session = StandaloneSession.builder.config("sqlframe.output.dialect", "duckdb").getOrCreate()
     df = _id_value_dataframe(session).withColumnRenamed("value", "VALUE")
