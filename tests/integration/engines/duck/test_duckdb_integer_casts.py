@@ -85,6 +85,24 @@ def test_cast_is_exact(duckdb_session: DuckDBSession, stored, value, source, tar
     assert rows(duckdb_session, result) == [(expected,), (None,)]
 
 
+@pytest.mark.parametrize("target", ["tinyint", "smallint", "int", "bigint"])
+def test_cast_of_a_decimal_next_to_a_whole_number(duckdb_session: DuckDBSession, stored, target):
+    values = ["64.999999999999992896", "0.999999999999999944"]
+    values += [f"-{value}" for value in values]
+    # Spark casts to BIGINT exactly, and to the smaller types through the nearest double
+    expected = [64, 0, -64, 0] if target == "bigint" else [65, 0, -65, 0]
+    df = stored(column(duckdb_session, "decimal(38,18)", *values))
+    df.createOrReplaceTempView("v")
+
+    for result in (
+        df.select(F.col("a").cast(target).alias("a")),
+        duckdb_session.sql(f"SELECT TRY_CAST(a AS {target}) AS a FROM v"),
+    ):
+        assert rows(duckdb_session, result) == [(value,) for value in expected]
+    lists = df.select(F.array("a").alias("a")).select(F.col("a").cast(f"array<{target}>"))
+    assert rows(duckdb_session, lists) == [([value],) for value in expected]
+
+
 @pytest.mark.parametrize("sql", ["CAST(a AS INT)", "int(a)", "a::int", "TRY_CAST(a AS LONG)"])
 def test_cast_in_sql_text(duckdb_session: DuckDBSession, stored, sql):
     df = stored(column(duckdb_session, "double", "1.5", "-1.5", "2.7", None))
@@ -109,6 +127,56 @@ def test_cast_of_a_subquery(duckdb_session: DuckDBSession, stored):
     )
 
     assert rows(duckdb_session, result) == [(1, 3, 1)]
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("(SELECT 1.9D)", [1, 1]),
+        ("(SELECT MIN(a) FROM v)", [-1, -1]),
+        ("(SELECT SUM(w.a) FROM v AS w WHERE w.i = v.i)", [1, -1]),
+        ("SUM(a) OVER (PARTITION BY i)", [1, -1]),
+    ],
+)
+def test_nested_casts(duckdb_session: DuckDBSession, stored, value, expected):
+    df = duckdb_session.createDataFrame([(1.9, 1), (-2.9, 2)], "a double, i int")
+    stored(df).createOrReplaceTempView("v")
+    for _ in range(5):
+        value = f"CAST(SIGN({value}) * 1.9D AS INT)"
+
+    result = duckdb_session.sql(f"SELECT i, {value} AS a FROM v").orderBy("i").select("a")
+
+    assert rows(duckdb_session, result) == [(number,) for number in expected]
+
+
+@pytest.mark.parametrize("target", ["INT", "BIGINT"])
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("NEXTVAL('calls')", [1, 2, 3]),
+        ("SUM(NEXTVAL('calls'))", [6]),
+        ("SUM(NEXTVAL('calls')) OVER ()", [6, 6, 6]),
+        ("SUM(NEXTVAL('calls')) OVER (ORDER BY i)", [1, 3, 6]),
+        ("(SELECT SUM(NEXTVAL('calls')) FROM VALUES (1), (2), (3))", [6, 6, 6]),
+        ("EXPLODE(ARRAY(NEXTVAL('calls')))", [1, 2, 3]),
+        ("WINDOW_SUM(NEXTVAL('calls'))", [6, 6, 6]),
+    ],
+)
+def test_cast_runs_its_input_once(duckdb_session: DuckDBSession, value, target, expected):
+    df = duckdb_session.sql(
+        f"SELECT CAST({value} AS {target}) AS a FROM VALUES (1), (2), (3) AS v(i)"
+    )
+    run = duckdb_session._conn.execute
+    run("CREATE MACRO window_sum(x) AS SUM(x) OVER ()")
+
+    for result in (
+        df.collect,
+        lambda: run(df.sql(dialect="duckdb", optimize=True)).fetchall(),
+        lambda: run(df.sql(dialect="duckdb", optimize=False)).fetchall(),
+    ):
+        run("CREATE OR REPLACE SEQUENCE calls")
+        assert [row[0] for row in result()] == expected
+        assert run("SELECT CURRVAL('calls')").fetchone() == (3,)
 
 
 def test_cast_of_literals(duckdb_session: DuckDBSession):
@@ -137,6 +205,22 @@ def test_cast_of_nested_lists(duckdb_session: DuckDBSession, stored):
     result = stored(df).select(F.col("a").cast("array<array<int>>").alias("a"))
 
     assert rows(duckdb_session, result) == [([[1, None], [], None],)]
+
+
+def test_cast_of_a_list_from_a_subquery(duckdb_session: DuckDBSession, stored):
+    df = duckdb_session.createDataFrame([(1.9, 1), (-2.9, 2)], "a double, i int")
+    stored(df).createOrReplaceTempView("v")
+
+    result = duckdb_session.sql(
+        "SELECT i, CAST((SELECT ARRAY(1.9D, -2.9D)) AS ARRAY<INT>) AS a,"
+        " CAST(ARRAY((SELECT MIN(a) FROM v)) AS ARRAY<INT>) AS b,"
+        " CAST((SELECT COLLECT_LIST(w.a) FROM v AS w WHERE w.i = v.i) AS ARRAY<BIGINT>) AS c FROM v"
+    )
+
+    assert rows(duckdb_session, result.orderBy("i")) == [
+        (1, [1, -2], [-2], [1]),
+        (2, [1, -2], [-2], [-2]),
+    ]
 
 
 def test_cast_of_expressions(duckdb_session: DuckDBSession, stored):
@@ -275,3 +359,45 @@ def test_cast_with_the_duckdb_input_dialect():
     assert rows(session, session.sql("SELECT CAST(1.5 AS INT) AS a")) == [(2,)]
     assert rows(session, session.sql("SELECT CAST(1.5 AS INT) AS a", dialect="spark")) == [(1,)]
     assert rows(session, df.select(F.col("a").cast("int").alias("a"))) == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "target, wider",
+    [("tinyint", "int"), ("smallint", "int"), ("int", "bigint"), ("bigint", "hugeint")],
+)
+def test_recast_keeps_the_rounding_of_duckdb(target, wider):
+    session = DuckDBSession.builder.config("sqlframe.input.dialect", "duckdb").getOrCreate()
+    df = session.createDataFrame([(1.9,), (-1.9,)], "a double")
+    natives = [F.expr(f"CAST(a AS {target})"), F.expr(f"TRY_CAST(a AS {target})")]
+    spark = F.col("a").cast(target)
+
+    def recasts(value, suffix=""):
+        same = value.cast(target + suffix)
+        return [value, same, same.cast(target + suffix), value.cast(wider + suffix), value]
+
+    values = [value for native in natives for value in recasts(native)] + recasts(spark)
+    lists = recasts(F.expr(f"CAST([a] AS {target}[])"), "[]")
+    lists += recasts(F.array("a").cast(f"{target}[]"), "[]")
+
+    for columns, expected in [
+        (values, [(2,) * 10 + (1,) * 5, (-2,) * 10 + (-1,) * 5]),
+        (lists, [([2],) * 5 + ([1],) * 5, ([-2],) * 5 + ([-1],) * 5]),
+    ]:
+        result = df.select(*[value.alias(f"c{n}") for n, value in enumerate(columns)])
+        assert rows(session, result) == expected
+
+
+def test_only_the_casts_of_a_reader_keep_the_rounding_of_duckdb(
+    duckdb_session: DuckDBSession, tmp_path
+):
+    df = duckdb_session.createDataFrame([(1.9,)], "a double")
+    df.write.parquet(str(tmp_path / "a.parquet"))
+    df.createOrReplaceTempView("v")
+
+    read = duckdb_session.read.load(str(tmp_path / "a.parquet"), format="parquet", schema="a int")
+    query = duckdb_session.sql(
+        "SELECT CAST(_sqlframe_source.a AS INT) AS a FROM v AS _sqlframe_source"
+    )
+
+    assert rows(duckdb_session, read) == [(2,)]
+    assert rows(duckdb_session, query) == [(1,)]

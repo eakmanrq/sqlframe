@@ -4,8 +4,10 @@ The SQL of casts to whole numbers.
 tests/integration/engines/duck/test_duckdb_integer_casts.py compares the values with PySpark.
 """
 
+import duckdb
 import pytest
 from sqlglot import parse_one
+from sqlglot.dialects import DuckDB
 
 from sqlframe.duckdb import DuckDBSession
 from sqlframe.duckdb import functions as F
@@ -65,10 +67,15 @@ def test_cast_without_a_fraction_is_unchanged(session, value):
         ("d", "BIGINT", "TRY_CAST(TRUNC(d) AS BIGINT)"),
         ("n", "BIGINT", "TRY_CAST(TRUNC(n) AS BIGINT)"),
         # Spark casts a decimal to anything smaller than BIGINT through a double
-        ("n", "INT", "TRY_CAST(TRUNC(CAST(n AS DOUBLE)) AS INT)"),
+        ("n", "INT", "TRY_CAST(TRUNC(CAST(CAST(n AS TEXT) AS DOUBLE)) AS INT)"),
         ("SQRT(i)", "INT", "TRY_CAST(TRUNC(SQRT(i)) AS INT)"),
         ("l", "ARRAY<INT>", "[TRY_CAST(TRUNC(e) AS INT) FOR e IN l]"),
         ("(SELECT SQRT(2))", "INT", "TRY_CAST(TRUNC((SELECT SQRT(2))) AS INT)"),
+        (
+            "(SELECT ARRAY(SQRT(2)))",
+            "ARRAY<INT>",
+            "[TRY_CAST(TRUNC(e) AS INT) FOR e IN (SELECT [SQRT(2)])]",
+        ),
         ("d", "STRING", "TRY_CAST(d AS TEXT)"),
         ("d", "DECIMAL(10, 0)", "TRY_CAST(d AS DECIMAL(10, 0))"),
     ],
@@ -99,14 +106,66 @@ def test_cast_of_an_unknown_type(session):
         assert session._conn.execute(sql).fetchall() == [expected]
 
 
-def test_sql_stays_short_when_casts_are_nested(session):
-    value = "a"
-    for _ in range(8):
-        value = f"CAST(F({value}) AS INT)"
+def test_casts_of_subqueries_next_to_a_lambda(session):
+    # With SQLGlot 30.2 and DuckDB 2, SQLFrame parses the exported SQL again to write the lambda
+    df = session.sql(
+        "SELECT TRANSFORM(ARRAY(1), x -> x + 1) AS a, CAST((SELECT 1.9D) AS INT) AS b,"
+        " CAST(SIGN((SELECT 1.9D)) * 1.9D AS INT) AS c,"
+        " CAST((SELECT ARRAY(1.9D)) AS ARRAY<INT>) AS d"
+    )
+
+    assert tuple(df.collect()[0]) == ([2], 1, 1, [1])
+    for optimize in (True, False):
+        sql = df.sql(dialect=DuckDB(version=duckdb.__version__), optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [([2], 1, 1, [1])]
+
+
+@pytest.mark.parametrize("target", ["INT", "BIGINT", "ARRAY<INT>"])
+@pytest.mark.parametrize(
+    "value, mentions",
+    [
+        # DuckDB runs these once, even if they are mentioned for every type that they could have
+        ("seed", 5),
+        ("SUM(seed)", 5),
+        # But it can run these for every mention
+        ("(SELECT seed)", 1),
+        ("(SELECT MAX(seed) FROM u)", 1),
+        ("(SELECT MAX(seed) FROM u WHERE u.k = t.k)", 1),
+        ("SUM(seed) OVER (PARTITION BY k)", 1),
+        ("EXPLODE(seed)", 1),
+        ("MACRO_WITH_A_WINDOW(seed)", 1),
+    ],
+)
+def test_sql_stays_short_when_casts_are_nested(session, value, mentions, target):
+    for _ in range(5):
+        value = f"CAST(SIGN({value}) AS {target})"
 
     sql = session._to_sql(parse_one(f"SELECT {value} AS a FROM t", read="spark"))
 
-    assert len(sql) < 8 * 500
+    assert sql.count("seed") == mentions
+    assert len(sql) < 5 * 600
+
+
+@pytest.mark.parametrize(
+    "value, mentions",
+    [("i", 5), ("SUM(i)", 5), ("CAST(i AS INT)", 1), ("SUM(i) OVER ()", 1), ("EXPLODE(i) + 1", 1)],
+)
+def test_cast_of_an_alias(session, value, mentions):
+    # DuckDB puts the value in the place of an alias, for every mention
+    query = (
+        f"SELECT {value} AS v, v + 1 AS alias, CAST(alias AS INT) AS a FROM t"
+        " ORDER BY CAST(alias AS INT)"
+    )
+
+    sql = session._to_sql(parse_one(query, read="spark"))
+
+    assert sql.count("alias") == 1 + 2 * mentions
+
+
+def test_cast_of_a_column_that_is_also_an_alias(session):
+    # The value of the alias shows that there is a column too, which DuckDB prefers
+    sql = session._to_sql(parse_one("SELECT CAST(c AS INT) AS c, CAST(c AS INT) AS d FROM t"))
+    assert "LIST_PACK" not in sql
 
 
 @pytest.mark.parametrize("dialect", ["spark", "databricks", "bigquery", "postgres", "snowflake"])

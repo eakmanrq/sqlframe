@@ -106,6 +106,8 @@ class DuckDBDataFrameReader(
             exp.select(*select_columns).from_(f"{from_clause} AS {self._LOAD_SOURCE_ALIAS}"),
             qualify=False,
         )
+        for cast in df.expression.find_all(exp.Cast):
+            cast.set("applies_schema", True)  # Spark doesn't cut off fractions here
         if select_columns == [exp.Star()]:
             return self.load(path=path, format=format, schema=df.schema, **merged_options)
         df.display_name_mapping.update(zip(df._columns, column_mapping))

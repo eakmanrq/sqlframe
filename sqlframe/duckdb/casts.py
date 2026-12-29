@@ -15,8 +15,6 @@ from itertools import chain
 
 from sqlglot import exp
 
-from sqlframe.base.readerwriter import _BaseDataFrameReader
-
 
 class _Kind(IntEnum):
     """What a value is. Of two numbers, an operation returns the higher kind."""
@@ -32,7 +30,7 @@ class _Kind(IntEnum):
 _Type = t.Optional[t.Tuple[_Kind, int]]
 
 _WHOLE_NUMBERS = exp.DataType.SIGNED_INTEGER_TYPES | exp.DataType.UNSIGNED_INTEGER_TYPES
-# Spark casts a decimal to these types through a double, which can round a very long fraction up
+# Spark casts a decimal to these types through the nearest double, which can be a whole number
 _THROUGH_DOUBLE = {exp.DataType.Type.TINYINT, exp.DataType.Type.SMALLINT, exp.DataType.Type.INT}
 
 _KINDS: t.Dict[_Kind, t.Tuple[t.Type[exp.Expr], ...]] = {
@@ -91,6 +89,9 @@ _SAME_KIND = (
     exp.Sum,
     exp.Window,
 )
+# DuckDB can run these for every mention. A function that SQLGlot doesn't know can be a macro with
+# one of the others in it.
+_RUN_PER_MENTION = (exp.Window, exp.UDTF, exp.Query, exp.Anonymous)
 
 
 def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp.Expr:
@@ -107,11 +108,11 @@ def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp
         if type(cast) not in (exp.Cast, exp.TryCast) or not cast.args.get("truncates", by_default):
             continue
         target, depth = _unwrap(cast.to)
-        if target.this not in _WHOLE_NUMBERS or _is_reader_cast(cast):
+        if target.this not in _WHOLE_NUMBERS or cast.args.get("applies_schema"):
             continue
         source = types.get(cast.this)
-        if source == (_Kind.NULL, 0) or (depth and cast.this.find(exp.Query)):
-            continue  # SQLGlot 30.2 can't write a list that is made from a subquery
+        if source == (_Kind.NULL, 0):
+            continue
         if source is None or source[0] in (_Kind.DECIMAL, _Kind.DOUBLE) or source[1] != depth:
             changes.append((position, source))
     if not changes:
@@ -119,20 +120,43 @@ def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp
 
     expression = expression.copy()
     casts = list(expression.find_all(exp.Cast))
+    unknown = {id(casts[position]) for position, source in changes if source is None}
+    aliases = _aliases_to_mention_once(expression, unknown)
     for position, source in reversed(changes):  # A cast inside of another one goes first
-        _truncate(casts[position], source)
+        cast = casts[position]
+        _truncate(cast, source, aliases.get(id(cast.find_ancestor(exp.Select)), set()))
     return expression
 
 
-def _is_reader_cast(cast: exp.Cast) -> bool:
-    """Whether a reader added this cast to apply a schema. Spark doesn't cut off fractions there."""
-    column = cast.this
-    return (
-        isinstance(column, exp.Column) and column.table == _BaseDataFrameReader._LOAD_SOURCE_ALIAS
-    )
+def _aliases_to_mention_once(expression: exp.Expr, unknown: t.Set[int]) -> t.Dict[int, t.Set[str]]:
+    """
+    The aliases in each SELECT that stand for a value that a CASE should mention only once.
+
+    DuckDB replaces an alias with its value in the rest of the SELECT, such as in ORDER BY.
+
+    Args:
+        expression: The query.
+        unknown: The IDs of the casts that get a CASE.
+    """
+    result = {}
+    for select in expression.find_all(exp.Select):
+        aliases = result[id(select)] = set()
+        for projection in select.selects:
+            alias, names = projection.alias.lower(), _unqualified_names(projection)
+            # DuckDB prefers a column with the same name, such as the one in `CAST(x AS INT) AS x`
+            has_case = alias not in names and any(
+                id(cast) in unknown for cast in projection.find_all(exp.Cast)
+            )
+            if has_case or names & aliases or projection.find(*_RUN_PER_MENTION):
+                aliases.add(alias)
+    return result
 
 
-def _truncate(cast: exp.Cast, source: _Type) -> None:
+def _unqualified_names(value: exp.Expr) -> t.Set[str]:
+    return {column.name.lower() for column in value.find_all(exp.Column) if not column.table}
+
+
+def _truncate(cast: exp.Cast, source: _Type, aliases: t.Set[str]) -> None:
     value = cast.this
     target, depth = _unwrap(cast.to)
 
@@ -142,23 +166,33 @@ def _truncate(cast: exp.Cast, source: _Type) -> None:
     def truncate(number: exp.Expr) -> exp.Expr:
         return to_target(exp.Trunc(this=number))
 
-    def truncate_through_double(number: exp.Expr) -> exp.Expr:
-        return truncate(exp.cast(number, exp.DataType.Type.DOUBLE))
-
     def truncate_text(number: exp.Expr) -> exp.Expr:
+        """Cast a decimal that was cast to text, which shows all of its digits."""
+        if target.this in _THROUGH_DOUBLE:
+            # DuckDB 1.2 doesn't always find the nearest double of a decimal, but it does for text
+            return truncate(exp.cast(number, exp.DataType.Type.DOUBLE))
         # DuckDB rounds this to the digits before the point, however many there are
         zero = [exp.Literal.string("."), exp.Literal.string(".0")]
         return to_target(exp.func("REPLACE", number, *zero))
 
     if source and source[1] == depth:
-        is_exact = source[0] is _Kind.DOUBLE or target.this not in _THROUGH_DOUBLE
-        cast.replace(_for_each(value, depth, truncate if is_exact else truncate_through_double))
+        if source[0] is _Kind.DECIMAL and target.this in _THROUGH_DOUBLE:
+            text = exp.DataType.Type.TEXT
+            result = _for_each(value, depth, lambda number: truncate_text(exp.cast(number, text)))
+        else:
+            result = _for_each(value, depth, truncate)
+        cast.replace(result)
         return
 
-    # Only the branch for the type that DuckDB finds remains in its plan. The other branches have to
-    # be valid for that type too, which TRY_CAST makes sure of.
-    is_nested = value.find(exp.Typeof) and not value.find(exp.Query)
-    operand = exp.column("e") if is_nested else value
+    # DuckDB only runs the branch for the type that it finds. The other branches have to be valid
+    # for that type too, which TRY_CAST makes sure of.
+    #
+    # If DuckDB would run the value for every mention, the CASE takes it from a list with one item.
+    # A cast in the value needs that too, or the SQL multiplies with every cast around another one.
+    is_repeatable = not (
+        value.find(*_RUN_PER_MENTION, exp.Typeof) or _unqualified_names(value) & aliases
+    )
+    operand = value if is_repeatable else exp.column("e")
     brackets = "[]" * depth
     type_name = exp.Typeof(this=operand.copy())
     is_double = type_name.isin(f"FLOAT{brackets}", f"DOUBLE{brackets}")
@@ -169,16 +203,16 @@ def _truncate(cast: exp.Cast, source: _Type) -> None:
             this=operand.copy(), to=exp.DataType.build(f"{dtype}{brackets}", dialect="duckdb")
         )
 
-    doubles = _for_each(try_cast("DOUBLE"), depth, truncate)
-    if target.this in _THROUGH_DOUBLE:
-        result = exp.case().when(exp.or_(is_double, is_decimal), doubles)
-    else:
-        decimals = _for_each(try_cast("TEXT"), depth, truncate_text)
-        result = exp.case().when(is_double, doubles).when(is_decimal, decimals)
-    result = result.else_(type(cast)(this=operand.copy(), to=cast.to.copy()))
-    if is_nested:
-        # Mention the value only once, or the SQL multiplies with every cast inside of another one
-        result = exp.func("LIST_EXTRACT", _for_each(exp.array(value), 1, lambda _: result), "1")
+    result = (
+        exp.case()
+        .when(is_double, _for_each(try_cast("DOUBLE"), depth, truncate))
+        .when(is_decimal, _for_each(try_cast("TEXT"), depth, truncate_text))
+        .else_(type(cast)(this=operand.copy(), to=cast.to.copy()))
+    )
+    if not is_repeatable:
+        # SQLGlot 30.2 can't write LIST_VALUE with a subquery in it, but it leaves the alias alone
+        values = _for_each(exp.func("LIST_PACK", value), 1, lambda _: result)
+        result = exp.func("LIST_EXTRACT", values, "1")
     cast.replace(result)
 
 
@@ -186,15 +220,13 @@ def _for_each(value: exp.Expr, depth: int, convert: t.Callable[[exp.Expr], exp.E
     """Convert a value, or every value in a list."""
     if not depth:
         return convert(value)
-    return exp.Array(
-        expressions=[
-            exp.Comprehension(
-                this=_for_each(exp.column("e"), depth - 1, convert),
-                expression=exp.to_identifier("e"),
-                iterator=value,
-            )
-        ]
+    comprehension = exp.Comprehension(
+        this=_for_each(exp.column("e"), depth - 1, convert),
+        expression=exp.to_identifier("e"),
+        iterator=value,
     )
+    # SQLGlot 30.2 writes ARRAY(...) instead of [...] for an exp.Array that contains a subquery
+    return exp.Bracket(this=exp.Var(this=""), expressions=[comprehension], offset=1)
 
 
 class _Types:

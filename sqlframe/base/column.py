@@ -475,10 +475,14 @@ class Column:
         session = _BaseSession()
         if isinstance(dataType, DataType):
             dataType = dataType.simpleString()
-        expression = exp.cast(
-            self.column_expression, dataType, dialect=dialect or session.input_dialect
-        )
-        if session._is_duckdb and not truncates_casts(session.input_dialect):
+        dialect = dialect or session.input_dialect
+        column = self.column_expression.copy()
+        to = exp.DataType.build(dataType, dialect=dialect)
+        expression = exp.cast(column, to, copy=False, dialect=dialect)
+        # SQLGlot returns the column itself if it already has a cast to this type, which can be a
+        # cast that rounds like DuckDB
+        is_new = expression is not column
+        if is_new and session._is_duckdb and not truncates_casts(session.input_dialect):
             expression.set("truncates", True)
         return Column(expression)
 

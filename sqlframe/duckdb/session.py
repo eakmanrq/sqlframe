@@ -23,8 +23,17 @@ else:
     DuckDBPyConnection = t.Any
 
 
+def _array_sql(generator: DuckDB.Generator, array: exp.Array) -> str:
+    if array.expressions and isinstance(array.expressions[0], exp.Comprehension):
+        # SQLGlot 30.2 writes ARRAY(...) instead of [...] if there is a subquery in it
+        return f"[{generator.expressions(array, flat=True)}]"
+    return DuckDB.Generator.TRANSFORMS[exp.Array](generator, array)
+
+
 class _DuckDBV2(DuckDB):
     class Generator(DuckDB.Generator):
+        TRANSFORMS = {**DuckDB.Generator.TRANSFORMS, exp.Array: _array_sql}
+
         def lambda_sql(self, expression: exp.Lambda, *args, **kwargs) -> str:
             expression = expression.copy()
             expression.set("colon", True)
