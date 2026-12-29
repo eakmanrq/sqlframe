@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
 import sys
 import typing as t
 
+from sqlglot.helper import find_new_name, flatten
+
 from sqlframe.base.operations import Operation, group_operation, nested_operation, operation
+from sqlframe.base.util import get_names
 
 if sys.version_info >= (3, 11):
     from typing import Self
@@ -100,9 +104,32 @@ class _BaseGroupedData(t.Generic[DF]):
 
             # Create the base query with group by columns, pivot column, and aggregation columns
             select_cols = []
+            final_group_by_cols = []
+            aliases = {}
+            taken_names = get_names(
+                [
+                    *df.expression.selects,
+                    *[x.expression for x in flatten([self.group_by_cols, cols])],
+                    Column.ensure_col(self.pivot_col).expression,
+                ]
+            )
+            for value, col in itertools.product(self.pivot_values, cols):
+                # The names of the columns that the pivot adds
+                name = col.alias_or_name
+                taken_names |= {
+                    x.lower() for x in (f"{value}", f"{value}_{name}", f"{name}_{value}")
+                }
             # Add group by columns
-            for col in self.group_by_cols:
-                select_cols.append(col.expression)  # type: ignore
+            for i, col in enumerate(self.group_by_cols):
+                if col.is_alias:
+                    # An alias may be the name of another column, so it's only set after the pivot
+                    name = find_new_name(taken_names, f"__group_{i}__")
+                    aliases[name] = col.expression.args["alias"]
+                    select_cols.append(exp.alias_(col.column_expression, name))
+                    final_group_by_cols.append(exp.column(name))
+                else:
+                    select_cols.append(col.expression)
+                    final_group_by_cols.append(col.column_expression)
             # Add pivot column
             select_cols.append(Column.ensure_col(self.pivot_col).expression)
             # Add the value columns that will be aggregated
@@ -199,11 +226,10 @@ class _BaseGroupedData(t.Generic[DF]):
                         )
                     final_select_in_values.append(new_col)
 
-            expression = exp.select(
-                *[x.column_expression for x in self.group_by_cols] + final_select_in_values  # type: ignore
-            ).from_(subquery)
+            expression = exp.select(*final_group_by_cols + final_select_in_values).from_(subquery)
 
-            return self._df.copy(expression=expression)
+            df = self._df.copy(expression=expression)
+            return df._convert_leaf_to_cte()._with_aliases(aliases) if aliases else df
 
         if not self.group_by_cols or not isinstance(self.group_by_cols[0], (list, tuple, set)):
             expression = self._df.expression.group_by(

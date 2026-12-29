@@ -126,6 +126,15 @@ def get_tables_from_expression_with_join(expression: exp.Select) -> t.List[exp.T
     return [left_table] + other_tables
 
 
+def get_names(expressions: t.Iterable[exp.Expr]) -> t.Set[str]:
+    """Every name in the expressions, in lower case because many engines ignore the case of a name"""
+    return {
+        identifier.name.lower()
+        for expression in expressions
+        for identifier in expression.find_all(exp.Identifier)
+    }
+
+
 def to_csv(options: t.Dict[str, OptionalPrimitiveType], equality_char: str = "=") -> str:
     results = []
     for k, v in (options or {}).items():
