@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import re
 import typing as t
 
 from sqlglot import exp as expression
-from sqlglot.helper import ensure_list
+from sqlglot.helper import ensure_list, flatten
 
 from sqlframe.base.column import Column
 from sqlframe.base.util import (
@@ -1140,10 +1141,20 @@ def flatten_using_array_flatten(col: ColumnOrName) -> Column:
 
 
 def map_concat_using_map_cat(*cols: t.Union[ColumnOrName, t.Iterable[ColumnOrName]]) -> Column:
-    columns = list(flatten(cols)) if not isinstance(cols[0], (str, Column)) else cols  # type: ignore
-    if len(columns) == 1:
-        return Column.invoke_anonymous_function(columns[0], "MAP_CAT")  # type: ignore
-    return Column.invoke_anonymous_function(columns[0], "MAP_CAT", *columns[1:])  # type: ignore
+    columns = [Column.ensure_col(col) for col in flatten(cols)]
+    # A generated empty map is an identity. Its standalone VARCHAR default
+    # would otherwise force MAP_CAT to coerce a numeric sibling.
+    columns = [c for c in columns if not c.column_expression.meta.get("sqlframe_empty_map_concat")]
+    if not columns:
+        empty_map = Column(expression.Anonymous(this="OBJECT_CONSTRUCT")).cast(
+            "MAP(VARCHAR, VARCHAR)"
+        )
+        empty_map.column_expression.meta["sqlframe_empty_map_concat"] = True
+        return empty_map
+    # MAP_CAT takes exactly two maps
+    return functools.reduce(
+        lambda left, right: Column.invoke_anonymous_function(left, "MAP_CAT", right), columns
+    )
 
 
 def sequence_from_generate_series(
