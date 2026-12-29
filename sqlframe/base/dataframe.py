@@ -31,6 +31,8 @@ from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
     parenthesize_bitwise_not,
     replace_id_value,
+    separate_lambda_parameters,
+    set_container_type,
 )
 from sqlframe.base.util import (
     build_drop,
@@ -881,7 +883,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 # from array positions, even when query optimization is disabled.
                 # Array DPipe also needs ARRAY types so dialects like Trino do not
                 # coerce array `||` to VARCHAR CONCAT.
-                typed_expression = select_expression.copy()
+                typed_expression = separate_lambda_parameters(select_expression.copy())
                 # Adding projection aliases can change traversal order.
                 bracket_pairs = list(
                     zip(
@@ -911,22 +913,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 )
                 # Keep index expressions and the original query structure unchanged.
                 for bracket, typed_bracket in bracket_pairs:
-                    container_type = typed_bracket.this.type
-                    if isinstance(
-                        bracket.this,
-                        (
-                            exp.Binary,
-                            exp.Between,
-                            exp.In,
-                            exp.Exists,
-                            exp.Not,
-                            exp.BitwiseNot,
-                            exp.Case,
-                            exp.Cast,
-                        ),
-                    ):
-                        bracket.set("this", exp.Paren(this=bracket.this))
-                    bracket.this.type = container_type
+                    set_container_type(bracket, typed_bracket.this.type)
                 for dpipe, typed_dpipe in dpipe_pairs:
                     if typed_dpipe.type and typed_dpipe.type.is_type(exp.DataType.Type.ARRAY):
                         dpipe.set("safe", False)

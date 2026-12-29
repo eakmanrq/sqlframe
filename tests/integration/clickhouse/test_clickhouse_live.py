@@ -9,6 +9,7 @@ from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.session import _BaseSession
 from sqlframe.clickhouse import ClickHouseSession
 from sqlframe.clickhouse import functions as F
+from tests.lambda_cases import QUERIES, assert_rows
 
 pytestmark = pytest.mark.clickhouse
 
@@ -382,3 +383,10 @@ def test_uint8_schema_and_array_sort(clickhouse_session):
         assert [row.asDict() for row in nested.collect()] == [{"sorted_items": [1, 2, 3]}]
     finally:
         cursor.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("name", ["where_on_position", "map_key_in_next_select"])
+def test_index_next_to_lambda(clickhouse_session, name):
+    session, _ = clickhouse_session
+    build, expected = QUERIES[name]
+    assert_rows(session, build(session, F), expected)
