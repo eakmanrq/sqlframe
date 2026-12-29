@@ -869,19 +869,29 @@ def test_order_by_adds_an_original_column_to_the_ctes(standalone_session: Standa
 def test_order_by_adds_an_original_column_to_distinct_rows(standalone_session: StandaloneSession):
     source = _id_value_dataframe(standalone_session)
     distinct = source.select("id", F.col("id").alias("value")).distinct()
+    limited = distinct.orderBy(F.col("id").desc()).limit(5)
 
-    for df in (distinct, distinct.where("id > 0")):
+    for df, limit in (
+        (distinct, ""),
+        (distinct.where("id > 0"), ""),
+        (limited, " ORDER BY id DESC LIMIT 5"),
+    ):
         ordered = df.orderBy(source.value)
 
-        table, name = (cte.alias for cte in ordered.expression.ctes[-2:])
-        cte = (
-            _cte_texts(ordered)[-1].replace(f"{table}.id", "id").replace(f"{table}.value", "value")
-        )
-        assert cte == (
-            f"{name} AS (SELECT id, value, ANY_VALUE({table}.__hidden__) AS __hidden__"
-            f" FROM {table} GROUP BY 1, 2)"
-        )
+        # A limit is for the distinct rows, so it has to come after the filter
+        source_name, rows, numbers, name = (cte.alias for cte in ordered.expression.ctes[-4:])
+        assert _cte_texts(ordered)[-3:] == [
+            f"{rows} AS (SELECT id, value, {source_name}.__hidden__ AS __hidden__ FROM {source_name})",
+            f"{numbers} AS (SELECT {rows}.id, {rows}.value, {rows}.__hidden__, ROW_NUMBER() OVER"
+            f" (PARTITION BY {rows}.id, {rows}.value ORDER BY {rows}.id, {rows}.value) AS __row_number__"
+            f" FROM {rows})",
+            f"{name} AS (SELECT {numbers}.id, {numbers}.value, {numbers}.__hidden__ FROM {numbers}"
+            f" WHERE {numbers}.__row_number__ = 1{limit})",
+        ]
         assert _order_text(ordered) == f"ORDER BY {name}.__hidden__"
+        assert ordered.columns == ["id", "value"]
+        # The optimized SQL shows the names of the CTEs, so they can't be random
+        assert ordered.sql() == df.orderBy(source.value).sql()
 
 
 @pytest.mark.parametrize(
@@ -960,10 +970,12 @@ def test_order_by_rejects_an_original_column_that_is_gone(standalone_session: St
     source.createOrReplaceTempView("rejects_a_column")
     replaced = source.select("id", (source.value * 2).alias("value"))
     other = source.select("id", (source.value * 3).alias("value"))
+    twice = source.join(other, source.id == other.id).select(source.id, other.id)
     queries = (
-        "SELECT DISTINCT id, ROW_NUMBER() OVER (ORDER BY id) AS value FROM rejects_a_column",
         "SELECT id, COUNT(value) AS value FROM rejects_a_column GROUP BY id",
         "SELECT COUNT(id) AS id, MAX(value) AS value FROM rejects_a_column",
+        # Engines disagree about which `value` this sorts by, so another query can't do the same
+        "SELECT DISTINCT id, -value AS value FROM rejects_a_column ORDER BY -value LIMIT 5",
     )
 
     for df, column in (
@@ -975,6 +987,8 @@ def test_order_by_rejects_an_original_column_that_is_gone(standalone_session: St
         (source.join(replaced, "id", "left_semi"), replaced.value),
         (replaced, other.value),
         (replaced.where("id > 0"), other.value),
+        # Another query can't read a column if a second one has its name
+        (twice.distinct().limit(5), source.value),
         *((standalone_session.sql(query).where("id > 0"), source.value) for query in queries),
     ):
         for key in (column, column.desc(), F.abs(column)):

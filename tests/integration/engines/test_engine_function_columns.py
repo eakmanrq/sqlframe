@@ -79,6 +79,14 @@ def assert_ordered_rows(df, expected: t.List[t.Tuple]) -> None:
         assert rows == expected
 
 
+def assert_unoptimized_rows(df, expected: t.List[t.Tuple]) -> None:
+    """Like `assert_ordered_rows`, but without the optimized SQL. SQLGlot can't optimize unknown columns."""
+    assert [tuple(row) for row in df.collect()] == expected
+    if isinstance(df, BaseDataFrame):
+        sql = df.sql(dialect=df.session.execution_dialect, optimize=False)
+        assert [tuple(row) for row in df.session._collect(sql)] == expected
+
+
 def assert_table(df, types: t.Dict[str, str], expected: t.List[t.Tuple]) -> None:
     """The names and types of the columns, and every value of the rows in the order that they arrive"""
     fields = [(field.name, field.dataType.simpleString()) for field in df.schema.fields]
@@ -378,22 +386,26 @@ def test_order_by_keeps_the_values_of_the_unsorted_query(get_engine_session_and_
             assert_table(df.orderBy(column), types, [rows[key] for key in expected])
 
 
+def get_unknown_source(session, tmp_path, rows: t.List[t.Tuple[int, int]]):
+    """A DataFrame with the columns `a` and `b`, but SQLFrame doesn't know its columns"""
+    if isinstance(session, DuckDBSession):
+        path = tmp_path / "source.csv"
+        path.write_text("\n".join(["a,b", *[f"{a},{b}" for a, b in rows]]))
+        return session.sql(f"SELECT * FROM read_csv('{path}')")
+    if isinstance(session, (SparkSession, PySparkSession)):
+        structs = ", ".join(f"struct({a} AS a, {b} AS b)" for a, b in rows)
+        return session.sql(f"SELECT * FROM inline(array({structs}))")
+    pytest.skip("This test doesn't have a query for the engine")
+
+
 def test_order_by_keeps_a_reference_to_an_earlier_output(
     get_engine_session_and_spark, get_func, tmp_path
 ):
     session = get_engine_session_and_spark()
-    if isinstance(session, DuckDBSession):
-        path = tmp_path / "source.csv"
-        path.write_text("a,b\n2,20\n1,10")
-        query = f"SELECT * FROM read_csv('{path}')"
-    elif isinstance(session, (SparkSession, PySparkSession)):
-        query = "SELECT * FROM inline(array(struct(2 AS a, 20 AS b), struct(1 AS a, 10 AS b)))"
-    else:
-        pytest.skip("Not every engine supports such a reference, or one of these queries")
+    # Not every engine supports such a reference
+    unknown = get_unknown_source(session, tmp_path, [(2, 20), (1, 10)])
     abs, col = (get_func(name, session) for name in ("abs", "col"))
     known = session.createDataFrame([(2, 20), (1, 10)], "a int, b int")
-    # SQLFrame doesn't know the columns of this one
-    unknown = session.sql(query)
 
     for source in (known, unknown):
         for df, expected in (
@@ -402,12 +414,11 @@ def test_order_by_keeps_a_reference_to_an_earlier_output(
             (source.select(col("b").alias("A"), (col("a") + 1).alias("y")), [(10, 2), (20, 3)]),
         ):
             name = df.columns[0]
+            # SQLGlot can't optimize the reference to `X`, even without the sort
+            can_optimize = source is known and name == "A"
+            assert_sorted = assert_ordered_rows if can_optimize else assert_unoptimized_rows
             for column in (name, df[name], col(name) + 1, abs(name), abs(df[name]), abs("y")):
-                ordered = df.orderBy(column)
-                assert [tuple(row) for row in ordered.collect()] == expected
-                if isinstance(session, _BaseSession):
-                    sql = ordered.sql(dialect=session.execution_dialect, optimize=False)
-                    assert [tuple(row) for row in session._collect(sql)] == expected
+                assert_sorted(df.orderBy(column), expected)
 
 
 def get_replaced(session, col) -> t.Tuple[t.Any, t.Any]:
@@ -518,6 +529,200 @@ def test_order_by_original_column_of_duplicates(get_engine_session_and_spark, ge
             assert_table(df.orderBy(column), types, [(2, 3), (3, 1), (1, 2)])
             assert_table(df.orderBy(column).limit(2), types, [(2, 3), (3, 1)])
         assert_table(df.orderBy(abs("a")), types, [(3, 1), (1, 2), (2, 3)])
+
+
+@pytest.mark.parametrize("is_reversed", [False, True])
+def test_order_by_original_columns_of_the_same_row(
+    get_engine_session_and_spark, get_func, is_reversed
+):
+    session = get_engine_session_and_spark()
+    coalesce, lit = (get_func(name, session) for name in ("coalesce", "lit"))
+    data = [(1, None, 3), (1, 3, None), (2, 2, 2)]
+    source = session.createDataFrame(data[::-1] if is_reversed else data, "id int, a int, b int")
+    # Both rows of ID 1 have the same sums. Only `a` of one row and `b` of the other one add up to 6.
+    total = source.a + source.b
+    total_without_null = coalesce(source.a, lit(0)) + coalesce(source.b, lit(0))
+    ids = source.select("id").distinct()
+    replaced = source.select("id", total_without_null.alias("a"), lit(0).alias("b")).distinct()
+
+    for df, types, expected in (
+        (ids, {"id": "int"}, [(1,), (2,)]),
+        (replaced, {"id": "int", "a": "int", "b": "int"}, [(1, 3, 0), (2, 4, 0)]),
+    ):
+        for later in (df, df.where("id > 0")):
+            for key in (total, total_without_null):
+                assert_table(later.orderBy(key), types, expected)
+                assert_table(later.orderBy(key).limit(1), types, expected[:1])
+                assert_ordered_rows(later.orderBy(key.desc()), expected[::-1])
+    # The columns of the projection
+    assert_ordered_rows(replaced.orderBy(replaced.a + replaced.b), [(1, 3, 0), (2, 4, 0)])
+    assert_ordered_rows(replaced.orderBy((replaced.a + replaced.b).desc()).limit(1), [(2, 4, 0)])
+
+
+def test_order_by_several_original_columns_of_the_same_row(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs = get_func("abs", session)
+    # NULL comes first, so both rows of ID 1 come before ID 2. Their values without NULL, (3, 3), don't.
+    data = [(1, None, 3), (1, 3, None), (2, 3, 2)]
+
+    for rows in (data, data[::-1]):
+        source = session.createDataFrame(rows, "id int, a int, b int")
+        ids = source.select("id").distinct()
+        for df in (
+            ids.orderBy(source.a, source.b),
+            ids.where("id > 0").orderBy(abs(source.a), abs(source.b)),
+            # The second sort needs a column that the first one didn't
+            ids.orderBy(source.a).where("id > 0").orderBy(source.a, source.b),
+        ):
+            assert_table(df, {"id": "int"}, [(1,), (2,)])
+            assert_ordered_rows(df.limit(1), [(1,)])
+
+
+@pytest.mark.parametrize("name", ["a", "z"])
+def test_order_by_original_column_of_a_literal(get_engine_session_and_spark, get_func, name):
+    session = get_engine_session_and_spark()
+    abs, lit = (get_func(name, session) for name in ("abs", "lit"))
+    # `a` has several values for an ID, but the literal that replaces it only has one
+    source = session.createDataFrame([(1, 1), (1, 2), (2, 3)], "id int, a int")
+    replaced = source.select("id", lit(0).alias(name))
+    types = {"id": "int", name: "int"}
+
+    for df in (
+        replaced.distinct(),
+        replaced.distinct().where("id > 0"),
+        replaced.where("id > 0").distinct(),
+    ):
+        assert_rows(df, [(1, 0), (2, 0)])
+        for key in (source.a, abs(source.a)):
+            assert_table(df.orderBy(key, "id"), types, [(1, 0), (2, 0)])
+            assert_table(df.orderBy(key).limit(2), types, [(1, 0), (2, 0)])
+            assert_ordered_rows(df.orderBy(key.desc(), "id"), [(2, 0), (1, 0)])
+        assert_table(df.where("id > 5").orderBy(source.a), types, [])
+
+    literal = source.select(lit(0).alias(name)).distinct()
+    for df in (literal, literal.where(f"{name} = 0")):
+        assert_rows(df, [(0,)])
+        assert_table(df.orderBy(source.a), {name: "int"}, [(0,)])
+        assert_table(df.orderBy(abs(source.a).desc()).limit(2), {name: "int"}, [(0,)])
+    empty = source.where("id > 5").select(lit(0).alias(name)).distinct()
+    assert_table(empty.orderBy(source.a), {name: "int"}, [])
+
+
+def test_order_by_original_column_of_limited_duplicates(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    col = get_func("col", session)
+    source = session.createDataFrame(
+        [(1, 9, 0), (2, 5, 1), (2, 6, 1), (3, 1, 2), (3, 2, 2), (3, 3, 2)],
+        "id int, a int, b int",
+    )
+    ids = source.select("id").distinct()
+    renamed = source.select(col("id").alias("n"), col("b").alias("id")).distinct()
+
+    # The limit applies to the distinct rows, which it takes in the order of the first sort
+    for df in (
+        ids.orderBy(col("id").desc()).limit(2),
+        ids.orderBy(ids.id.desc()).limit(2),
+        ids.orderBy(source.id.desc()).limit(2),
+        ids.orderBy(source.a).limit(2),
+        ids.orderBy(col("id").desc()).limit(2).where("id > 0"),
+    ):
+        assert_table(df.orderBy(source.a.desc()), {"id": "int"}, [(2,), (3,)])
+        assert_ordered_rows(df.orderBy(source.a), [(3,), (2,)])
+    assert_ordered_rows(ids.limit(3).orderBy(source.a), [(3,), (2,), (1,)])
+    assert_ordered_rows(
+        renamed.orderBy(renamed.n.desc()).limit(2).orderBy(source.a.desc()), [(2, 1), (3, 2)]
+    )
+    # `withColumnRenamed` leaves the name as it's written here. The last one has another meaning before it.
+    for name, df in (
+        ("key", ids.withColumnRenamed("id", "Key")),
+        ("b", source.select("id", "b").distinct().drop("b").withColumnRenamed("id", "B")),
+        ("a", source.select(col("id").alias("a")).distinct().withColumnRenamed("a", "A")),
+    ):
+        for first in (col(name).desc(), -col(name), df[name].desc(), -df[name]):
+            limited = df.orderBy(first).limit(2)
+            assert_ordered_rows(limited.orderBy(source.a.desc()), [(2,), (3,)])
+            assert_ordered_rows(limited.where(col(name) > 0).orderBy(source.a), [(3,), (2,)])
+
+
+def test_order_by_original_column_of_duplicates_limited_by_a_field(
+    get_engine_session_and_spark, get_func
+):
+    session = get_engine_session_and_spark()
+    if isinstance(session, (PostgresSession, RedshiftSession)):
+        pytest.skip("Engine doesn't name the fields of a struct")
+    col, struct = (get_func(name, session) for name in ("col", "struct"))
+    source = session.createDataFrame([(1, 9), (2, 5), (2, 6), (3, 1)], "id int, a int")
+    source = source.select(struct("id").alias("s"), "a")
+    df = source.select("s").distinct()
+
+    for first in (col("s.id").desc(), -col("s.id"), df.s.id.desc(), -source.s.id):
+        ordered = df.orderBy(first).limit(2).orderBy(source.a.desc())
+        assert_ordered_rows(ordered.select(col("s.id")), [(2,), (3,)])
+
+
+def test_order_by_original_column_next_to_internal_names(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs = get_func("abs", session)
+    # SQLFrame uses these names for its own columns
+    types = {"id": "int", "__hidden__": "int", "__row_number__": "int"}
+    source = session.createDataFrame(
+        [(1, 7, 5, 3, 0), (2, 8, 6, 1, 1), (2, 8, 6, 2, 2), (3, 7, 9, 0, 3)],
+        "id int, __hidden__ int, __row_number__ int, a int, __hidden___2 int",
+    )
+    # This sorts by a column of the user that isn't in the result
+    limited = source.select("id").orderBy("__hidden__", "id").limit(2)
+    assert_ordered_rows(limited.orderBy(source.a), [(3,), (1,)])
+
+    distinct = source.select(*types).distinct()
+    expected = [(3, 7, 9), (2, 8, 6), (1, 7, 5)]
+
+    for df in (distinct, distinct.where("id > 0")):
+        ordered = df.orderBy(source.a)
+        assert_table(ordered, types, expected)
+        assert_table(ordered.select("*").limit(2), types, expected[:2])
+        again = ordered.where("id > 0").orderBy(abs(source["__hidden___2"]).desc())
+        assert_table(again, types, expected)
+        assert_table(df.orderBy(abs("__row_number__")), types, expected[::-1])
+    assert_rows(distinct.orderBy(source.a).union(distinct).distinct(), sorted(expected))
+    assert_rows(
+        distinct.orderBy(source.a).join(source.select("id", "a"), "id").where("a < 2"),
+        [(2, 8, 6, 1), (3, 7, 9, 0)],
+    )
+
+
+def test_order_by_original_column_of_distinct_ranks(
+    get_engine_session_and_spark, get_func, get_window
+):
+    session = get_engine_session_and_spark()
+    rank = get_func("rank", session)
+    window = get_window(session).orderBy("id")
+    source = session.createDataFrame([(1, 5), (1, 5), (2, 9), (3, 1)], "id int, a int")
+    ranked = source.select("id", rank().over(window).alias("n"))
+
+    # A window function can't use the result of another one in the same query
+    for df in (ranked.distinct(), ranked.distinct().where("id > 0")):
+        assert_ordered_rows(df.orderBy(source.a), [(3, 4), (1, 1), (2, 3)])
+        assert_ordered_rows(df.orderBy(source.a.desc()).limit(2), [(2, 3), (1, 1)])
+
+
+def test_order_by_column_of_distinct_rows_from_an_unknown_source(
+    get_engine_session_and_spark, get_func, tmp_path
+):
+    session = get_engine_session_and_spark()
+    source = get_unknown_source(session, tmp_path, [(2, 20), (1, 10), (2, 20), (3, 5)])
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+
+    for df in (
+        source.distinct(),
+        source.where("a > 0").distinct(),
+        source.distinct().where("a > 0"),
+    ):
+        for column in ("b", source.b, df.b, col("b") + 1, abs("b"), abs(source.b), abs(df.b)):
+            assert_unoptimized_rows(df.orderBy(column), [(3, 5), (1, 10), (2, 20)])
+    ids = source.select("a").distinct()
+    for df in (ids, ids.where("a > 0")):
+        for column in (source.b, abs(source.b)):
+            assert_unoptimized_rows(df.orderBy(column), [(3,), (1,), (2,)])
 
 
 def test_order_by_original_column_of_earlier_steps(get_engine_session_and_spark, get_func):

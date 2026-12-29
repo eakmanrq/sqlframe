@@ -10,7 +10,13 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlframe.base.column import Column
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.normalize import get_cte_names_from_from_clause, normalize
-from sqlframe.base.origin import Lineage, Step, get_query_ids, is_aggregate
+from sqlframe.base.origin import (
+    Lineage,
+    Step,
+    add_hidden_columns,
+    get_query_ids,
+    is_aggregate,
+)
 
 if t.TYPE_CHECKING:
     from sqlframe.base.dataframe import BaseDataFrame
@@ -107,7 +113,8 @@ class OrderResolver(t.Generic[DF]):
                 for name in self._get_projection(cte.this).named_selects:
                     self.column_tables.setdefault(name, set()).add(cte.alias_or_name)
         projection = self._get_projection(expression)
-        self.names = [] if expression.is_star else projection.named_selects
+        self.is_star = expression.is_star
+        self.names = [] if self.is_star else projection.named_selects
         self.values = {select.alias_or_name: select.unalias() for select in projection.selects}
         self.is_distinct = bool(expression.args.get("distinct"))
         group = expression.args.get("group")
@@ -209,9 +216,7 @@ class OrderResolver(t.Generic[DF]):
             self.df = self.df.copy()
             # It's still the same DataFrame for the columns that come from it
             self.df.join_on_uuid = join_on_uuid
-            with_expression = self.df.expression.args["with_"]
-            ctes = [lineage.add_columns(cte) for cte in with_expression.expressions]
-            with_expression.set("expressions", ctes)
+            add_hidden_columns(self.df.expression.args["with_"], lineage.hidden_columns)
 
     def _find_earlier_column(self, column: exp.Column, lineage: Lineage) -> t.Optional[exp.Expr]:
         """The column of an earlier DataFrame here, or nothing if its name is enough to find it"""
@@ -335,12 +340,13 @@ class OrderResolver(t.Generic[DF]):
         output = (resolved.parts[1:] if uuid else []) or resolved.parts
         current = self.df._ensure_and_normalize_cols([Column(resolved)])[0].column_expression
         source = self._add_table(current)
-        # A name that the projection has twice is ambiguous
-        if uuid not in (None, self.df.join_on_uuid) or self.names.count(output[0].name) != 1:
+        # A name that the projection has twice is ambiguous. `SELECT *` returns every column of the source.
+        is_output = self.is_star or self.names.count(output[0].name) == 1
+        if uuid not in (None, self.df.join_on_uuid) or not is_output:
             return Operand(column, source)
         source_column = source.find(exp.Column) or source
         value = self._add_table(self.values.get(output[0].name, exp.null()))
-        if source_column.sql(identify=True) == value.sql(identify=True):
+        if self.is_star or source_column.sql(identify=True) == value.sql(identify=True):
             # Spark doesn't know the table of a column anymore after DISTINCT
             is_misread = (
                 self.is_distinct and self._has_table(current) and isinstance(self.engine, Spark)

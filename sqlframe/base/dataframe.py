@@ -27,7 +27,7 @@ from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.operations import Operation, operation
-from sqlframe.base.origin import Origin, add_hidden_columns, set_new_id
+from sqlframe.base.origin import Origin, add_hidden_columns, get_output_name, set_new_id
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
     parenthesize_bitwise_not,
@@ -600,21 +600,18 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     seq_ids.append(sequence_id)
         return df.copy(expression=new_expression, sequence_id=sequence_id)
 
-    def _with_aliases(self, aliases: t.Mapping[str, t.Optional[exp.Expr]]) -> Self:
+    def _with_aliases(self, aliases: t.Mapping[str, exp.Identifier]) -> Self:
         """
-        Rename columns of the CTE that this DataFrame reads, or leave out the ones that have None as alias.
+        Rename columns of the CTE that this DataFrame reads.
 
         An alias can be the name of another column, so every column is qualified with the name of the CTE.
         """
         expression = _copy_sharing_ctes(self.expression)
         selects: t.List[exp.Expr] = []
         for column in expression.selects:
-            alias = aliases.get(column.name.lower(), column.args["this"])
-            if alias:
-                column.set("table", exp.to_identifier(self.latest_cte_name))
-                selects.append(
-                    column if alias is column.this else exp.alias_(column, alias, copy=False)
-                )
+            alias = aliases.get(column.name.lower())
+            column.set("table", exp.to_identifier(self.latest_cte_name))
+            selects.append(exp.alias_(column, alias, copy=False) if alias else column)
         expression.set("expressions", selects)
         return self.copy(expression=expression)
 
@@ -1513,25 +1510,25 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         expression = _copy_sharing_ctes(self.expression)
         names = [name.lower() for name in expression.named_selects]
         taken_names = get_names(expression.selects)
-        aliases: t.Dict[str, t.Optional[exp.Expr]] = {}
+        aliases: t.Dict[str, exp.Identifier] = {}
         selects: t.List[exp.Expr] = []
 
-        def add_name(name: str, alias: t.Optional[exp.Expr]) -> str:
+        def add_name(name: str) -> str:
             name = find_new_name(taken_names, name)
             taken_names.add(name)
-            aliases[name] = alias
             return name
 
         for select in expression.selects:
             if names.count(select.alias_or_name.lower()) > 1:
                 # The columns of a CTE need different names
-                name = add_name("__column__", select.args.get("alias") or select.this)
+                name = add_name("__column__")
+                aliases[name] = get_output_name(select)
                 select = exp.alias_(select.unalias(), name)
             selects.append(select)
         expression.set("expressions", selects)
-        hidden_columns = {add_name("__hidden__", None): column for column in hidden}
-        add_hidden_columns(expression, hidden_columns)
+        hidden_columns = {add_name("__hidden__"): column for column in hidden}
         df = self.copy(expression=expression)._convert_leaf_to_cte()
+        add_hidden_columns(df.expression.args["with_"], {df.latest_cte_name: hidden_columns})
         return df._with_aliases(aliases) if aliases else df, list(hidden_columns)
 
     @operation(Operation.ORDER_BY)
@@ -1581,7 +1578,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         ]
         if not order_by_columns:
             return df.copy()
-        return df.copy(expression=df.expression.order_by(*order_by_columns))
+        expression = df.expression.order_by(*order_by_columns)
+        # After DISTINCT, every name in it means a column of the projection. In the user's SQL, it may not.
+        expression.args["order"].meta["is_resolved"] = True
+        return df.copy(expression=expression)
 
     sort = orderBy
 

@@ -14,6 +14,7 @@ from uuid import uuid4
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name
 
+from sqlframe.base.normalize import get_cte_names_from_from_clause
 from sqlframe.base.util import get_names
 
 if t.TYPE_CHECKING:
@@ -70,16 +71,93 @@ def is_aggregate(expression: exp.Expr) -> bool:
     return isinstance(function, (exp.AggFunc, exp.Anonymous)) and not is_window_function
 
 
-def add_hidden_columns(query: exp.Select, columns: t.Mapping[str, exp.Expr]) -> None:
-    """Add columns to a query without changing its rows"""
-    if query.args.get("distinct") and columns:
-        # Rows without a difference in the other columns can have one in these. Spark takes any of them, too.
-        positions = [exp.Literal.number(i + 1) for i in range(len(query.selects))]
+def get_output_name(select: exp.Expr) -> exp.Identifier:
+    """The name of a column that a query returns, as the query writes it"""
+    name = select.args.get("alias") if isinstance(select, exp.Alias) else select.this
+    return name if isinstance(name, exp.Identifier) else exp.to_identifier(select.alias_or_name)
+
+
+def add_hidden_columns(
+    with_expression: exp.With, hidden_columns: t.Mapping[str, t.Mapping[str, exp.Expr]]
+) -> None:
+    """Add columns to the CTEs with these names, without changing their rows"""
+    ctes: t.List[exp.CTE] = []
+    for cte in with_expression.expressions:
+        columns = hidden_columns.get(cte.alias_or_name)
+        if columns:
+            # Other DataFrames can share this CTE
+            cte = cte.copy()
+            query = cte.this.unnest()
+            for name, column in columns.items():
+                query.append("expressions", exp.alias_(column, name))
+            if query.args.get("distinct"):
+                ctes.extend(_replace_distinct(cte, len(columns), with_expression))
+        ctes.append(cte)
+    with_expression.set("expressions", ctes)
+
+
+def _replace_distinct(
+    cte: exp.CTE, hidden_count: int, with_expression: exp.With
+) -> t.List[exp.CTE]:
+    """
+    Replace the DISTINCT of a CTE, so that it ignores the last columns, which are hidden.
+
+    Rows that only differ in these columns become one row. Like in Spark, it has all of its hidden values
+    from the same one of them. For this, the CTE reads two new ones, which this returns: the rows, and the
+    rows with a number.
+    """
+    query = t.cast(exp.Select, cte.this.unnest())
+    names = [get_output_name(select) for select in query.selects]
+    number = find_new_name({name.name.lower() for name in names}, "__row_number__")
+    cte_names = {cte.alias_or_name for cte in with_expression.expressions}
+    rows_name, numbers_name = (
+        find_new_name(cte_names, f"{cte.alias_or_name}_{suffix}") for suffix in ("rows", "numbers")
+    )
+    rows, numbers = (
+        [exp.column(name, table=table) for name in names] for table in (rows_name, numbers_name)
+    )
+    visible_rows = rows[:-hidden_count]
+    window = exp.Window(
+        this=exp.RowNumber(),
+        partition_by=visible_rows,
+        # This doesn't choose a row, but Spark and Snowflake need an order. It has every column because
+        # SQLGlot would merge a window function into PARTITION BY otherwise.
+        order=exp.Order(expressions=[column.copy() for column in visible_rows]),
+    )
+    numbers_query = exp.select(*rows, exp.alias_(window, number)).from_(exp.table_(rows_name))
+    result = exp.select(*numbers).from_(exp.table_(numbers_name))
+    result = result.where(exp.column(number, table=numbers_name).eq(1))
+
+    # Old versions of SQLGlot would merge a random value into the window, which then gets another one. They
+    # don't merge a query that has DISTINCT, and the rows of the result are the same with it.
+    if not with_expression.find(exp.Rand, exp.Randn):
         query.set("distinct", None)
-        query.set("group", exp.Group(expressions=positions))
-        columns = {name: exp.AnyValue(this=column) for name, column in columns.items()}
-    for name, column in columns.items():
-        query.append("expressions", exp.alias_(column, name))
+    is_limited = _is_limited(query)
+    tables = get_cte_names_from_from_clause(query)
+    for key in ("order", "limit", "offset"):
+        modifier = query.args.get(key)
+        query.set(key, None)
+        # The limit is for the rows of the result. Without one, their order doesn't matter here.
+        if modifier and is_limited:
+            for column in modifier.find_all(exp.Column):
+                table, *fields = column.parts
+                if fields and table.name in tables:
+                    table.replace(exp.to_identifier(numbers_name))
+            result.set(key, modifier)
+
+    # `query` still computes the columns, so it keeps its ID
+    set_new_id(numbers_query)
+    set_new_id(result)
+    cte.set("this", result)
+    ids = {key: cte.args[key] for key in ("branch_id", "sequence_id") if key in cte.args}
+    return [
+        exp.CTE(this=select, alias=exp.TableAlias(this=exp.to_identifier(name)), **ids)
+        for name, select in ((rows_name, query), (numbers_name, numbers_query))
+    ]
+
+
+def _is_limited(query: exp.Query) -> bool:
+    return bool(query.args.get("limit") or query.args.get("offset"))
 
 
 class Output(t.NamedTuple):
@@ -165,11 +243,8 @@ class Query:
                     # Any of these queries can have another column
                     self.is_unclear = True
                 continue
-            name = select.args.get("alias") if isinstance(select, exp.Alias) else select.this
-            if not isinstance(name, exp.Identifier):
-                name = exp.to_identifier(select.alias_or_name)
             # `withColumnRenamed` leaves the names as the user wrote them
-            name = dialect.normalize_identifier(name.copy())
+            name = dialect.normalize_identifier(get_output_name(select).copy())
             column_id: t.Optional[ColumnId] = self.get_input_id(select.unalias())
             if "id" in select.meta:
                 column_id = (select.meta["id"], index)
@@ -232,14 +307,34 @@ class Query:
 
     def can_add_column(self) -> bool:
         """Whether this query can return any other column of the CTEs that it reads"""
-        distinct = self.select.args.get("distinct")
         return not (
             isinstance(self.expression, exp.SetOperation)
             or self.is_grouped()
             or self.select.is_star
-            # `add_hidden_columns` can't replace these with a GROUP BY
-            or (distinct and (distinct.args.get("on") or self.select.find(exp.Window)))
+            or (self.select.args.get("distinct") and not self._can_replace_distinct())
         )
+
+    def _can_replace_distinct(self) -> bool:
+        """Whether another query can read every column of this one, and the ones of its ORDER BY, by the name"""
+        order = self.select.args.get("order") if _is_limited(self.select) else None
+        return (
+            not self.select.args["distinct"].args.get("on")
+            # Every column needs a name, and only one can have it
+            and "" not in self._outputs
+            and all(self._outputs.values())
+            and (
+                not order
+                or order.meta.get("is_resolved", False)
+                or all(self._is_output(column) for column in order.find_all(exp.Column))
+            )
+        )
+
+    def _is_output(self, column: exp.Column) -> bool:
+        """Whether a name in the user's ORDER BY means the column that this query returns with it"""
+        output = self._outputs.get(column.name)
+        is_key = not column.table and isinstance(column.parent, exp.Ordered)
+        # In an expression, some engines look for the name in the source first
+        return output is not None and (is_key or output.id == self.get_input_id(column))
 
     def is_grouped(self) -> bool:
         """Whether a row stands for a group of rows"""
@@ -354,7 +449,8 @@ class Lineage:
             if column and step.can_add_column():
                 while step.next:
                     columns = self.hidden_columns.setdefault(step.query.name, {})
-                    taken_names = get_names(step.query.select.selects) | set(columns)
+                    # The query can also sort by a column that it doesn't return
+                    taken_names = get_names([step.query.select]) | set(columns)
                     name = next(
                         (name for name in columns if columns[name] == column),
                         find_new_name(taken_names, "__hidden__"),
@@ -364,12 +460,3 @@ class Lineage:
                     step = step.next
                 return column
         return None
-
-    def add_columns(self, cte: exp.CTE) -> exp.CTE:
-        """The CTE with its hidden columns"""
-        if cte.alias_or_name not in self.hidden_columns:
-            return cte
-        # Other DataFrames can share this CTE
-        cte = cte.copy()
-        add_hidden_columns(cte.this.unnest(), self.hidden_columns[cte.alias_or_name])
-        return cte
