@@ -433,20 +433,6 @@ def parenthesize_bitwise_not(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
-def set_input_tables(expression: exp.Expr) -> None:
-    """
-    Add the table to each column with `may_be_output` in its metadata.
-
-    An engine only takes an earlier output of the query if the table doesn't have the column. SQLGlot before
-    version 30.22 always takes the output.
-    """
-    inputs = [x for x in expression.find_all(exp.Column) if x.meta.get("may_be_output")]
-    for column in inputs:
-        select = column.parent_select
-        if select:
-            column.set("table", exp.to_identifier(select.args["from_"].alias_or_name))
-
-
 def replace_id_value(
     node: exp.Expression, replacement_mapping: t.Dict[exp.Identifier, exp.Identifier]
 ) -> exp.Expression:
