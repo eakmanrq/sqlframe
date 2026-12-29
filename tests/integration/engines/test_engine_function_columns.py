@@ -227,6 +227,22 @@ def test_order_by_replaced_column(get_engine_session_and_spark, get_func, aliase
         assert_ordered_ids(df.orderBy(old, new.desc()), [3, 2, 1])
 
 
+def test_order_by_replaced_dataframe_column(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    col, sum = (get_func(name, session) for name in ("col", "sum"))
+    source = session.createDataFrame(
+        [(1, "z", "b"), (2, "c", "d"), (3, "y", "c")], "id int, a string, b string"
+    )
+    df = source.select("id", col("b").alias("a"))
+    grouped = source.groupBy("a").agg(sum("id").alias("id"))
+
+    assert_ordered_rows(df.orderBy(df.a), [(1, "b"), (3, "c"), (2, "d")])
+    assert_ordered_rows(df.orderBy(df.a.desc(), "id"), [(2, "d"), (3, "c"), (1, "b")])
+    assert_ordered_rows(df.orderBy(df.a, ascending=False).limit(1), [(2, "d")])
+    assert_ordered_rows(df.orderBy(source.a), [(2, "d"), (3, "c"), (1, "b")])
+    assert_ordered_rows(grouped.orderBy(grouped.id), [("z", 1), ("c", 2), ("y", 3)])
+
+
 def test_order_by_replaced_array(get_engine_session_and_spark, get_func, aliased):
     session = get_engine_session_and_spark()
     col, size = (get_func(name, session) for name in ("col", "size"))
@@ -309,15 +325,19 @@ def test_order_by_computed_column(get_engine_session_and_spark, get_func, get_wi
 
 def test_order_by_after_join(get_engine_session_and_spark, get_func, aliased):
     session = get_engine_session_and_spark()
-    abs, length = (get_func(name, session) for name in ("abs", "length"))
+    abs, length, max = (get_func(name, session) for name in ("abs", "length", "max"))
     left = session.createDataFrame([(1, "zz"), (2, "c")], "id int, a string")
     right = session.createDataFrame([(1, "x"), (2, "xyz")], "id int, a string")
 
     selected = left.join(right, left.id == right.id).select(left.id, right.a)
+    renamed = left.join(right.withColumnRenamed("a", "b"), "id")
+    grouped = renamed.groupBy("a").agg(max("b").alias("b"))
     # Both sides have an `id` and an `a` here
     computed = left.join(right, left.id != right.id).withColumn("n", length(right.a) - 3)
 
     assert_ordered_rows(selected.orderBy(aliased(length("a"))), [(1, "x"), (2, "xyz")])
+    assert_ordered_rows(grouped.orderBy(aliased(length("a"))), [("c", "xyz"), ("zz", "x")])
+    assert_ordered_rows(grouped.orderBy(length("b").desc()), [("c", "xyz"), ("zz", "x")])
     assert_ordered_rows(
         computed.orderBy(aliased(abs("n"))), [(1, "zz", 2, "xyz", 0), (2, "c", 1, "x", -2)]
     )

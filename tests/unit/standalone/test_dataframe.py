@@ -665,6 +665,32 @@ def test_order_by_keeps_sql_that_finds_the_right_column(standalone_session: Stan
         assert _cte_texts(ordered) == _cte_texts(df)
 
 
+def test_order_by_keeps_sql_after_a_join(standalone_session: StandaloneSession):
+    left = _id_value_dataframe(standalone_session)
+    right = standalone_session.createDataFrame([(1, 3)], ["id", "size"])
+    joined = left.join(right, "id")
+    # The projection has the same `value`, but without the name of its table
+    grouped = joined.groupBy("value").agg(F.max("size").alias("size"))
+    table = joined.expression.args["from_"].this.name
+
+    for df in (joined, grouped):
+        for column, expected in (
+            ("value", f"ORDER BY {table}.value"),
+            (F.length("value").desc(), f"ORDER BY LENGTH({table}.value) DESC"),
+            (F.length("value"), f"ORDER BY LENGTH({table}.value) ASC"),
+        ):
+            ordered = df.orderBy(column)
+
+            assert _order_text(ordered) == expected
+            assert _cte_texts(ordered) == _cte_texts(df)
+
+    # Both sides have the same `id` here, so it doesn't matter which one it uses
+    selected = left.join(right, left.id == right.id).select(right.id)
+    ordered = selected.orderBy("id")
+    assert _order_text(ordered) == f"ORDER BY {table}.id"
+    assert _cte_texts(ordered) == _cte_texts(selected)
+
+
 def test_order_by_reads_a_replaced_column_from_a_cte(standalone_session: StandaloneSession):
     source = _id_value_dataframe(standalone_session)
     df = source.select("id", F.length("value").alias("value"))

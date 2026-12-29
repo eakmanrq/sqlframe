@@ -87,12 +87,12 @@ class OrderResolver(t.Generic[DF]):
         self.df = df
         expression = df.expression
         self.tables = get_cte_names_from_from_clause(expression)
-        self.table_columns = {
-            name
-            for cte in expression.ctes
-            if cte.alias_or_name in self.tables
-            for name in cte.this.named_selects
-        }
+        # The tables that have a column of this name
+        self.column_tables: t.Dict[str, t.Set[str]] = {}
+        for cte in expression.ctes:
+            if cte.alias_or_name in self.tables:
+                for name in cte.this.named_selects:
+                    self.column_tables.setdefault(name, set()).add(cte.alias_or_name)
         self.names = [] if expression.is_star else expression.named_selects
         self.values = {select.alias_or_name: select.unalias() for select in expression.selects}
         self.is_distinct = bool(expression.args.get("distinct"))
@@ -195,8 +195,10 @@ class OrderResolver(t.Generic[DF]):
         value = self._add_table(self.values.get(output[0].name, exp.null()))
         if source_column.sql(identify=True) == value.sql(identify=True):
             return Operand(column, source, output)
-        if is_key and len(output) == 1:
-            # A name by itself always means the column of the projection
+        # A name by itself always means the column of the projection. After a join, every name has a
+        # table, which `_resolve_ambiguous_columns` chooses.
+        is_name = len(self.tables) > 1 or not self._has_table(current)
+        if is_key and len(output) == 1 and is_name:
             return Operand(column, exp.column(output[0]), output)
         is_misread = (
             self._has_table(current)
@@ -214,6 +216,7 @@ class OrderResolver(t.Generic[DF]):
         if not isinstance(column, exp.Column):
             return column
         parts = column.parts
-        if len(self.tables) == 1 and parts[0].name in self.table_columns:
-            parts = [exp.to_identifier(next(iter(self.tables))), *parts]
+        tables = self.column_tables.get(parts[0].name, set())
+        if len(tables) == 1:
+            parts = [exp.to_identifier(next(iter(tables))), *parts]
         return build_column(*parts) if parts[0].name in self.tables else column
