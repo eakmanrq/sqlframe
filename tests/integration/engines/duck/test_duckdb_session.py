@@ -318,24 +318,33 @@ def test_dropna_uses_owning_session_dialect_after_session_switch(prepare, kwargs
     assert df.dropna(**kwargs).collect() == [Row(id=2, payload=3)]
 
 
-def test_try_to_timestamp_short_milliseconds():
+@pytest.mark.parametrize(
+    "function", ["to_timestamp", "to_timestamp_ntz", "sql", "try_to_timestamp"]
+)
+@pytest.mark.parametrize("fraction", ["7", "700"])
+def test_parse_milliseconds(function, fraction):
     session = DuckDBSession()
-    df = session.createDataFrame(
-        [("2024-01-02 09:05:06.7", "2024-01-02 09:05:06.700", "2024-01-02 09:05:06.700000")],
-        ["t", "millis", "micros"],
-    )
-    fmt = F.lit("yyyy-MM-dd HH:mm:ss.SSS")
+    value = f"2024-01-02 09:05:06.{fraction}"
+    fmt = "yyyy-MM-dd HH:mm:ss.SSS"
+    df = session.createDataFrame([(value,)], ["t"])
+
+    def parse():
+        if function == "sql":
+            return session.sql(f"SELECT to_timestamp('{value}', '{fmt}')").first()
+        column = getattr(F, function)("t", F.lit(fmt) if function == "try_to_timestamp" else fmt)
+        return df.select(column).first()
+
     if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
         with pytest.raises(ValueError, match="DuckDB 1.3"):
-            df.select(F.try_to_timestamp("t", fmt)).collect()
+            parse()
     else:
-        assert df.select(F.try_to_timestamp("t", fmt)).first() == (
-            datetime.datetime(2024, 1, 2, 9, 5, 6, 700000),
-        )
-    assert (
-        df.select(
-            F.to_timestamp("millis", "yyyy-MM-dd HH:mm:ss.SSS"),
-            F.try_to_timestamp("micros", F.lit("yyyy-MM-dd HH:mm:ss.SSSSSS")),
-        ).first()
-        == (datetime.datetime(2024, 1, 2, 9, 5, 6, 700000),) * 2
+        assert parse() == (datetime.datetime(2024, 1, 2, 9, 5, 6, 700000),)
+
+
+def test_try_to_timestamp_microseconds():
+    session = DuckDBSession()
+    df = session.createDataFrame([("2024-01-02 09:05:06.700000",)], ["t"])
+
+    assert df.select(F.try_to_timestamp("t", F.lit("yyyy-MM-dd HH:mm:ss.SSSSSS"))).first() == (
+        datetime.datetime(2024, 1, 2, 9, 5, 6, 700000),
     )

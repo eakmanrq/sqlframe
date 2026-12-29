@@ -48,9 +48,19 @@ def _millisecond_format(fmt: str, needs_mapping: bool) -> str:
     return fmt
 
 
-def _normalize_milliseconds(node: exp.Expr, needs_mapping: bool) -> exp.Expr:
+def _check_millisecond_parsing(duckdb_version: t.Tuple[int, ...]) -> None:
+    if duckdb_version < (1, 3):
+        raise ValueError("DuckDB 1.3 or later is required to parse Spark SSS time formats")
+
+
+def _normalize_milliseconds(
+    node: exp.Expr, needs_mapping: bool, duckdb_version: t.Tuple[int, ...]
+) -> exp.Expr:
     if node.arg_key == "format" and isinstance(node, exp.Literal) and node.is_string:
-        node.set("this", _millisecond_format(node.this, needs_mapping))
+        fmt = _millisecond_format(node.this, needs_mapping)
+        if isinstance(node.parent, exp.StrToTime) and "%f_three" in fmt:
+            _check_millisecond_parsing(duckdb_version)
+        node.set("this", fmt)
     return node
 
 
@@ -162,8 +172,7 @@ class DuckDBSession(
         if "%f_three" in fmt:
             import duckdb
 
-            if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
-                raise ValueError("DuckDB 1.3 or later is required to parse Spark SSS time formats")
+            _check_millisecond_parsing(tuple(map(int, duckdb.__version__.split(".")[:2])))
             return exp.Literal.string(
                 fmt.replace("%f_three", DuckDB.INVERSE_TIME_MAPPING["%f_three"])
             )
@@ -172,12 +181,15 @@ class DuckDBSession(
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
         import duckdb
 
-        duckdb_v2 = tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0)
+        duckdb_version = tuple(map(int, duckdb.__version__.split(".")[:2]))
+        duckdb_v2 = duckdb_version >= (2, 0)
         dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
         kwargs.setdefault("dialect", dialect)
         if isinstance(kwargs["dialect"], DuckDB) and isinstance(sql, exp.Expr):
             # Older SQLGlot leaves SSS in format literals, including those parsed from SQL.
-            sql = sql.transform(_normalize_milliseconds, self._needs_millisecond_mapping)
+            sql = sql.transform(
+                _normalize_milliseconds, self._needs_millisecond_mapping, duckdb_version
+            )
             sql = _truncate_str_to_unix(sql)
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
