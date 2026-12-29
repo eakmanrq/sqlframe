@@ -240,6 +240,32 @@ def test_order_by_replaced_array(get_engine_session_and_spark, get_func, aliased
     assert_ordered_rows(df.distinct().orderBy(aliased(size("a"))).limit(1), [(1, [1])])
 
 
+def test_order_by_replaced_array_elements(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    array_max, col = (get_func(name, session) for name in ("array_max", "col"))
+    source = session.createDataFrame(
+        [(1, [5], [2]), (2, [3], [4, 1])], "id int, a array<int>, x array<int>"
+    )
+    new_a = source.select("id", col("x").alias("a"))
+    new_x = source.select("id", col("a").alias("x"))
+
+    for df, column, expected in (
+        (new_a, array_max("a"), [1, 2]),
+        (new_a, array_max(new_a.a), [1, 2]),
+        (new_a, array_max(source.a), [2, 1]),
+        (new_x, array_max("x"), [2, 1]),
+    ):
+        for ordered, ids in (
+            (df.orderBy(aliased(column)), expected),
+            (df.orderBy(column.desc()), expected[::-1]),
+        ):
+            if isinstance(session, PostgresSession):
+                # This function is a query over the elements `x` here, and SQLGlot can't optimize that
+                assert [row[0] for row in ordered.collect()] == ids
+            else:
+                assert_ordered_ids(ordered, ids)
+
+
 def test_order_by_after_distinct(get_engine_session_and_spark, get_func, aliased):
     session = get_engine_session_and_spark()
     col, length = (get_func(name, session) for name in ("col", "length"))

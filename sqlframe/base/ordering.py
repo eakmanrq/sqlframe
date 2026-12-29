@@ -49,6 +49,18 @@ def is_constant(expression: exp.Expr) -> bool:
     )
 
 
+def get_variables(scope: t.Union[exp.Lambda, exp.Select]) -> t.FrozenSet[str]:
+    """The names that a lambda or a query over an array gives to the elements"""
+    if isinstance(scope, exp.Lambda):
+        return frozenset(variable.name for variable in scope.expressions)
+    from_clause = scope.args.get("from_") or exp.From()
+    return frozenset(
+        identifier.name
+        for identifier in from_clause.find_all(exp.Identifier)
+        if not isinstance(identifier.parent, (exp.Column, exp.Dot))
+    )
+
+
 class Operand(t.NamedTuple):
     """A column or an aggregate function in an ordering"""
 
@@ -134,20 +146,25 @@ class OrderResolver(t.Generic[DF]):
     def _find_operands(
         self, node: exp.Expr, variables: t.Optional[t.FrozenSet[str]] = None
     ) -> t.List[Operand]:
-        """The operands of an expression, without the variables of the lambda that it's in"""
-        if isinstance(node, exp.Query):
+        """The operands of an expression, without the variables of the lambda or query that it's in"""
+        if isinstance(node, exp.Query) and node.find(exp.Table):
+            # Its columns may be the ones of that table
             return []
         if isinstance(node, exp.Column):
             if node.parts[0].name in (variables or ()):
                 return []
             return [self._resolve_column(node)]
         inner_variables = variables
-        if isinstance(node, exp.Lambda):
-            inner_variables = (variables or frozenset()) | {x.name for x in node.expressions}
+        # Some functions, like `array_max` on PostgreSQL, are a query over the elements of an array
+        if isinstance(node, (exp.Lambda, exp.Select)):
+            inner_variables = (variables or frozenset()) | get_variables(node)
         operands = [
             operand
             for child in node.iter_expressions()
-            for operand in self._find_operands(child, inner_variables)
+            # The array in the FROM clause comes from outside of the query
+            for operand in self._find_operands(
+                child, variables if isinstance(child, exp.From) else inner_variables
+            )
         ]
         if (
             variables is None

@@ -5,6 +5,12 @@ import sqlglot
 from sqlglot import expressions as exp
 
 from sqlframe.base.exceptions import UnsupportedOperationError
+from sqlframe.base.function_alternatives import (
+    array_max_from_subquery,
+    array_min_from_subquery,
+    slice_bgutil,
+    sort_array_bgutil,
+)
 from sqlframe.standalone import functions as F
 from sqlframe.standalone.dataframe import StandaloneDataFrame
 from sqlframe.standalone.session import StandaloneSession
@@ -709,6 +715,47 @@ def test_order_by_keeps_the_variables_of_a_lambda(standalone_session: Standalone
     assert _order_text(ordered) == (
         f"ORDER BY SIZE(FILTER({cte_name}.value, value -> value > {cte_name}.id)) ASC"
     )
+
+
+@pytest.mark.parametrize(
+    "dialect, get_column, expected",
+    [
+        (
+            "postgres",
+            lambda: array_max_from_subquery("a"),
+            "(SELECT MAX(x) FROM UNNEST({cte}.a) AS x)",
+        ),
+        (
+            "postgres",
+            lambda: array_min_from_subquery("x"),
+            "(SELECT MIN(x) FROM UNNEST({cte}.x) AS x)",
+        ),
+        (
+            "bigquery",
+            lambda: F.size(sort_array_bgutil("x")),
+            "ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST({cte}.x) AS x ORDER BY x ASC))",
+        ),
+        (
+            "bigquery",
+            lambda: F.size(slice_bgutil("a", F.col("id"), 2)),
+            "ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST({cte}.a) AS x WITH OFFSET AS offset"
+            " WHERE offset BETWEEN ({cte}.id - 1) AND ({cte}.id + 2)))",
+        ),
+        # These are columns of the table
+        ("spark", lambda: F.abs(F.expr("(SELECT MAX(a) FROM t)")), "ABS((SELECT MAX(a) FROM t))"),
+    ],
+)
+def test_order_by_keeps_the_names_in_a_query(
+    standalone_session: StandaloneSession, dialect: str, get_column: t.Callable, expected: str
+):
+    source = _id_value_dataframe(standalone_session)
+    arrays = source.select("id", F.array("id").alias("a"), F.array("value").alias("x"))
+    df = arrays.select((F.col("id") * 2).alias("id"), F.col("x").alias("a"), F.col("a").alias("x"))
+
+    ordered = df.orderBy(get_column())
+
+    key = ordered.expression.args["order"].expressions[0].this
+    assert key.sql(dialect=dialect) == expected.format(cte=ordered.expression.ctes[-1].alias)
 
 
 def test_dropna_sql_avoids_num_nulls_helper_and_preserves_user_column(
