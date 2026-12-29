@@ -159,3 +159,17 @@ def test_order_by_function_of_function_results(name):
         for column in (F.abs(name), F.abs(df[name])):
             assert_called_once(df.orderBy(column), calls, expected)
             assert_called_once(df.orderBy(source.id * 0, column).limit(2), calls, expected[:2])
+
+
+@pytest.mark.parametrize("name", ["id", "value"])
+@pytest.mark.parametrize("constant", [0, 1, "text", None])
+def test_order_by_constant_column(constant, name):
+    # The first column has the opposite order, so this fails if the constant 1 is read as its position
+    source = DuckDBSession().createDataFrame([(1, 2, 3), (2, 1, 4)], "id int, a int, b int")
+    df = source.select("a", F.lit(constant).alias(name), "b")
+    without_b = source.select("a", F.lit(constant).alias(name))
+
+    assert_ordered_rows(df.orderBy(df[name], df.b), [(2, constant, 3), (1, constant, 4)])
+    assert_ordered_rows(
+        without_b.orderBy(without_b[name], source.b), [(2, constant), (1, constant)]
+    )

@@ -1188,6 +1188,11 @@ def test_order_by_literal(get_engine_session_and_spark, get_func):
     assert_ordered_ids(df.orderBy([3, 1], ascending=[False, True]), [1, 4, 2, 3])
     assert_ordered_ids(df.orderBy(2, lit(1).alias("id"), abs("n")), [1, 3, 4, 2])
 
+    # A column with a literal isn't a position either
+    for literal in (lit(1), lit(9), lit("s")):
+        constant = df.select("id", literal.alias("s"))
+        assert_ordered_ids(constant.orderBy(constant.s, constant.id.desc()), [4, 3, 2, 1])
+
 
 def test_order_by_aggregate(get_engine_session_and_spark, get_func, aliased):
     session = get_engine_session_and_spark()

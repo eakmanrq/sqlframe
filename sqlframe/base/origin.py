@@ -165,8 +165,9 @@ def merge_subqueries(expression: exp.Expr, *args: t.Any, **kwargs: t.Any) -> exp
     SQLGlot's rule with this name, but a column that `orderBy` reads in addition keeps its value.
 
     To merge a CTE, SQLGlot copies the code of a column to every place that reads it. A function can
-    return another value in each of them, and then the order or the DISTINCT doesn't fit the rows.
-    SQLGlot only knows some of these functions, so this keeps every CTE that calls one for the column.
+    return another value in each of them, and then the order or the DISTINCT doesn't fit the rows. A
+    constant in an ORDER BY can be the position of another column. SQLGlot only knows some of these
+    cases, so this keeps every CTE that has a function or a constant for the column.
     """
     # The names of the columns that are read more than once, by the ID of their query
     repeated_names: t.DefaultDict[int, t.Set[str]] = defaultdict(set)
@@ -183,8 +184,9 @@ def merge_subqueries(expression: exp.Expr, *args: t.Any, **kwargs: t.Any) -> exp
         names = repeated_names[id(query)]
         selects = [select for select in query.selects if select.alias_or_name in names]
         functions = [x for select in selects for x in select.find_all(exp.Func)]
+        has_constant = any(not select.find(exp.Column) for select in selects)
         # `createDataFrame` has a cast for every column
-        if all(isinstance(function, exp.Cast) for function in functions):
+        if not has_constant and all(isinstance(function, exp.Cast) for function in functions):
             columns += [x for select in selects for x in select.find_all(exp.Column)]
         elif not _is_limited(query):
             # SQLGlot doesn't merge a query with an offset, and this one has no effect
