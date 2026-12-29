@@ -279,6 +279,26 @@ def test_column_concat_array_get_item(get_engine_session_and_spark, get_func):
         assert [tuple(r) for r in opt_rows] == [(4, 5)]
 
 
+def test_column_concat_function_get_item(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    if isinstance(session, (BigQuerySession, SnowflakeSession)):
+        pytest.skip("concat is only supported for text")
+    lit = get_func("lit", session)
+    concat = get_func("concat", session)
+
+    df = session.range(1).select(lit([4, 5]).alias("a"), lit([77, 81]).alias("b"))
+    with_constant = concat("a", lit([6, 7]))[2]
+    result = df.where(with_constant == 6).select(
+        concat("a", "b")[1].alias("v1"), with_constant.alias("v2")
+    )
+
+    assert [tuple(r) for r in result.collect()] == [(5, 6)]
+
+    if isinstance(session, (DuckDBSession, PostgresSession)):
+        opt_rows = session._collect(result.sql(dialect=session.execution_dialect, optimize=True))
+        assert [tuple(r) for r in opt_rows] == [(5, 6)]
+
+
 def test_column_compound_predicate_operands(get_engine_session_and_spark, get_func):
     session = get_engine_session_and_spark()
     col = get_func("col", session)

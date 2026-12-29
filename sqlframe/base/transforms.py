@@ -697,6 +697,7 @@ def prepare_lookups(
     # Keep index expressions and the original query structure unchanged.
     for bracket, typed_bracket in bracket_pairs:
         container_type = typed_bracket.this.type
+        bracket.this.type = container_type
         if isinstance(
             bracket.this,
             (
@@ -708,10 +709,12 @@ def prepare_lookups(
                 exp.BitwiseNot,
                 exp.Case,
                 exp.Cast,
+                # DuckDB and Postgres write `a || b`. SQLGlot parenthesizes it only since 30.41.
+                exp.Concat,
             ),
         ):
             bracket.set("this", exp.Paren(this=bracket.this))
-        bracket.this.type = container_type
+            bracket.this.type = container_type
     for dpipe, typed_dpipe in dpipe_pairs:
         if typed_dpipe.type and typed_dpipe.type.is_type(exp.DataType.Type.ARRAY):
             dpipe.set("safe", False)

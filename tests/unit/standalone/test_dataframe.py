@@ -67,6 +67,18 @@ def test_map_from_entries_integer_keys_preserved_across_dialects(
     assert lookup.expressions == [exp.convert(key)]
 
 
+@pytest.mark.parametrize("optimize", [False, True])
+def test_index_of_concatenated_arrays_in_bigquery(optimize):
+    # BigQuery's CONCAT doesn't take arrays. SQLGlot knows that since 30.41.
+    pytest.importorskip("sqlglot", minversion="30.41")
+    session = StandaloneSession()
+    session.catalog.add_table("arrays", {"a": "ARRAY<INT>"})
+
+    sql = session.table("arrays").select(F.concat("a", "a")[0]).sql("bigquery", optimize=optimize)
+
+    assert "ARRAY_CONCAT(" in sql
+
+
 def test_container_type_annotator_preserves_metadata_and_schema_ownership():
     from sqlglot.dialects.dialect import Dialect
     from sqlglot.schema import MappingSchema

@@ -486,6 +486,25 @@ def test_concatenated_array_indexing_preserves_array_offsets(optimize):
 
 
 @pytest.mark.parametrize("optimize", [False, True])
+def test_concat_function_indexing_uses_whole_array(optimize):
+    session = DuckDBSession()
+    df = session.createDataFrame([([4, 5], [77, 81], {1: "uno"})], ["a", "b", "m"])
+    with_constants = F.concat("a", F.array(F.lit(6), F.lit(7)))
+    result = df.where(with_constants[2] == 6).select(
+        F.concat("a", "b")[1].alias("columns"),
+        with_constants[0].alias("first"),
+        with_constants[2].alias("constant"),
+        F.concat(F.array("m"), F.array("m"))[1][1].alias("map_key"),
+        F.concat(F.col("m")[1], F.lit("!")).alias("text"),
+    )
+
+    expected = [(5, 4, 6, "uno", "uno!")]
+    assert [tuple(r) for r in result.collect()] == expected
+    duck_sql = result.sql(dialect="duckdb", optimize=optimize)
+    assert session._conn.execute(duck_sql).fetchall() == expected
+
+
+@pytest.mark.parametrize("optimize", [False, True])
 def test_case_and_cast_array_indexing_and_isnull_expr(optimize):
     session = DuckDBSession()
     df = session.createDataFrame(

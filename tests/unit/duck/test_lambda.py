@@ -137,6 +137,7 @@ def lookup_table(session):
         (lambda df: F.size(F.filter(df.lists, lambda x: x[0] < df.x)) + 0, 2),
         # Without a lambda
         (lambda df: df.a[0], 3),
+        (lambda df: F.concat(df.a, F.array(F.lit(5), F.lit(6)))[2], 5),
         (lambda df: F.length(df.maps[0][2]) + 0, 3),
         (lambda df: F.when(df.x > 0, df.a)[1], 4),
         (lambda df: df.j[0][1].cast("int") + 0, 6),

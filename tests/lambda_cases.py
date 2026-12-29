@@ -243,6 +243,23 @@ FUNCTIONS: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         )[0][1],
         2,
     ),
+    # DuckDB joins arrays with `||`, which binds less tightly than a position.
+    "position_in_concat_with_filtered": (
+        lambda F: F.concat(F.filter("a", lambda x: x > 0), F.array(F.lit(5), F.lit(6)))[2],
+        5,
+    ),
+    "position_in_concat_in_lambda": (
+        lambda F: F.transform(F.array("a", "b"), lambda x: F.concat(x, F.array(F.lit(5)))[2]),
+        [5, 5],
+    ),
+    "position_in_transformed_concat_with_constant": (
+        lambda F: F.transform(F.array("a", "b"), lambda x: F.concat(x, F.array(F.lit(5))))[0][2],
+        5,
+    ),
+    "map_keys_in_text_concat": (
+        lambda F: F.transform(F.array(words(F)), lambda x: F.concat(x[1], F.lit("-"), x[2])),
+        ["uno-dos"],
+    ),
     "map_key_in_filtered_concat": (
         lambda F: F.filter(
             F.concat(F.array(words(F)), F.array(words(F))), lambda x: x[1].isNotNull()
