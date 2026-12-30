@@ -78,8 +78,9 @@ PLAIN_TEXT = re.compile(r"[+-]?\d+$|true$|false$|\d{4}-\d\d?-\d\d?($|[ T])", re.
 _REST = r"[=!](\\.|\((\\.|[^()\\])*\)|[^()\\])*\)"
 LOOKBEHIND = re.compile(r"(\\[^bB])|\\[bB]|\(\?<" + _REST)
 LOOKAHEAD = re.compile(r"(\\.)|\(\?" + _REST)
-WORD_EDGE = re.compile(r"(?<!\\)(\\\\)*\\[bB]")
 TEXT_START = re.compile(r"(?<!\\)(\\\\)*(\\A|(?<!\[)\^)")
+# Inline case-insensitive flag such as `(?i)` or `(?im)`, not `(?-i)`
+CASE_INSENSITIVE = re.compile(r"\(\?[a-zA-Z]*i")
 # A part of a pattern: an escape, a class such as `[a-z]`, or a character
 PATTERN_PART = re.compile(r"\\.|\[(?:\\.|[^\\\]])*\]|.", re.DOTALL)
 # Parts that only Java knows: a class in a class, `&&` in one, and `\v` for all line breaks
@@ -147,8 +148,13 @@ def _get_shared_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
             return "`.` and `$` in a pattern treat line breaks in another way"
         if any(ONLY_IN_JAVA.match(part) for part in parts):
             return "`\\v` and a class in a class mean something else in a pattern"
+        unclassed = "".join(part for part in parts if not part.startswith(("[", "\\")))
+        if CASE_INSENSITIVE.search(unclassed):
+            return "`(?i)` in a pattern matches uppercase and lowercase letters differently"
         if is_split and _can_match_nothing(pattern.name):
             return "`split` returns one element less if the pattern can match an empty text"
+        if any(part in ("\\b", "\\B") for part in parts):
+            return "`\\b` and `\\B` in a pattern don't match the edge of a word in the same way"
 
     is_overlap = isinstance(node, exp.ArrayOverlaps) or (
         isinstance(node, exp.GT)
@@ -247,6 +253,13 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
                     return KEEPS_DIGITS
                 if joins and not is_duckdb and part.is_type(TYPE.BOOLEAN):
                     return "`concat_ws` and `array_join` write `t` instead of `true`"
+
+    if not is_duckdb and isinstance(node, exp.Round) and not node.args.get("decimals"):
+        if any(
+            not x.is_number and x.is_type(*exp.DataType.FLOAT_TYPES)
+            for x in _get_operands(node.this)
+        ):
+            return "`round` of a double in SQL rounds halves to the even number"
 
     if isinstance(node, exp.TsOrDsToDate) and not node.args.get("format"):
         target = exp.DataType.build("date")
@@ -393,8 +406,6 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
         return "`concat_ws` doesn't join the elements of an array"
     if _get_name(node) == "REGEXP_SPLIT_TO_ARRAY":
         pattern = node.expressions[1].name
-        if WORD_EDGE.search(pattern):
-            return "`\\b` in a pattern isn't the edge of a word"
         if any(re.search(r"\\[wW]", part) for part in PATTERN_PART.findall(pattern)):
             return "`\\w` in a pattern also matches letters such as `é`"
         if _can_match_longer(pattern):
@@ -486,10 +497,13 @@ def _get_duckdb_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
         if _get_duckdb_version() >= (2, 0, 1) and _can_change(node, condition, [], [""]):
             return "`split` returns no elements for an empty text"
     if isinstance(node, exp.RegexpSplit) and _get_duckdb_version() < (2,):
-        if any(x.search(node.expression.name) for x in (TEXT_START, WORD_EDGE)):
+        if TEXT_START.search(node.expression.name):
             return "`split` takes the end of a match for the start of the text before DuckDB 2.0"
-    if isinstance(node, exp.RegexpExtractAll) and _can_have_empty_group(node):
-        if _can_change(node, condition, [None], [""]):
+    if isinstance(node, exp.RegexpExtractAll):
+        if _get_duckdb_version() < (2,) and node.expression.is_string:
+            if "\\z" in PATTERN_PART.findall(node.expression.name):
+                return "`\\z` in a pattern matches twice before DuckDB 2.0"
+        if _can_have_empty_group(node) and _can_change(node, condition, [None], [""]):
             return "`regexp_extract_all` returns NULL for a group that matches nothing"
     if isinstance(node, exp.JSONKeys) and _can_change(node, condition, [], None):
         return "`json_object_keys` returns an empty array instead of NULL without an object"
