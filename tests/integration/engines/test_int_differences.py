@@ -460,6 +460,18 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         BOTH,
         "rounds a fraction",
     ),
+    "round of a double in SQL": (
+        lambda F: F.expr("round(d - 0.2)"),
+        3.0,
+        ("postgres",),
+        "to the even number",
+    ),
+    "cast of round in SQL": (
+        lambda F: F.expr("CAST(round(d - 0.2) AS INT)"),
+        3,
+        ("postgres",),
+        "to the even number",
+    ),
     "text as int": (
         lambda F: only(F, "duckdb").col("s").cast("int"),
         2,
@@ -936,6 +948,9 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "ceil as int": (lambda F: F.ceil("d").cast("int"), 3),
     "floor as decimal": (lambda F: F.floor("d").cast("decimal(10, 2)").cast("string"), "2.00"),
     "round as int": (lambda F: F.round("d").cast("int"), 3),
+    "round of a half": (lambda F: F.round(F.col("d") - 0.2), 3.0),
+    "round of a half as int": (lambda F: F.round(F.col("d") - 0.2).cast("int"), 3),
+    "round of a decimal in SQL": (lambda F: F.expr("round(k - 0.2)").cast("int"), 6),
     "signum as int": (lambda F: F.signum("d").cast("int"), 1),
     "round": (lambda F: F.round("d", 1).cast("double"), 2.7),
     "constant as date": (JANUARY_5, datetime.date(2024, 1, 5)),
@@ -1275,6 +1290,9 @@ NOT_ON_DUCKDB = re.compile(r"\(\?<?[=!]|\\Z")
         (r"[.$\[]", "a.b$c[d", ["a", "b", "c", "d"], ()),
         (r"\.|\$", "a.b$c", ["a", "b", "c"], ()),
         (r"\\B", r"a\Bb", ["a", "b"], ()),
+        (r"\\b", r"a\bb", ["a", "b"], ()),
+        ("[(?i)]", "a?b", ["a", "b"], ()),
+        (r"\(\?i", "a(?ib", ["a", "b"], ()),
         ("(?=[A-Z])", "aBcD", ["a", "Bc", "D"], ()),
         ("(?<=[a-z])(?=[A-Z])", "aBCd", ["a", "BCd"], ()),
         ("(?<!^)(?=[A-Z])", "ABc", ["A", "Bc"], ()),
@@ -1288,8 +1306,8 @@ NOT_ON_DUCKDB = re.compile(r"\(\?<?[=!]|\\Z")
         (",|(?=b)", "a,b", ["a", "", "b"], ("postgres",)),
         (r"\b", "a", ["a", ""], BOTH),
         (r"\B", ",", [",", ""], BOTH),
-        (r"\Bb", "abb", ["a", "", ""], ("postgres", *DUCKDB_BEFORE_2)),
-        (r"\bb", "bb", ["", "b"], ("postgres", *DUCKDB_BEFORE_2)),
+        (r"\Bb", "ébb", ["é", "", ""], BOTH),
+        (r"\bb", "b éb", ["", " éb"], BOTH),
         ("^,", ",,a", ["", ",a"], DUCKDB_BEFORE_2),
         # What is a line break?
         ("-.*", "a-b\rc", ["a", "\rc"], BOTH),
@@ -1350,21 +1368,47 @@ def test_letters_in_pattern_of_split(session, pattern):
 
 
 @pytest.mark.parametrize(
-    "pattern, expected, is_different",
+    "pattern, text, expected",
     [
-        ("-.*", ["-b"], True),
-        ("-$", ["-"], True),
-        (r"\v", ["\r"], True),
-        ("[a-c&&[^b]]", ["a"], True),
-        ("[a-c]", ["a", "b"], False),
-        (r"\w-|[.$]", ["a-"], False),
+        ("(?i)é", "É,é", ["É,", ""]),
+        ("(?i)k", "a\u212ab", ["a\u212ab"]),
+        ("(?mi)é", "É,é", ["É,", ""]),
     ],
 )
-def test_pattern_of_regexp_extract_all(session, pattern, expected, is_different):
+def test_case_insensitive_pattern_of_split(session, pattern, text, expected):
+    F = Functions(session)
+    value = F.split(F.lit(text), pattern)
+    if isinstance(session, PySparkSession):
+        assert get_result(session, value) == [expected]
+    elif isinstance(session, DuckDBSession):
+        assert get_result(session, value) != [expected]
+        assert "uppercase and lowercase" in " ".join(get_differences(session, value))
+    else:
+        # On Postgres, whether `(?i)` folds non-ASCII letters depends on the locale of the database.
+        assert "uppercase and lowercase" in " ".join(get_differences(session, value))
+
+
+@pytest.mark.parametrize(
+    "pattern, text, expected, is_different",
+    [
+        ("-.*", "a-b\r", ["-b"], True),
+        ("-$", "a-\r", ["-"], True),
+        (r"\v", "a-b\r", ["\r"], True),
+        ("[a-c&&[^b]]", "a-b\r", ["a"], True),
+        (r"\ba", "a éa", ["a"], True),
+        (r"\Ba", "éa", ["a"], True),
+        ("(?i)é", "É,é", ["é"], True),
+        (r"\z", "a,b", [""], DUCKDB_VERSION < (2,)),
+        ("[a-c]", "a-b\r", ["a", "b"], False),
+        (r"\w-|[.$]", "a-b\r", ["a-"], False),
+        (r"\\b", r"a\bb", [r"\b"], False),
+        ("(?-i)a", "aA", ["a"], False),
+    ],
+)
+def test_pattern_of_regexp_extract_all(session, pattern, text, expected, is_different):
     if isinstance(session, PostgresSession):
         pytest.skip("Postgres has no regexp_extract_all()")
     F = Functions(session)
-    text = "a-\r" if pattern == "-$" else "a-b\r"
     value = F.regexp_extract_all(F.lit(text), F.lit(pattern), 0)
     result = get_result(session, value)
 
