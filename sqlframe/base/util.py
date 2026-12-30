@@ -17,6 +17,8 @@ from sqlglot.optimizer.qualify_columns import (
 )
 from sqlglot.schema import ensure_column_mapping as sqlglot_ensure_column_mapping
 
+from sqlframe.base.transforms import write_positions
+
 if t.TYPE_CHECKING:
     from pandas.core.frame import DataFrame as PandasDataFrame
     from pyspark.sql.dataframe import SparkSession as PySparkSession
@@ -530,6 +532,7 @@ def normalize_string(
         return normalized_expression.this
     if quote_identifiers:
         quote_identifiers_func(normalized_expression, dialect=to_dialect)
+    write_positions(normalized_expression, Dialect.get_or_raise(to_dialect))
     normalized_value = normalized_expression.sql(dialect=to_dialect, pretty=pretty)
     if isinstance(value, str) and is_pattern:
         for pos in star_positions:

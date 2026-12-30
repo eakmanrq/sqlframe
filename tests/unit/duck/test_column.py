@@ -505,6 +505,21 @@ def test_concat_function_indexing_uses_whole_array(optimize):
 
 
 @pytest.mark.parametrize("optimize", [False, True])
+def test_lookups_in_functions_that_sqlglot_types_again(optimize):
+    # SQLGlot's generator does that for these functions, and before 30.41 it forgot the types.
+    session = DuckDBSession()
+    df = session.createDataFrame([([4, 5], [77, 81], {1: 6, 2: 8})], ["a", "b", "m"])
+    result = df.select(
+        F.bit_and(F.col("m")[1]).alias("map_key"),
+        F.bit_or(F.concat("a", "b")[1]).alias("position"),
+    )
+
+    assert [tuple(r) for r in result.collect()] == [(6, 5)]
+    duck_sql = result.sql(dialect="duckdb", optimize=optimize)
+    assert session._conn.execute(duck_sql).fetchall() == [(6, 5)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
 def test_case_and_cast_array_indexing_and_isnull_expr(optimize):
     session = DuckDBSession()
     df = session.createDataFrame(

@@ -1,9 +1,13 @@
+import json
 import typing as t
+from importlib.metadata import version
+from unittest.mock import Mock, patch
 
 import pytest
 import sqlglot
 from sqlglot import expressions as exp
 
+from sqlframe.base.dataframe import OpenAIConfig
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.standalone import functions as F
 from sqlframe.standalone.dataframe import StandaloneDataFrame
@@ -79,6 +83,35 @@ def test_index_of_concatenated_arrays_in_bigquery(optimize):
     assert "ARRAY_CONCAT(" in sql
 
 
+@pytest.mark.parametrize("optimize", [False, True])
+def test_lookup_in_an_indexed_array_in_postgres(optimize):
+    # SQLGlot's generator adds the parentheses in `(ARRAY[...])[1]`. Before 30.41, it then typed the
+    # array again and forgot the types in it.
+    session = StandaloneSession()
+    session.catalog.add_table("numbers", {"a": "ARRAY<INT>", "j": "JSON"})
+    df = session.table("numbers").select(F.array(F.concat("a", "a")[1], F.col("j")[1])[0])
+
+    sql = df.sql("postgres", optimize=optimize, pretty=False, quote_identifiers=False)
+
+    assert "(ARRAY[(a || a)[2], j[1]])[1]" in sql.replace("numbers.", "")
+
+
+@pytest.mark.skipif(
+    tuple(map(int, version("sqlglot").split(".")[:2])) >= (30, 41),
+    reason="SQLGlot only adds 1 to positions in known arrays since 30.41",
+)
+def test_lookup_in_a_row_in_an_indexed_array_in_postgres():
+    # Postgres also calls an array with two dimensions `INT[]`, so the type of `a[1]` is wrong.
+    session = StandaloneSession()
+    session.catalog.add_table("numbers", {"a": "ARRAY<INT>"})
+
+    sql = (
+        session.table("numbers").select(F.array(F.col("a")[1][0])[0]).sql("postgres", pretty=False)
+    )
+
+    assert '(ARRAY["numbers"."a"[2][1]])[1]' in sql
+
+
 def test_container_type_annotator_preserves_metadata_and_schema_ownership():
     from sqlglot.dialects.dialect import Dialect
     from sqlglot.schema import MappingSchema
@@ -148,6 +181,51 @@ def test_container_type_annotator_preserves_metadata_and_schema_ownership():
 def test_hash_select_expression(standalone_employee: StandaloneDataFrame):
     expression = exp.select("cola").from_("table")
     assert standalone_employee._create_hash_from_expression(expression) == "t17051938"
+
+
+@pytest.mark.parametrize(
+    "config, expected_model",
+    [
+        ({"mode": "cte_only"}, "gpt-6-luna"),
+        ({"model": "gpt-6.2-sol"}, "gpt-6.2-sol"),
+        (OpenAIConfig(), "gpt-6-luna"),
+    ],
+)
+def test_sql_openai_config_cte_only(standalone_session: StandaloneSession, config, expected_model):
+    df = standalone_session.sql("WITH source AS (SELECT 1 AS id) SELECT id FROM source")
+    original_sql = df.sql()
+    parsed = sqlglot.parse_one(original_sql, read="spark").assert_is(exp.Select)
+    cte_name = parsed.ctes[0].alias_or_name
+    content = json.dumps({cte_name: "source_rows"})
+
+    with patch("openai.OpenAI") as openai:
+        create = openai.return_value.chat.completions.create
+        create.return_value.choices = [Mock(message=Mock(content=content))]
+        result = df.sql(openai_config=config)
+
+    create.assert_called_once()
+    assert create.call_args.kwargs["model"] == expected_model
+    assert result == original_sql.replace(cte_name, "source_rows")
+
+
+def test_sql_openai_config_full(standalone_session: StandaloneSession):
+    config = {"mode": "full"}
+    with patch("openai.OpenAI") as openai:
+        create = openai.return_value.chat.completions.create
+        create.return_value.choices = [Mock(message=Mock(content="SELECT 1 AS renamed"))]
+        result = standalone_session.sql("SELECT 1 AS id").sql(openai_config=config)
+
+    assert result == "SELECT 1 AS renamed"
+    assert config == {"mode": "full"}
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+def test_sql_empty_openai_config_behaves_like_none(standalone_session: StandaloneSession, optimize):
+    df = standalone_session.sql("WITH source AS (SELECT 1 AS id) SELECT id FROM source")
+    with patch("openai.OpenAI") as openai:
+        assert df.sql(openai_config={}, optimize=optimize) == df.sql(optimize=optimize)
+
+    openai.assert_not_called()
 
 
 def test_cte_hashing_preserves_qualified_source_and_its_alias(

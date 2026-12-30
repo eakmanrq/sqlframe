@@ -42,7 +42,8 @@ class DuckDBCatalog(
     TEMP_CATALOG_FILTER = exp.column("table_catalog").eq("temp")
 
     def _get_column_types(self, table: str) -> t.Dict[str, str]:
-        columns = self.session._collect(f"DESCRIBE {table}")
+        # DuckDB takes the table in `DESCRIBE tables` for a command.
+        columns = self.session._collect(f"DESCRIBE SELECT * FROM {table}")
         return {column["column_name"]: column["column_type"] for column in columns}
 
     def listFunctions(

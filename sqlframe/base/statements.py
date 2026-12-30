@@ -40,7 +40,6 @@ from sqlframe.base.lambdas import (
 )
 from sqlframe.base.transforms import (
     CONTAINER_TYPES,
-    TYPES_WITHOUT_OFFSET,
     ContainerTypeAnnotator,
     add_parentheses,
     is_one_based_lookup,
@@ -244,11 +243,11 @@ def _name_tables_of_columns(query: exp.Expr, schema: MappingSchema) -> None:
     for scope in traverse_scope(query):  # Subqueries come before the query around them.
         resolver = Resolver(scope, schema)
         known: t.Dict[str, str] = {}
-        unread = None
-        for table, _ in scope.references:
+        unread = []
+        for table, source in scope.references:
             columns = resolver.get_source_columns(table)
             if not columns or "*" in columns:
-                unread = unread or table
+                unread.append((table, source))
             for column_name in columns:
                 known.setdefault(column_name, table)
 
@@ -264,7 +263,9 @@ def _name_tables_of_columns(query: exp.Expr, schema: MappingSchema) -> None:
             if len(parts) > 2 and parts[0].name in visible:
                 table, parts = parts[0].name, parts[1:]
             else:
-                table = known.get(parts[0].name) or unread
+                # A function doesn't return the columns in its own arguments.
+                others = (x for x, y in unread if column.find_ancestor(type(y)) is not y)
+                table = known.get(parts[0].name) or next(others, None)
             if table and len(parts) > 1:
                 column.replace(exp.Dot.build([exp.column(parts[0], table=table), *parts[1:]]))
             elif table:
@@ -286,6 +287,14 @@ def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
         joins=[exp.Join(this=source, on=statement.args["on"])] if source else None,
         where=statement.args.get("where"),
     )
+    for function in list(query.find_all(exp.Explode)):
+        parent = function.parent
+        if isinstance(parent, exp.Alias) and isinstance(parent.parent, exp.From):
+            # SQLFrame's array_max() and array_min() have this on Postgres. SQLGlot needs the same as
+            # for `FROM UNNEST(a) AS x(x)` to find out which columns are from the function.
+            name = parent.args["alias"]
+            alias = exp.TableAlias(this=name, columns=[name.copy()])
+            parent.replace(exp.Unnest(expressions=[function.this], alias=alias))
     schema = MappingSchema(dialect=_KEEP_NAMES)
     try:
         qualify_tables(query, dialect=session.input_dialect)
@@ -357,10 +366,6 @@ def _set_type(lookup: exp.Bracket, typed: exp.Bracket, session: _BaseSession) ->
             f"{str(container.type or 'unknown').lower()}. Cast it to its type first, for example "
             "with `.cast('map<int,string>')`."
         )
-    if container.is_type(*TYPES_WITHOUT_OFFSET):
-        # SQLGlot's generator replaces the types in some functions before 30.41. This keeps it from
-        # changing the key or position anyway.
-        lookup.set("json_access", True)
     lookup.this.type = container.type
     return None
 
@@ -407,9 +412,12 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     """
     engine, to_sql = session.execution_dialect, session._to_sql
     prepared = statement.copy()
-    lookups = list(prepared.find_all(exp.Bracket))
     for lambda_ in prepared.find_all(exp.Lambda):
         rename_ambiguous_parameters(lambda_, are_columns_qualified=True)
+    if not engine.INDEX_OFFSET:
+        return prepared  # It counts from 0 like Spark.
+
+    lookups = list(prepared.find_all(exp.Bracket))
     for lookup in lookups:
         # DuckDB doesn't need them for these.
         if not (session._is_duckdb and isinstance(lookup.this, (exp.Case, exp.Cast))):
@@ -421,21 +429,23 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         or (prepared != statement and to_sql(prepared) != to_sql(statement))
     )
 
-    uses_type = _needs_offset if is_new else _depends_on_type
-    uses_types = any(uses_type(lookup, engine) for lookup in lookups)
-    if not (is_new or uses_types):
+    if not (is_new or any(_depends_on_type(lookup, engine) for lookup in lookups)):
         return statement
 
-    # `_annotate` moves the parts of this copy, so find out before which ones belong together.
+    # `_annotate` moves the parts of this copy, so find out before which ones belong together. That
+    # only works for equal trees: `lookups` is in the order from before the parentheses.
     typed = prepared.copy()
     typed_nodes = list(zip(typed.walk(), prepared.walk()))
-    typed_lookups = list(zip(lookups, typed.find_all(exp.Bracket)))
+    typed_lookups = [
+        (lookup, typed_lookup)
+        for typed_lookup, lookup in typed_nodes
+        if isinstance(lookup, exp.Bracket)
+    ]
     conditions, values = (
         list(zip(*map(get_parts, (statement, prepared, typed))))
         for get_parts in (_get_conditions, _get_values)
     )
-    if uses_types:
-        _annotate(typed, session)
+    _annotate(typed, session)
 
     problems = [_set_type(lookup, typed_lookup, session) for lookup, typed_lookup in typed_lookups]
     if session._is_duckdb:
@@ -445,7 +455,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         if _has_wrong_position(lookup, typed_lookup, session):
             if is_new or _depends_on_type(lookup, engine):
                 _count_from_one(lookup, session)
-            elif engine.INDEX_OFFSET:
+            else:
                 typed_lookup.meta[DIFFERENCE] = (
                     "positions start at 1 there, and SQLFrame only converts plain numbers"
                 )

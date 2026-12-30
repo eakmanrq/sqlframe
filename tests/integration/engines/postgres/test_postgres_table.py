@@ -190,6 +190,76 @@ def test_known_type(session, table, condition, ids):
     check(session, table, condition, ids)
 
 
+# Python's `a[1]` is '30' and `j[1]` is 'one' in row 1. If the two lookups swap their types, they are
+# in row 2.
+NESTED = """SELECT * FROM (VALUES
+    (1, 0, ARRAY['10', '30'], '["-", "one", "two"]'::JSONB),
+    (2, 0, ARRAY['30', '10'], '["-", "two", "one"]'::JSONB)
+) AS v(id, x, a, j)"""
+# (a lookup that contains another one, one of another type)
+MIXED = {
+    "concat": (
+        lambda t: F.concat(F.array(t["a"][1]), F.array(F.lit("-")))[0] == "30",
+        lambda t: F.upper(F.lower(t["j"][1].cast("string"))) == '"ONE"',
+    ),
+    "cast": (
+        lambda t: F.expr("CAST(array(a[1]) AS ARRAY<STRING>)[0] = '30'"),
+        lambda t: F.upper(F.lower(t["j"][1].cast("string"))) == '"ONE"',
+    ),
+    "case": (
+        lambda t: F.expr("CASE WHEN id > 0 THEN array(a[1]) END[0] = '30'"),
+        lambda t: F.trim(F.upper(F.lower(t["j"][1].cast("string")))) == '"ONE"',
+    ),
+    "json in concat": (
+        lambda t: F.concat(F.array(t["j"][1].cast("string")), F.array(F.lit("-")))[0] == '"one"',
+        lambda t: F.trim(F.trim(F.upper(F.lower(t["a"][1])))) == "30",
+    ),
+}
+
+
+@pytest.mark.parametrize("is_swapped", [False, True], ids=["in order", "swapped"])
+@pytest.mark.parametrize("kind", ["update", "delete"])
+@pytest.mark.parametrize("first, second", MIXED.values(), ids=MIXED)
+def test_lookups_of_several_types(session, first, second, kind, is_swapped):
+    session._execute(f"CREATE TABLE nested AS {NESTED}")
+    df, (row, other_row) = session.table("nested"), stored(session, "nested", "*")
+    condition = second(df) & first(df) if is_swapped else first(df) & second(df)
+
+    if kind == "update":
+        df.update({"x": F.lit(5)}, where=condition).execute()
+        assert stored(session, "nested", "*") == [(1, 5, *row[2:]), other_row]
+    else:
+        df.delete(condition).execute()
+        assert stored(session, "nested", "*") == [other_row]
+
+
+@pytest.mark.parametrize("first, second", MIXED.values(), ids=MIXED)
+def test_merge_with_lookups_of_several_types(session, first, second):
+    session._execute(f"CREATE TABLE nested AS {NESTED}")
+    check(session, "nested", lambda t: first(t) & second(t), [1])
+
+
+@pytest.mark.parametrize("j_type", ["jsonb", "int[]"])
+@pytest.mark.parametrize("js_type", ["jsonb[]", "text[]"])
+def test_lookup_in_cast_next_to_lookup_of_other_type(session, js_type, j_type):
+    # In row 1, `js[1]` is '[5, 6]' and `j[1]` is 30. If the lookups swap their types, the condition
+    # is only true for row 2.
+    j = lambda numbers: f"'[{numbers}]'" if j_type == "jsonb" else f"ARRAY[{numbers}]"
+    session._execute(
+        f"CREATE TABLE pairs (id INT, x INT, js {js_type}, j {j_type}); INSERT INTO pairs VALUES "
+        f"(1, 0, ARRAY['[1, 2]', '[5, 6]']::{js_type}, {j('0, 30, 10')}), "
+        f"(2, 0, ARRAY['[5, 6]', '[1, 2]']::{js_type}, {j('0, 10, 30')}), "
+        f"(9, 0, ARRAY['[7]', '[8]']::{js_type}, {j('700, 800')})"
+    )
+    in_cast = lambda t: F.element_at(t["js"][1].cast("jsonb"), F.lit(1)).cast("int")
+    other = lambda t: t["j"][1].cast("int")
+
+    pairs = session.table("pairs")
+    pairs.update({"x": in_cast(pairs) + other(pairs)}, where=pairs["id"] < 9).execute()
+    assert stored(session, "pairs") == [(1, 36), (2, 12), (9, 0)]
+    check(session, "pairs", lambda t: (in_cast(t) == 6) & ~(other(t) != 30), [1])
+
+
 # SQLFrame leaves these as `main` had them, because it doesn't know the type. This can miss a row.
 # (condition, the ids that change since SQLGlot 30.41, and the ones before)
 UNKNOWN = {
@@ -270,8 +340,24 @@ DIFFERENT = {
         "`array_remove`",
         [1, 9],
     ),
+    "size of split": (
+        lambda t: F.size(F.split(F.lit("a,b,c"), ",", 2)) == 3,
+        "limit of `split`",
+        [1, 4, 9],
+    ),
+    "element of split": (
+        lambda t: F.array_contains(F.split(F.lit("a,b,c"), ",", 2), "b"),
+        "limit of `split`",
+        [1, 4, 9],
+    ),
     "element_at from end": (lambda t: F.element_at(t["a"], -1) == 20, "position below 0", []),
     "less than": (lambda t: t["b"] < F.array(F.lit(701), F.lit(5)), "another order", [1, 4]),
+    # SQLFrame writes array_min() as a subquery. `a` and `b` are still the statement's columns.
+    "less than in subquery": (
+        lambda t: F.array_min(F.expr("least(a, b)")) == 1,
+        "another order",
+        [1],
+    ),
     "list as text": (lambda t: t["a"].cast("string") == "{30,10,20}", "as text", [1]),
     # Spark compares `[20, 5]` with the rows of the array, and Postgres 20 and 5 with all elements.
     "two dimensions": (
@@ -332,16 +418,89 @@ SAFE = {
     "array_append": lambda t: F.size(F.array_append(t["a"], 7)) == 4,
     "array_max": lambda t: F.array_max(t["a"]) == 30,
     "array_min": lambda t: F.array_min(t["a"]) == 10,
+    "lookup in array_max": lambda t: F.array_max(F.expr("array(a[0], 1)")) == 30,
     "concat of text": lambda t: F.concat(t["a"][0].cast("string"), F.lit("!")) == "30!",
     "two dimensions": lambda t: t["v"][1][0] == 30,
     "two dimensions with cast": lambda t: t["v"].cast("array<array<int>>")[1][0] == 30,
     "not NULL": lambda t: t["v"].isNotNull() & t["a"][1].isNotNull(),
+    "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
+    "limit of split below 0": lambda t: F.array_contains(F.split(F.lit("a,b,c"), ",", -1), "b"),
 }
 
 
 @pytest.mark.parametrize("condition", SAFE.values(), ids=SAFE)
 def test_condition_that_selects_the_same_rows_as_spark(session, condition):
     check(session, "lists", lambda t: changed_lookups(t) & condition(t), [1])
+
+
+def grouped(aggregate, size):
+    """Get a source with the ids for which the array that an aggregate returns has this size."""
+
+    def get_source(df):
+        return df.groupBy("id").agg(aggregate(df["n"]).alias("ns")).where(F.size("ns") == size)
+
+    return get_source
+
+
+def merges(session, get_source, where):
+    """Write 5 to the rows in `lists` that are in a source and, in ON or WHEN, meet a condition."""
+    session._execute(
+        "CREATE TABLE numbers (id INT, n INT); INSERT INTO numbers VALUES (1, 5), (1, NULL), (4, 5)"
+    )
+    target, source = session.table("lists"), get_source(session.table("numbers"))
+    on, update = target["id"] == source["id"], {"x": F.lit(5)}
+    yield target.merge(source, on & where(target), [WhenMatched().update(update)])
+    yield target.merge(source, on, [WhenMatched(where(target)).update(update)])
+
+
+# Row 1 is in these sources on Postgres, but not in Spark.
+# (source, a part of the error)
+DIFFERENT_SOURCES = {
+    "collect_list": (grouped(F.collect_list, 2), "keep values that are NULL"),
+    "collect_set": (grouped(F.collect_set, 2), "keep values that are NULL"),
+    "split": (
+        lambda df: df.where((df["n"] == 5) & (F.size(F.split(F.lit("a,b,c"), ",", 2)) == 3)),
+        "limit of `split`",
+    ),
+}
+
+
+@pytest.mark.parametrize("get_source, reason", DIFFERENT_SOURCES.values(), ids=DIFFERENT_SOURCES)
+def test_merge_with_source_that_could_have_other_rows(session, sent, get_source, reason):
+    before = stored(session, "lists", "*")
+    for merge in merges(session, get_source, changed_lookups):
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            merge.execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "lists", "*") == before
+
+
+@pytest.mark.parametrize(
+    "get_source",
+    [
+        grouped(lambda n: F.collect_list(F.coalesce(n, F.lit(7))), 2),
+        grouped(lambda n: F.collect_set(F.lit(7)), 1),
+        lambda df: grouped(F.collect_list, 1)(df.where(df["n"].isNotNull())),
+        lambda df: df.where((df["n"] == 5) & (F.size(F.split(F.lit("a,b,c"), ",")) == 3)),
+    ],
+    ids=["coalesce", "constant", "filter", "split"],
+)
+def test_merge_with_source_that_is_the_same_as_in_spark(session, get_source):
+    for merge in merges(session, get_source, changed_lookups):
+        merge.execute()
+        assert stored(session, "lists") == [(1, 5), (4, 0), (9, 0)]
+        session._execute("UPDATE lists SET x = 0")
+
+
+@pytest.mark.parametrize("get_source, reason", DIFFERENT_SOURCES.values(), ids=DIFFERENT_SOURCES)
+def test_merge_without_changed_lookups_still_runs(session, get_source, reason):
+    # This writes the same rows as before, which aren't the ones that Spark writes.
+    for merge in merges(session, get_source, lambda t: F.element_at(t["a"], 1) == 30):
+        merge.execute()
+        assert stored(session, "lists") == [(1, 5), (4, 0), (9, 0)]
+        session._execute("UPDATE lists SET x = 0")
 
 
 # `c[1]` is 20 in row 1 of both. A lookup for the other type finds it in row 2 or nowhere.

@@ -142,6 +142,76 @@ def test_known_type(session, table, condition, ids):
     check(session, table, condition, ids)
 
 
+# Python's `aa[1]` is [30] and `ms[1]` is 'one' in row 1. If the two lookups swap their types, they are
+# in row 2.
+NESTED = """SELECT * FROM (VALUES
+    (1, 0, [[10], [30]], [1], MAP {1: 'one', 2: 'two'}),
+    (2, 0, [[30], [10]], [1], MAP {1: 'two', 2: 'one'})
+) AS v(id, x, aa, b, ms)"""
+# (a lookup that contains another one, one of another type)
+MIXED = {
+    "not": (
+        lambda t: F.concat(t["aa"][1], t["b"])[0] == 30,
+        lambda t: ~(t["ms"][1] != "one"),
+    ),
+    "functions": (
+        lambda t: F.concat(t["aa"][1], t["b"])[0] == 30,
+        lambda t: F.upper(F.lower(t["ms"][1])) == "ONE",
+    ),
+    "end of concat": (
+        lambda t: F.concat(t["b"], t["aa"][1])[1] == 30,
+        lambda t: F.upper(F.lower(t["ms"][1])) == "ONE",
+    ),
+    "concat in concat": (
+        lambda t: F.concat(F.concat(t["aa"][1], t["b"]), t["b"])[0] == 30,
+        lambda t: F.trim(F.upper(F.lower(t["ms"][1]))) == "ONE",
+    ),
+    "three lookups": (
+        lambda t: F.concat(F.array(t["aa"][1][0]), t["b"])[0] == 30,
+        lambda t: F.trim(F.upper(F.lower(t["ms"][1]))) == "ONE",
+    ),
+    "map in concat": (
+        lambda t: F.concat(F.array(t["ms"][1]), F.array(F.lit("x")))[0] == "one",
+        lambda t: F.abs(F.abs(F.abs(t["aa"][1][0]))) == 30,
+    ),
+}
+
+
+@pytest.mark.parametrize("is_swapped", [False, True], ids=["in order", "swapped"])
+@pytest.mark.parametrize("kind", ["update", "delete"])
+@pytest.mark.parametrize("first, second", MIXED.values(), ids=MIXED)
+def test_lookups_of_several_types(session, first, second, kind, is_swapped):
+    session._conn.execute(f"CREATE TABLE nested AS {NESTED}")
+    df, (row, other_row) = session.table("nested"), stored(session, "nested", "*")
+    condition = second(df) & first(df) if is_swapped else first(df) & second(df)
+
+    if kind == "update":
+        df.update({"x": F.lit(5)}, where=condition).execute()
+        assert stored(session, "nested", "*") == [(1, 5, *row[2:]), other_row]
+    else:
+        df.delete(condition).execute()
+        assert stored(session, "nested", "*") == [other_row]
+
+
+@pytest.mark.parametrize("first, second", MIXED.values(), ids=MIXED)
+def test_merge_with_lookups_of_several_types(session, first, second):
+    skip_without_merge()
+    session._conn.execute(f"CREATE TABLE nested AS {NESTED}")
+    check(session, "nested", lambda t: first(t) & second(t), [1])
+
+
+@pytest.mark.parametrize("is_swapped", [False, True], ids=["in order", "swapped"])
+def test_update_stores_lookups_of_several_types(session, is_swapped):
+    session._conn.execute(f"CREATE TABLE nested AS {NESTED}")
+    df = session.table("nested")
+    number, letter = F.concat(df["aa"][1], df["b"])[0], F.ascii(F.lower(df["ms"][1]))
+
+    value = letter + number if is_swapped else number + letter
+    df.update({"x": value}, where=df["id"] == 1).execute()
+
+    assert stored(session, "nested") == [(1, 30 + ord("o")), (2, 0)]
+
+
 SUBQUERIES = {
     # `m` belongs to `unread` in all of these, whatever the statement's own `m` is.
     "in": "id IN (SELECT id FROM unread WHERE m[1] = 'one')",
@@ -407,6 +477,24 @@ def test_merge_of_two_tables_with_the_same_name(changing_session, old, new):
     assert stored(session, "orders") == [(1, 40), (2, 0), (3, 0)]
 
 
+@pytest.mark.parametrize("name", ["tables", "databases", "schemas", "variables"])
+@pytest.mark.parametrize("schema", ["main", "staging"])
+@OLD_AND_NEW
+def test_table_with_the_name_of_a_command(changing_session, name, schema, old, new):
+    """`DESCRIBE tables` lists all tables, not the columns of the one with this name."""
+    session = changing_session
+    session._conn.execute(f"SET VARIABLE v = 1; CREATE TABLE {name} AS {old}")
+    session._conn.execute(f"CREATE SCHEMA staging; CREATE TABLE staging.{name} AS {new}")
+    session.catalog.setCurrentDatabase(schema)
+
+    for table in (name, f"main.{name}", f"staging.{name}"):
+        df = session.table(table)
+        df.update({"x": df["c"][1]}, where=df["c"][1] == 20).execute()
+        assert stored(session, table) == [(1, 20), (2, 0), (3, 0)]
+        df.update({"x": F.lit(0)}).execute()
+    check(session, name, lambda t: t["c"][1] == 20, [1])
+
+
 def test_missing_table_does_not_get_the_type_of_another_one(changing_session):
     session = changing_session
     run = session._conn.execute
@@ -447,7 +535,7 @@ def test_types_are_only_read_if_needed(session, sent, condition, tables):
 
     delete.execute()
 
-    assert sorted(sent[:-1]) == [f'DESCRIBE "{table}"' for table in tables]
+    assert sorted(sent[:-1]) == [f'DESCRIBE SELECT * FROM "{table}"' for table in tables]
     assert sent[-1].startswith("DELETE")
 
 
@@ -532,6 +620,8 @@ def test_condition_with_lookup_that_could_select_other_rows(
         check(session, "lists", condition, ids_before)
 
 
+NEGATIVE = lambda column: F.filter(column, lambda v: v < 0)  # No list has such an element.
+
 # DuckDB selects other rows than Spark with these. Most only differ if a list, or an element in it,
 # is NULL.
 # (condition, a part of the error, the ids that the statement changes without other lookups)
@@ -591,6 +681,21 @@ DIFFERENT = {
         lambda t: F.array_join(F.array(F.lit(None).cast("string")), ",") == "",
         "`array_join`",
         [],
+    ),
+    "arrays_zip": (
+        lambda t: F.size(F.arrays_zip(NEGATIVE(t["a"]), NEGATIVE(t["b"]))) == 1,
+        "`arrays_zip`",
+        [1, 9],
+    ),
+    "limit of split": (
+        lambda t: F.size(F.split(F.lit("a,b,c"), ",", 2)) == 3,
+        "limit of `split`",
+        [1, 4, 9],
+    ),
+    "limit of split and position": (
+        lambda t: F.split(F.lit("a,b,c"), ",", 2)[1] == "b",
+        "limit of `split`",
+        [1, 4, 9],
     ),
     "less than": (lambda t: t["b"] < F.array(F.lit(701), F.lit(5)), "another order", [1]),
     "list as text": (lambda t: t["b"].cast("string") == "[701, NULL]", "as text", [9]),
@@ -655,6 +760,10 @@ SAFE = {
     "concat": lambda t: F.concat(t["a"], t["b"])[3] == 1,
     "element_at in concat": lambda t: F.element_at(F.concat(t["a"], t["b"]), 1) == 30,
     "not in array": lambda t: F.size(F.filter(t["a"], lambda v: v == 5)) == 0,
+    "arrays_zip": lambda t: F.size(F.arrays_zip(t["b"], F.array(F.lit(1)))) == 2,
+    "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
+    "limit of split below 0": lambda t: F.split(F.lit("a,b,c"), ",", -1)[1] == "b",
+    "element before the limit of split": lambda t: F.split(F.lit("a,b,c"), ",", 3)[1] == "b",
 }
 
 
@@ -700,6 +809,25 @@ def test_function_that_leaves_out_null_in_older_versions(
         check(session, "lists", changing, [1])
     else:
         check_refused(session, sent, "lists", changing, reason)
+
+
+def test_exists_in_sql(session, sent):
+    # Spark returns NULL if no element is 5 but one is NULL, and DuckDB returns false.
+    session._conn.execute(
+        "CREATE TABLE nulls AS SELECT 1 AS id, 0 AS x, [30, NULL] AS a, MAP {1: 5} AS m "
+        "UNION ALL SELECT 2, 0, [30, 10], MAP {1: 5}"
+    )
+    in_sql = lambda text: lambda t: changed_lookups(t) & F.expr(text)
+    for condition in (
+        lambda t: ~F.expr("exists(a, x -> x = 5)") & changed_lookups(t),
+        in_sql("NOT (x = 1 OR exists(a, x -> x = 5))"),
+        in_sql("exists(a, x -> x = 5) IS NULL"),
+    ):
+        check_refused(session, sent, "nulls", condition, "`exists` returns false instead of NULL")
+
+    if SQLGLOT_VERSION >= (30, 32):  # Older versions leave the condition of exists() out.
+        check(session, "nulls", in_sql("NOT coalesce(exists(a, x -> x = 10), false)"), [1])
+        check(session, "nulls", in_sql("exists(a, x -> x = 10)"), [2])
 
 
 def test_slice_in_sql(session, sent):
@@ -751,7 +879,7 @@ def test_risk_depends_on_the_type_when_the_statement_runs(changing_session, sent
     else:
         with pytest.raises(ValueError, match="from 1"):
             statement.execute()
-        assert sent == ['DESCRIBE "orders"']
+        assert [sql.startswith(READS_TYPES) for sql in sent] == [True]
         assert stored(session, "orders") == [(1, 0), (2, 0), (3, 0)]
 
 
@@ -809,6 +937,22 @@ def test_parameter_that_sql_took_for_something_else(session, sent, condition, re
         check_refused(session, sent, "lists", in_filter, reason)
     else:
         check(session, "lists", in_filter, [1])
+
+
+def test_column_in_argument_of_table_function(session, sent):
+    # A function can't return `a` itself, so this is the column of the statement's table.
+    check(session, "lists", lambda t: F.expr("(SELECT MAX(unnest) FROM UNNEST(aa[0])) = 10"), [1])
+    in_function = F.expr("(SELECT COUNT(*) FROM UNNEST(GREATEST(a, b))) > 0")
+    check_refused(
+        session, sent, "lists", lambda t: changed_lookups(t) & in_function, "another order"
+    )
+
+
+def test_types_are_known_without_a_lookup(session, sent):
+    # Before, `null` was NULL, so nothing selected a row.
+    in_filter = lambda t: F.size(F.filter(t["a"], lambda null: null == 30)) == 1
+    condition = lambda t: in_filter(t) & (t["b"] < F.array(F.lit(701), F.lit(5)))
+    check_refused(session, sent, "lists", condition, "another order")
 
 
 def test_parameter_with_the_name_of_a_qualified_column(session):
@@ -1061,6 +1205,13 @@ def test_value_with_lambda_and_condition_that_could_be_wrong(session, condition,
     df = session.table("orders2")
     with pytest.raises(ValueError, match=reason):
         df.update({"x": F.size(F.filter(df["ms"], ONES)) + 0}, where=condition(df))
+
+
+def test_value_with_lambda_and_condition_that_depends_on_type(session):
+    df = session.table("lists")
+    value = F.size(F.filter(df["a"], lambda v: v > 10)) + 0
+    with pytest.raises(ValueError, match="another order"):
+        df.update({"x": value}, where=df["b"] < F.array(F.lit(701), F.lit(5)))
 
 
 @pytest.mark.parametrize(

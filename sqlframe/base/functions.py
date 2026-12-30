@@ -14,6 +14,7 @@ from sqlglot.helper import flatten as _flatten
 
 from sqlframe.base.column import Column
 from sqlframe.base.decorators import func_metadata as meta
+from sqlframe.base.differences import IGNORED_LIMIT as _IGNORED_LIMIT
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.lambdas import lambda_parameter as _lambda_parameter
 from sqlframe.base.lambdas import rename_ambiguous_parameters as _rename_ambiguous_parameters
@@ -1953,10 +1954,11 @@ def split(str: ColumnOrName, pattern: str, limit: t.Optional[int] = None) -> Col
 
     session = _get_session()
 
-    if session._is_duckdb:
-        if limit is not None:
-            logger.warning("Limit is ignored since it is not supported in this dialect")
-        limit = None
+    if session._is_duckdb and limit is not None:
+        logger.warning("Limit is ignored since it is not supported in this dialect")
+        column = split(str, pattern)
+        column.column_expression.meta[_IGNORED_LIMIT] = limit
+        return column
 
     if session._is_bigquery or session._is_snowflake:
         return split_with_split(str, pattern, limit)
@@ -2738,10 +2740,8 @@ def map_concat(*cols: t.Union[ColumnOrName, t.Iterable[ColumnOrName]]) -> Column
     if session._is_snowflake:
         return map_concat_using_map_cat(*cols)
 
-    columns = list(flatten(cols)) if not isinstance(cols[0], (str, Column)) else cols  # type: ignore
-    if len(columns) == 1:
-        return Column.invoke_anonymous_function(columns[0], "MAP_CONCAT")  # type: ignore
-    return Column.invoke_anonymous_function(columns[0], "MAP_CONCAT", *columns[1:])  # type: ignore
+    columns = list(_flatten(cols))
+    return Column.invoke_anonymous_function(None, "MAP_CONCAT", *columns)
 
 
 @meta(unsupported_engines="postgres")

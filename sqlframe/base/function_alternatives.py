@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import re
 import typing as t
 
 from sqlglot import exp as expression
-from sqlglot.helper import ensure_list
+from sqlglot.helper import ensure_list, flatten
 
 from sqlframe.base.column import Column
+from sqlframe.base.differences import IGNORED_LIMIT
 from sqlframe.base.util import (
     get_func_from_session,
 )
@@ -840,9 +842,7 @@ def split_from_regex_split_to_array(
 ) -> Column:
     col_func = get_func_from_session("col")
 
-    if limit is not None:
-        logger.warning("Limit is ignored since it is not supported in this dialect")
-    return Column(
+    column = Column(
         expression.Anonymous(
             this="REGEXP_SPLIT_TO_ARRAY",
             expressions=[
@@ -851,6 +851,10 @@ def split_from_regex_split_to_array(
             ],
         )
     )
+    if limit is not None:
+        logger.warning("Limit is ignored since it is not supported in this dialect")
+        column.column_expression.meta[IGNORED_LIMIT] = limit
+    return column
 
 
 def split_with_split(str: ColumnOrName, pattern: str, limit: t.Optional[int] = None) -> Column:
@@ -1140,10 +1144,20 @@ def flatten_using_array_flatten(col: ColumnOrName) -> Column:
 
 
 def map_concat_using_map_cat(*cols: t.Union[ColumnOrName, t.Iterable[ColumnOrName]]) -> Column:
-    columns = list(flatten(cols)) if not isinstance(cols[0], (str, Column)) else cols  # type: ignore
-    if len(columns) == 1:
-        return Column.invoke_anonymous_function(columns[0], "MAP_CAT")  # type: ignore
-    return Column.invoke_anonymous_function(columns[0], "MAP_CAT", *columns[1:])  # type: ignore
+    columns = [Column.ensure_col(col) for col in flatten(cols)]
+    # A generated empty map is an identity. Its standalone VARCHAR default
+    # would otherwise force MAP_CAT to coerce a numeric sibling.
+    columns = [c for c in columns if not c.column_expression.meta.get("sqlframe_empty_map_concat")]
+    if not columns:
+        empty_map = Column(expression.Anonymous(this="OBJECT_CONSTRUCT")).cast(
+            "MAP(VARCHAR, VARCHAR)"
+        )
+        empty_map.column_expression.meta["sqlframe_empty_map_concat"] = True
+        return empty_map
+    # MAP_CAT takes exactly two maps
+    return functools.reduce(
+        lambda left, right: Column.invoke_anonymous_function(left, "MAP_CAT", right), columns
+    )
 
 
 def sequence_from_generate_series(

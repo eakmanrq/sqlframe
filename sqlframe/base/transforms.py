@@ -686,6 +686,25 @@ def set_container_type(bracket: exp.Bracket, dtype: t.Optional[exp.DataType]) ->
     bracket.this.type = dtype
 
 
+def write_positions(expression: exp.Expr, dialect: Dialect) -> None:
+    """
+    Write the numbers in lookups for a dialect that counts from 1, if the type is known.
+
+    SQLGlot's generator would do the same later. But before 30.41, it replaces the types in some
+    functions while it writes them, and also the ones in `(ARRAY[...])[1]` on Postgres.
+    """
+    if not dialect.INDEX_OFFSET:
+        return
+    generator = dialect.generator()
+    # A new number is a copy of the old one, so the lookups in it come first.
+    for bracket in reversed(list(expression.find_all(exp.Bracket))):
+        # SQLGlot knows the type of `ARRAY[...]`. Replacing the types in it can even help, because
+        # Postgres also calls `INT[][]` an `INT[]`.
+        if bracket.this.is_type(*CONTAINER_TYPES) and not isinstance(bracket.this, exp.Array):
+            bracket.set("expressions", generator.bracket_offset_expressions(bracket))
+            bracket.set("offset", dialect.INDEX_OFFSET)
+
+
 def parenthesize_bitwise_not(expression: exp.Expr) -> exp.Expr:
     """Restore parentheses around BitwiseNot nodes that SQLGlot's optimizer strips.
 
