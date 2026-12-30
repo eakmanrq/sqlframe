@@ -1044,6 +1044,7 @@ def has_unclear_names(expression: exp.Expr, schema: Schema) -> bool:
         or any(True for _ in find_local_struct_shadowing_outer(expression, schema))
         or any(True for _ in find_columns_of_unclear_tables(expression, schema))
         or any(True for _ in find_whole_row_columns(expression, schema))
+        or any(True for _ in find_ambiguous_select_aliases(expression, schema))
     )
 
 
@@ -1141,12 +1142,15 @@ def _is_lambda_parameter(column: exp.Column) -> bool:
     return False
 
 
-def find_whole_row_columns(expression: exp.Expr, schema: Schema) -> t.Iterator[exp.Column]:
+def find_whole_row_columns(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Column, t.List[exp.Table]]]:
     """
-    Find bare columns matching a local table name that is not a known local column.
+    Find bare or schema-qualified columns matching a local table as a whole-row reference.
 
-    In DuckDB, `MAX(s)` over `FROM d.s` reads the whole row of `d.s` as a struct, whereas SQLGlot
-    would rebind bare `s` to an outer scalar column `d.s` or raise an unresolved-column error.
+    In DuckDB, `MAX(s)` over `FROM d.s` and `MAX(b.a)` over unaliased `FROM b.a` read the whole
+    row as a struct, whereas SQLGlot would rebind them to an outer scalar column or raise an
+    unresolved-column error.
     """
     from sqlglot.optimizer.scope import traverse_scope
 
@@ -1164,6 +1168,15 @@ def find_whole_row_columns(expression: exp.Expr, schema: Schema) -> t.Iterator[e
             for col in _source_columns(scope, tname, schema)
             if col != "*"
         }
+        own_schema_tables: t.Dict[t.Tuple[str, ...], t.List[exp.Table]] = {}
+        for table in scope.tables:
+            if not table.alias and table.db:
+                key = (
+                    (table.catalog, table.db, table.name)
+                    if table.catalog
+                    else (table.db, table.name)
+                )
+                own_schema_tables.setdefault(key, []).append(table)
         select_aliases = (
             set(scope.expression.named_selects)
             if isinstance(scope.expression, exp.Select)
@@ -1171,22 +1184,103 @@ def find_whole_row_columns(expression: exp.Expr, schema: Schema) -> t.Iterator[e
         )
         for column in columns:
             if (
-                column.table
-                or column.db
-                or column.catalog
-                or not isinstance(column.this, exp.Identifier)
+                not isinstance(column.this, exp.Identifier)
                 or column.find_ancestor(exp.Pivot)
                 or _is_lambda_parameter(column)
                 or (isinstance(column.parent, exp.Dot) and column.arg_key == "this")
             ):
                 continue
-            name = column.name
-            if name not in own_table_set or name in own_cols:
-                continue
-            if name in select_aliases and column.find_ancestor(
-                exp.Order, exp.Group, exp.Having, exp.Qualify
+            if not column.table and not column.db and not column.catalog:
+                name = column.name
+                if name not in own_table_set or name in own_cols:
+                    continue
+                if name in select_aliases and column.find_ancestor(
+                    exp.Order, exp.Group, exp.Having, exp.Qualify
+                ):
+                    continue
+                yield column, []
+            elif own_schema_tables:
+                parts = [part.name for part in column.parts if isinstance(part, exp.Identifier)]
+                if len(parts) != len(column.parts) or len(parts) < 2:
+                    continue
+                matched = own_schema_tables.get(tuple(parts))
+                if matched and not any(
+                    ref_name == parts[0] and ref_table not in matched
+                    for ref_name, ref_table in scope.references
+                ):
+                    yield column, matched
+
+
+def find_ambiguous_select_aliases(expression: exp.Expr, schema: Schema) -> t.Iterator[exp.Column]:
+    """
+    Find unqualified columns matching a non-trivial SELECT alias in the same SELECT when a local
+    source has unknown columns (or on older SQLGlot, a known column with that name).
+
+    In DuckDB, input columns take precedence over SELECT aliases in SELECT/WHERE/GROUP BY/HAVING,
+    whereas SQLGlot < 30.33 expands the alias unconditionally and SQLGlot >= 30.33 raises
+    OptimizeError when source schemas are missing.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    older_sqlglot = sqlglot_version() < (30, 33)
+    for scope in traverse_scope(expression):
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        select = scope.expression
+        if not isinstance(select, exp.Select) or not scope.sources:
+            continue
+        alias_projections: t.Dict[str, t.List[exp.Expr]] = {}
+        for proj in select.selects:
+            if isinstance(proj, exp.Alias) and proj.alias:
+                if (
+                    isinstance(proj.this, exp.Column)
+                    and not proj.this.table
+                    and not proj.this.db
+                    and not proj.this.catalog
+                    and proj.this.name.lower() == proj.alias.lower()
+                ):
+                    continue
+                alias_projections.setdefault(proj.alias.lower(), []).append(proj)
+        if not alias_projections:
+            continue
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        has_unknown_source = len(own_tables) != len(set(own_tables)) or not own_tables
+        own_cols: t.Set[str] = set()
+        if not has_unknown_source:
+            for tname in own_tables:
+                cols = _source_columns(scope, tname, schema)
+                if not cols or "*" in cols:
+                    has_unknown_source = True
+                own_cols.update(c.lower() for c in cols if c != "*")
+        for column in columns:
+            if (
+                column.parent_select is not select
+                or column.table
+                or column.db
+                or column.catalog
+                or not isinstance(column.this, exp.Identifier)
+                or column.find_ancestor(exp.Pivot, exp.Order)
+                or _is_lambda_parameter(column)
+                or (isinstance(column.parent, exp.Dot) and column.arg_key == "this")
             ):
                 continue
+            lname = column.name.lower()
+            projs = alias_projections.get(lname)
+            if not projs:
+                continue
+            if not (has_unknown_source or (older_sqlglot and lname in own_cols)):
+                continue
+            if len(projs) == 1:
+                in_own_def = False
+                parent = column.parent
+                while parent is not None and parent is not select:
+                    if parent is projs[0]:
+                        in_own_def = True
+                        break
+                    parent = parent.parent
+                if in_own_def:
+                    continue
             yield column
 
 
@@ -1488,7 +1582,13 @@ def hide_columns_of_outer_tables(
         if hide_shadowed_outer
         else {}
     )
-    for column in find_whole_row_columns(expression, schema):
+    for column, full_tables in find_whole_row_columns(expression, schema):
+        parts = [part for part in column.parts if isinstance(part, exp.Identifier)]
+        if parts:
+            for table in full_tables:
+                table.meta["keep_full_name"] = True
+            verbatim.setdefault(id(column), (column, parts))
+    for column in find_ambiguous_select_aliases(expression, schema):
         verbatim.setdefault(id(column), (column, [t.cast(exp.Identifier, column.this)]))
 
     hidden_ids: t.Set[int] = set()

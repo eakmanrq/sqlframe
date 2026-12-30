@@ -13,6 +13,7 @@ from sqlglot import exp, parse_one
 from sqlglot.errors import OptimizeError
 
 from sqlframe.base.exceptions import UnsupportedOperationError
+from sqlframe.base.types import Row
 from sqlframe.duckdb import DuckDBSession
 
 SQLGLOT_VERSION = Version(sqlglot.__version__)  # type: ignore
@@ -3068,3 +3069,180 @@ def test_pivot_unaliased_simple_max_survives_qualification(
     assert spark_sql.find(exp.Count) is not None
     assert spark_sql.find(exp.Max) is not None
     assert "TYPEOF" not in spark_sql.sql("spark").upper()
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "query, expected_sql, expected_collect",
+    [
+        (
+            "SELECT (SELECT MAX(b.a) FROM b.a) AS x FROM b WHERE FALSE",
+            [],
+            [],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a) FROM b.a) AS x FROM b WHERE TRUE",
+            [({"a": 15, "x": 16},)],
+            [(Row(a=15, x=16),)],
+        ),
+        (
+            "SELECT (SELECT MAX(j) FROM b.a AS j) AS x FROM b WHERE FALSE",
+            [],
+            [],
+        ),
+        (
+            "SELECT (SELECT MAX(j) FROM b.a AS j) AS x FROM b WHERE TRUE",
+            [({"a": 15, "x": 16},)],
+            [(Row(a=15, x=16),)],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a.x) FROM b.a) AS x FROM b WHERE FALSE",
+            [],
+            [],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a.x) FROM b.a) AS x FROM b WHERE TRUE",
+            [(16,)],
+            [(16,)],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a) FROM b.a AS j) AS x FROM b WHERE TRUE",
+            [(7,)],
+            [(7,)],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a) FROM b.a AS j) AS x FROM b WHERE FALSE",
+            [(None,)],
+            [(None,)],
+        ),
+    ],
+)
+def test_qualified_local_whole_row_not_captured_by_outer_view(
+    duckdb_output_session, qualify, query, expected_sql, expected_collect
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SCHEMA b")
+    conn.execute("CREATE TABLE b.a AS SELECT 15 AS a, 16 AS x")
+    session.sql("SELECT 7 AS a", dialect="duckdb").createOrReplaceTempView("b")
+
+    # Verify against native DuckDB with a matching temp view
+    conn.execute("CREATE TEMP VIEW b AS SELECT 7 AS a")
+    assert conn.execute(query).fetchall() == expected_sql
+    conn.execute("DROP VIEW b")
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+    rows = df.collect()
+    assert [tuple(r) for r in rows] == expected_collect
+    if rows:
+        assert rows[0].__fields__ == ["x"]
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_sql
+        assert [c[0] for c in res.description] == ["x"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+def test_qualified_local_whole_row_full_100264_join(duckdb_output_session, qualify):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SCHEMA b")
+    conn.execute("CREATE TABLE b.a AS SELECT 15 AS a, 16 AS x")
+    session.sql("SELECT 7 AS a", dialect="duckdb").createOrReplaceTempView("b")
+    session.sql("SELECT 10 AS a", dialect="duckdb").createOrReplaceTempView("s")
+    query = "SELECT (SELECT MAX(b.a) FROM b.a) AS x FROM b JOIN s ON s.a > 17"
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+    assert df.collect() == []
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        res = conn.execute(sql)
+        assert res.fetchall() == []
+        assert [c[0] for c in res.description] == ["x"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "where_clause, expected",
+    [
+        ("WHERE b <> 19", [(11, 9)]),
+        ("WHERE b = 9", [(11, 9)]),
+        ("WHERE b = 11", []),
+    ],
+)
+def test_select_alias_does_not_shadow_physical_input_column_71346(
+    duckdb_output_session, qualify, where_clause, expected
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE TABLE s AS SELECT 8 AS z, 9 AS b")
+    conn.execute("CREATE SCHEMA s")
+    conn.execute(
+        "CREATE TABLE s.s AS SELECT {'z': 10, 's': 11} AS x, 12 AS b, "
+        "{'a': {'a': 13, 's': 14}, 'z': 15} AS s"
+    )
+    query = f"SELECT (SELECT MAX(s.s.x.s) FROM s.s) AS b, b AS a FROM s {where_clause}"
+    assert conn.execute(query).fetchall() == expected
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+    rows = df.collect()
+    assert [tuple(r) for r in rows] == expected
+    if rows:
+        assert rows[0].__fields__ == ["b", "a"]
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        res = conn.execute(sql)
+        assert res.fetchall() == expected
+        assert [c[0] for c in res.description] == ["b", "a"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "query, expected, requires_unregistered_col",
+    [
+        ("SELECT 100 AS b, b AS a FROM (SELECT 9 AS b) AS s WHERE b = 9", [(100, 9)], False),
+        ("SELECT 100 AS b, b AS a FROM (SELECT 9 AS b) AS s WHERE b = 100", [], False),
+        (
+            "SELECT x + 1 AS b, b + 1 AS a FROM (SELECT 10 AS x) AS t WHERE b = 11",
+            [(11, 12)],
+            False,
+        ),
+        ("SELECT x + 1 AS b, b + 1 AS a FROM t WHERE b = 11", [(11, 12)], True),
+        ("SELECT b + 1 AS b, b AS a FROM s WHERE b = 9", [(10, 9)], True),
+    ],
+)
+def test_select_alias_vs_input_column_controls(
+    duckdb_output_session, qualify, query, expected, requires_unregistered_col
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE TABLE s AS SELECT 8 AS z, 9 AS b")
+    conn.execute("CREATE TABLE t AS SELECT 10 AS x")
+    assert conn.execute(query).fetchall() == expected
+
+    if qualify and requires_unregistered_col and SQLGLOT_VERSION >= Version("30.24"):
+        with pytest.raises(OptimizeError):
+            session.sql(query, dialect="duckdb", qualify=True)
+        return
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+    rows = df.collect()
+    assert [tuple(r) for r in rows] == expected
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        res = conn.execute(sql)
+        assert res.fetchall() == expected
+        assert [c[0] for c in res.description] == ["b", "a"]
