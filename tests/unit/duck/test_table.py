@@ -687,6 +687,11 @@ DIFFERENT = {
         "initial value",
         [],
     ),
+    "false as text": (
+        lambda t: F.array_contains(t["b"], 5) == "false",
+        "false instead of NULL",
+        [1, 9],
+    ),
     "sequence": (lambda t: F.size(F.sequence(t["id"], F.lit(3))) == 2, "count down", []),
     "array_prepend": (lambda t: F.size(F.array_prepend(t["a"], 7)) == 1, "`array_prepend`", [4]),
     "flatten": (lambda t: F.size(F.flatten(t["aa"])) == 1, "`flatten`", [4, 9]),
