@@ -509,6 +509,32 @@ def test_pivot_of_a_cte(duckdb_session: DuckDBSession):
         assert rows(duckdb_session, df) == [(1,)]
 
 
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "table, query, expected",
+    [
+        (
+            "SELECT r.g, r.x, r.y FROM VALUES (1, 7, 9), (2, 9, 7) AS r(g, x, y)",
+            "SELECT g, CAST(a / 5 AS INT) AS v FROM t AS p "
+            "PIVOT (SUM(x) FOR y IN (7 AS a, 9 AS b)) ORDER BY g",
+            [(1, None), (2, 1)],
+        ),
+        ("SELECT STRUCT(1.9D AS z) AS s", "SELECT CAST(t.s.z AS INT) AS y FROM t", [(1,)]),
+    ],
+)
+def test_cast_in_an_unqualified_query(
+    duckdb_session: DuckDBSession, table, query, expected, source
+):
+    if source == "view":
+        duckdb_session.sql(table).createOrReplaceTempView("t")
+    else:
+        query = f"WITH t AS ({table}) {query}"
+
+    df = duckdb_session.sql(query, qualify=False)
+
+    assert rows(duckdb_session, df) == expected
+
+
 def test_union_of_queries_with_a_field_named_like_a_cte(duckdb_session: DuckDBSession):
     query = "WITH a AS (SELECT {} AS s) SELECT a.s.a FROM a"
     n = duckdb_session.sql(query.format("{'a': CAST(1.9 AS INT)}"), dialect="duckdb")
