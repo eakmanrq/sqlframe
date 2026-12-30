@@ -25,8 +25,8 @@ if t.TYPE_CHECKING:
 TYPE = exp.DataType.Type
 ARRAY = TYPE.ARRAY
 
-# Marks for a node: why it isn't the same as in Spark, that the position in a lookup is right, and
-# the limit that split() ignores.
+# Marks for a node: why it isn't the same as in Spark, that a cast or the position in a lookup is
+# right, and the limit that split() ignores.
 DIFFERENCE = "difference"
 IS_RIGHT = "is_right"
 IGNORED_LIMIT = "ignored_limit"
@@ -66,6 +66,8 @@ RETURNS_DOUBLE = (exp.Ceil, exp.Floor, exp.Sign)
 CHOOSES = (exp.Case, exp.Coalesce, exp.Greatest, exp.If, exp.Least)
 RETURNS_OPERAND = (*CHOOSES, exp.Abs, exp.Binary, exp.Neg, exp.Nullif)
 COUNTS = (exp.ArraySize, exp.Length, exp.StrPosition)
+# SQLGlot doesn't always find a type for these, but they return no text.
+RETURNS_TIME = (exp.Add, exp.Sub, exp.TimestampTrunc)
 INTEGER_SIZES = {TYPE.TINYINT: 1, TYPE.SMALLINT: 2, TYPE.INT: 4, TYPE.BIGINT: 8}
 # With `CASE value WHEN ...`, everything that compares values
 COMPARES_VALUES = (*COMPARISONS, exp.Between, exp.In, exp.Nullif, exp.NullSafeEQ)
@@ -77,6 +79,8 @@ LOOKBEHIND = re.compile(r"(\\[^bB])|\\[bB]|\(\?<" + _REST)
 LOOKAHEAD = re.compile(r"(\\.)|\(\?" + _REST)
 WORD_EDGE = re.compile(r"(?<!\\)(\\\\)*\\[bB]")
 TEXT_START = re.compile(r"(?<!\\)(\\\\)*(\\A|(?<!\[)\^)")
+# In the format of a time: parts of a second
+SECOND_FRACTION = re.compile(r"(?<!%)S|%f")
 
 TIMES_WITH_ZONE = (TYPE.TIMESTAMPLTZ, TYPE.TIMESTAMPTZ)
 LOOKS_DIFFERENT = (
@@ -235,6 +239,8 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
         target = node.to
     else:
         return None
+    if IS_RIGHT in node.meta:
+        return None
     if not is_duckdb and type(node) is exp.Cast and isinstance(node.parent, exp.Round):
         if target == exp.DataType.build("decimal"):
             return None  # SQLFrame writes round() like this for Postgres.
@@ -277,7 +283,11 @@ def _compare_types(
         if target.expressions and not is_duckdb:
             return "a cast to `varchar(n)` cuts off a longer text"
     elif target.is_type(*INTEGERS) and not _is_whole(value):
-        if is_unknown or (is_text and is_duckdb) or _can_have_fraction(source):
+        if _is_seconds(value):
+            can_be_rounded = not is_duckdb
+        else:
+            can_be_rounded = is_unknown or (is_text and is_duckdb) or _can_have_fraction(source)
+        if can_be_rounded:
             return "a cast to a whole number rounds a fraction instead of cutting it off"
         if target.is_type(TYPE.TINYINT) and not is_duckdb and not source.is_type(TYPE.TINYINT):
             return "a cast to `tinyint` returns numbers that are too large for it"
@@ -287,8 +297,9 @@ def _compare_types(
     elif target.is_type(TYPE.DECIMAL) and (is_unknown or is_double):
         if not value or not (value.is_number or _is_whole(value)):
             return "a cast of a double to a decimal can round the last digit differently"
-    elif target.is_type(*exp.DataType.TEMPORAL_TYPES) and (is_unknown or is_text):
-        return IS_OTHER_DATE
+    elif target.is_type(*exp.DataType.TEMPORAL_TYPES):
+        if is_text or (is_unknown and not isinstance(value, RETURNS_TIME)):
+            return IS_OTHER_DATE
     elif target.is_type(TYPE.BOOLEAN) and not is_duckdb and (is_unknown or is_text):
         return "a text such as `on` is a boolean there, but not in Spark"
     return None
@@ -615,7 +626,21 @@ def _is_whole(value: t.Optional[exp.Expr]) -> bool:
     """Whether a function returns a number without a fraction, or its text."""
     if isinstance(value, (exp.Ceil, exp.Floor, exp.Round, exp.Sign)):
         return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
+    if isinstance(value, (exp.Extract, exp.TimeToUnix)):
+        value = value.expression or value.this  # What unix_timestamp() counts the seconds for
+        while isinstance(value, exp.Cast) and not value.is_type(TYPE.DATE):
+            value = value.this
+        if value.is_type(TYPE.DATE):
+            return True
+    if isinstance(value, (exp.StrToTime, exp.StrToUnix)):
+        return not SECOND_FRACTION.search(value.args["format"].sql())
     return isinstance(value, exp.TimeToStr) and "." not in value.args["format"].sql()
+
+
+def _is_seconds(value: t.Optional[exp.Expr]) -> bool:
+    """Whether this gets the seconds of a time, or those since 1970. Postgres adds the fraction."""
+    is_part = isinstance(value, exp.Extract) and value.name.lower() in ("epoch", "second")
+    return is_part or isinstance(value, exp.Second)
 
 
 def _can_have_fraction(dtype: exp.Expr) -> bool:
