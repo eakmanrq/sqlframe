@@ -1,5 +1,6 @@
 """
-Find list functions that can return something else on DuckDB or Postgres than in Spark.
+Find list functions, casts, substrings and divisions that can return something else on DuckDB or
+Postgres than in Spark.
 
 This is for an UPDATE, DELETE or MERGE with a lookup that SQLFrame corrects. Many of these found no
 rows before, and could now write the wrong ones. Queries and other statements don't need it.
@@ -7,6 +8,7 @@ rows before, and could now write the wrong ones. Queries and other statements do
 
 from __future__ import annotations
 
+import math
 import operator
 import re
 import typing as t
@@ -20,7 +22,8 @@ from sqlframe.base.lambdas import is_lambda_parameter
 if t.TYPE_CHECKING:
     from sqlframe.base.session import _BaseSession
 
-ARRAY = exp.DataType.Type.ARRAY
+TYPE = exp.DataType.Type
+ARRAY = TYPE.ARRAY
 
 # Marks for a node: why it isn't the same as in Spark, that the position in a lookup is right, and
 # the limit that split() ignores.
@@ -52,23 +55,45 @@ SORTS_ELEMENTS = (exp.ArrayMax, exp.ArrayMin, exp.ArraySort, SORT_ARRAY)
 # The order of an array's elements makes no difference for these.
 IGNORES_ORDER = (exp.ArrayContains, exp.ArraySize, *SORTS_ELEMENTS)
 
+TEXTS, INTEGERS = exp.DataType.TEXT_TYPES, exp.DataType.INTEGER_TYPES
+# SQLGlot doesn't know that these return text.
+RETURNS_TEXT = (
+    *(exp.JSONExtractScalar, exp.Left, exp.Pad, exp.RegexpExtract, exp.RegexpReplace),
+    *(exp.Right, exp.SplitPart),
+)
+# A text is cast to a number or date if one of these compares it with that.
+COMPARES_VALUES = (*COMPARISONS, exp.Between, exp.In, exp.NullSafeEQ)
+# Numbers, booleans and dates that every engine reads in the same way
+PLAIN_TEXT = re.compile(r"[+-]?\d+$|true$|false$|\d{4}-\d\d?-\d\d?($|[ T])", re.IGNORECASE)
+
+LOOKS_DIFFERENT = "an array, map, struct, double or binary value looks different as text"
+IS_OTHER_DATE = "a text such as `2024/01/05` is a date there, but not in Spark"
+
 
 def get_difference(
     node: exp.Expr, session: _BaseSession, condition: t.Optional[exp.Expr] = None
 ) -> t.Optional[str]:
     """
-    Get the reason if a function or lookup can return something else than in Spark, and that can
-    change the condition that it's in. Without a condition, it's in a value that a statement stores.
+    Get the reason if a function, operator or lookup can return something else than in Spark, and
+    that can change the condition that it's in. Without a condition, it's in a value that a
+    statement stores.
 
-    This knows the functions that SQLFrame has for DuckDB and Postgres, but none of other engines.
+    This knows the list functions that SQLFrame has for DuckDB and Postgres, casts, substring() and
+    divisions. It knows no other functions and no other engines.
     """
     if DIFFERENCE in node.meta:
         return node.meta[DIFFERENCE]
-    if session._is_duckdb:
-        return _get_shared_difference(node, condition) or _get_duckdb_difference(node, condition)
-    if session._is_postgres:
-        return _get_shared_difference(node, condition) or _get_postgres_difference(node, condition)
-    return None
+    is_duckdb = session._is_duckdb
+    if not is_duckdb and not session._is_postgres:
+        return None
+    get_engine_difference = _get_duckdb_difference if is_duckdb else _get_postgres_difference
+    return (
+        _get_shared_difference(node, condition)
+        or _get_cast_difference(node, is_duckdb)
+        or _get_substring_difference(node, is_duckdb)
+        or _get_division_difference(node, condition, is_duckdb)
+        or get_engine_difference(node, condition)
+    )
 
 
 def _get_shared_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
@@ -121,16 +146,146 @@ def _get_shared_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
         sorts_arrays = _has_arrays(node.expressions[0] if name else node.this)
     if sorts_arrays:
         return "arrays are in another order if an element is NULL"
-    if isinstance(node, exp.Cast) and node.is_type(*exp.DataType.TEXT_TYPES):
-        if node.this.is_type(*exp.DataType.NESTED_TYPES):
-            return "an array, map or struct looks different as text"
+    return None
+
+
+def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
+    """Get the reason if a cast isn't the same as in Spark, also where SQL has no `CAST` for it."""
+    if isinstance(node, COMPARES_VALUES):
+        first, *others = node.iter_expressions()
+        for value, other in [(first, x) for x in others] + [(x, first) for x in others]:
+            if _is_text(value) and not _is_plain_text(value):
+                if other.is_type(*exp.DataType.TEMPORAL_TYPES):
+                    return IS_OTHER_DATE
+                if is_duckdb and (other.is_number or other.is_type(*INTEGERS, TYPE.DECIMAL)):
+                    return "a text is rounded to compare it with a number"
+            # A constant such as 0.5 is the same in both types.
+            is_rounded = other.is_number and other.to_py() * 1024 % 1
+            if is_duckdb and (is_rounded or other.is_type(TYPE.DECIMAL)):
+                if isinstance(value.unnest(), exp.Cast) and value.is_type(TYPE.FLOAT):
+                    return "a number is rounded to compare it with a `float`"
+    if isinstance(node, (exp.Concat, exp.ConcatWs, exp.DPipe)) and node.is_type(*TEXTS):
+        if any(x.is_type(*exp.DataType.FLOAT_TYPES) for x in node.iter_expressions()):
+            return LOOKS_DIFFERENT
+
+    if isinstance(node, exp.TsOrDsToDate) and not node.args.get("format"):
+        target = exp.DataType.build("date")
+    elif isinstance(node, exp.Cast):
+        target = node.to
+    else:
+        return None
+    if not is_duckdb and type(node) is exp.Cast and isinstance(node.parent, exp.Round):
+        if target == exp.DataType.build("decimal"):
+            return None  # SQLFrame writes round() like this for Postgres.
+    values = _get_cast_values(node.this)
+    return next(filter(None, (_compare_types(x.type, target, is_duckdb, x) for x in values)), None)
+
+
+def _compare_types(
+    source: t.Optional[exp.Expr],
+    target: exp.Expr,
+    is_duckdb: bool,
+    value: t.Optional[exp.Expr] = None,
+) -> t.Optional[str]:
+    """Get the reason if a cast from one type to another isn't the same as in Spark."""
+    if isinstance(source, exp.ColumnDef) and isinstance(target, exp.ColumnDef):
+        source, target = source.args["kind"], target.args["kind"]  # The fields of a struct
+    source = source or exp.DataType(this=TYPE.UNKNOWN)
+    if target.is_type(*exp.DataType.NESTED_TYPES):
+        # If its type isn't known, this cast is how a statement says what a column is.
+        pairs = zip(source.expressions, target.expressions) if source.this == target.this else ()
+        return next(filter(None, (_compare_types(x, y, is_duckdb) for x, y in pairs)), None)
+    if isinstance(value, exp.Null) or _is_plain_text(value):
+        return None
+    if source.is_type(TYPE.JSON, TYPE.JSONB, TYPE.VARIANT):
+        return None  # Spark has no columns with JSON.
+
+    is_text = source.is_type(*TEXTS) or _is_text(value)
+    is_unknown = source.is_type(TYPE.UNKNOWN) and not is_text
+    is_float = source.is_type(*exp.DataType.FLOAT_TYPES)
+    if target.is_type(*TEXTS):
+        is_nested = source.is_type(*exp.DataType.NESTED_TYPES)
+        if is_unknown or is_nested or is_float or source.is_type(TYPE.BINARY, TYPE.VARBINARY):
+            return LOOKS_DIFFERENT
+        if target.expressions and not is_duckdb:
+            return "a cast to `varchar(n)` cuts off a longer text"
+    elif target.is_type(*INTEGERS) and not _is_whole(value):
+        if is_unknown or (is_text and is_duckdb) or _can_have_fraction(source):
+            return "a cast to a whole number rounds a fraction instead of cutting it off"
+        if target.is_type(TYPE.TINYINT) and not is_duckdb and not source.is_type(TYPE.TINYINT):
+            return "a cast to `tinyint` returns numbers that are too large for it"
+    elif target.is_type(TYPE.DECIMAL) and not target.expressions:
+        if not source.is_type(TYPE.INT, TYPE.SMALLINT, TYPE.TINYINT):
+            return "a cast to `decimal` isn't the same as to `decimal(10, 0)`"
+    elif target.is_type(TYPE.DECIMAL) and (is_unknown or is_float):
+        if not value or not value.is_number:
+            return "a cast of a double to a decimal can round the last digit differently"
+    elif target.is_type(*exp.DataType.TEMPORAL_TYPES) and (is_unknown or is_text):
+        return IS_OTHER_DATE
+    elif target.is_type(TYPE.BOOLEAN) and not is_duckdb and (is_unknown or is_text):
+        return "a text such as `on` is a boolean there, but not in Spark"
+    return None
+
+
+def _get_substring_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
+    if isinstance(node, (exp.Left, exp.Right)):
+        # SQLGlot sets this for SQL in some versions.
+        if not node.args.get("negative_length_returns_empty"):
+            if _get_minimum(node.expression) < 0:
+                return "`left` and `right` return a part of the text if the length is below 0"
+    if not isinstance(node, exp.Substring):
+        return None
+    start = node.args.get("start") or exp.Literal.number(1)
+    length = node.args.get("length")
+    lowest_start = _get_minimum(start)
+    if not is_duckdb:
+        if lowest_start < (1 if length else 0):
+            return "`substring` takes a start below 1 for a position before the first character"
+    elif length and not node.args.get("zero_start"):  # SQLGlot sets it for SQL since 30.31.
+        if lowest_start < 1 and not (start.is_int and lowest_start < 0):
+            return "`substring` takes a start of 0 for a position before the first character"
+        if start != exp.Literal.number(1) and _get_minimum(length) < 0:
+            return "`substring` returns the characters before the start if the length is below 0"
+    return None
+
+
+def _get_division_difference(
+    node: exp.Expr, condition: t.Optional[exp.Expr], is_duckdb: bool
+) -> t.Optional[str]:
+    if not isinstance(node, (exp.Div, exp.IntDiv, exp.Mod, exp.SafeDivide)):
+        return None
+    operands = (node.this, node.expression)
+    has_decimal = any(operand.is_type(TYPE.DECIMAL) for operand in operands)
+    if node.args.get("safe") or isinstance(node, exp.IntDiv):
+        # In SQL, a constant such as 1.5 is a decimal in Spark.
+        has_decimal |= any(operand.is_number and not operand.is_int for operand in operands)
+    if isinstance(node, (exp.Div, exp.SafeDivide)):
+        if has_decimal or (is_duckdb and any(operand.is_type(TYPE.FLOAT) for operand in operands)):
+            return "the last digits of a division can be different for decimals and floats"
+    if not is_duckdb or isinstance(node, exp.SafeDivide):
+        return None  # Postgres raises an error if the divisor is 0.
+    if isinstance(node, exp.IntDiv):
+        return "`div` returns a fraction for decimals" if has_decimal else None
+
+    # DuckDB returns NULL or raises an error for `%` with whole numbers and decimals.
+    if isinstance(node, exp.Mod):
+        types = (*exp.DataType.FLOAT_TYPES, TYPE.UNKNOWN)
+        if not any(operand.is_type(*types) for operand in operands):
+            return None
+    # In SQL, SQLGlot replaces a divisor of 0 with NULL since 30.15, and for `%` since 30.31.
+    if node.args.get("safe") and (isinstance(node, exp.Mod) or SQLGLOT_VERSION >= (30, 15)):
+        return None
+    if _can_be_zero(node.expression) and any(
+        _can_change(node, condition, result, None) for result in (math.inf, -math.inf)
+    ):
+        return "a division by 0 returns infinity or NaN instead of NULL"
     return None
 
 
 def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
-    if isinstance(node, (exp.Concat, exp.DPipe)) and not node.is_type(*exp.DataType.TEXT_TYPES):
-        operands = node.flatten() if isinstance(node, exp.DPipe) else node.expressions
-        if not all(isinstance(operand, exp.Array) for operand in operands):
+    if isinstance(node, (exp.Concat, exp.DPipe)) and not node.is_type(*TEXTS):
+        operands = list(node.flatten() if isinstance(node, exp.DPipe) else node.expressions)
+        if not any(map(_is_text, operands)) and not all(isinstance(x, exp.Array) for x in operands):
             return "`concat` returns the other array instead of NULL if an array is NULL"
     if isinstance(node, exp.ConcatWs) and any(x.is_type(ARRAY) for x in node.expressions):
         return "`concat_ws` doesn't join the elements of an array"
@@ -275,6 +430,109 @@ def _is_constant(node: exp.Expr) -> bool:
     if isinstance(node, exp.Array):
         return all(map(_is_constant, node.expressions))
     return _get_constant(node) is not None
+
+
+def _is_text(value: t.Optional[exp.Expr]) -> bool:
+    return bool(value) and (value.is_type(*TEXTS) or isinstance(value, RETURNS_TEXT))
+
+
+def _is_plain_text(value: t.Optional[exp.Expr]) -> bool:
+    return bool(value) and value.is_string and bool(PLAIN_TEXT.match(value.name))
+
+
+def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
+    """
+    Get what a cast reads, which is the same with a cast to text in between.
+
+    For createDataFrame(), these are all values of the column. SQLGlot only looks at the first one
+    to find out the type, and that can be NULL.
+    """
+    value = value.unnest()
+    while isinstance(value, exp.Cast) and value.is_type(*TEXTS):
+        value = value.this.unnest()
+    if isinstance(value, exp.Column):
+        select = value.find_ancestor(exp.Select)
+        from_ = select.args.get("from_") if select else None
+        rows = from_.this if from_ else None
+        if isinstance(rows, exp.Values) and value.table == rows.alias:
+            if value.name in rows.alias_column_names:
+                position = rows.alias_column_names.index(value.name)
+                return [row.expressions[position] for row in rows.expressions]
+    return [value]
+
+
+def _is_whole(value: t.Optional[exp.Expr]) -> bool:
+    """Whether a function returns a number without a fraction, or its text."""
+    if isinstance(value, (exp.Ceil, exp.Floor, exp.Round)):
+        return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
+    return isinstance(value, exp.TimeToStr) and "." not in value.args["format"].sql()
+
+
+def _can_have_fraction(dtype: exp.Expr) -> bool:
+    if dtype.is_type(TYPE.DECIMAL) and dtype.expressions:
+        return len(dtype.expressions) > 1 and dtype.expressions[1].name != "0"
+    return dtype.is_type(*exp.DataType.REAL_TYPES)
+
+
+def _get_minimum(number: exp.Expr) -> float:
+    """Get the lowest value that a whole number can have, as far as that's known."""
+    number = number.unnest()
+    if number.is_int:
+        return number.to_py()
+    if isinstance(number, (exp.ArraySize, exp.Length, exp.StrPosition)):
+        return 0
+    if isinstance(number, exp.Cast) and number.is_type(*INTEGERS):
+        return _get_minimum(number.this)
+    if isinstance(number, exp.Add):
+        return _get_minimum(number.this) + _get_minimum(number.expression)
+    if isinstance(number, exp.Greatest):
+        return max(map(_get_minimum, (number.this, *number.expressions)))
+    return -math.inf
+
+
+def _can_be_zero(divisor: exp.Expr) -> bool:
+    """Whether a divisor can be 0, and no check as in `y != 0 AND x / y > 1` prevents it."""
+    child, value = divisor.parent, divisor.unnest()
+    if value.is_number:
+        return value.to_py() == 0
+    if _get_minimum(value) > 0:
+        return False
+    if isinstance(value, exp.Nullif) and _get_constant(value.expression) == 0:
+        return False
+    while child and child.parent and not isinstance(child, (exp.Lambda, exp.Query)):
+        # If one of these checks has this result for 0, the division makes no difference.
+        checks, result, parent = [], False, child.parent
+        if isinstance(parent, (exp.And, exp.Or)):
+            checks = [parent.expression if child is parent.this else parent.this]
+            result = isinstance(parent, exp.Or)
+        elif isinstance(parent, exp.If) and child.arg_key in ("true", "false"):
+            checks, result = [parent.this], child.arg_key == "false"
+        elif isinstance(parent, exp.Case) and child.arg_key == "default":
+            checks, result = [case.this for case in parent.args["ifs"]], True
+        if isinstance(parent, (exp.If, exp.Case)):
+            checks = list(filter(_selects, checks))
+        if any(_is_true_for_zero(check, value) is result for check in checks):
+            return False
+        child = parent
+    return True
+
+
+def _is_true_for_zero(condition: exp.Expr, value: exp.Expr) -> t.Optional[bool]:
+    """Whether a condition is true if a value is 0, or None if that depends on something else."""
+    condition = condition.unnest()
+    if isinstance(condition, exp.Not):
+        result = _is_true_for_zero(condition.this, value)
+        return None if result is None else not result
+    if isinstance(condition, (exp.And, exp.Or)):
+        decides = isinstance(condition, exp.Or)
+        results = [_is_true_for_zero(x, value) for x in (condition.this, condition.expression)]
+        return decides if decides in results else None if None in results else not decides
+    if type(condition) in COMPARISONS:
+        sides = [side.unnest() for side in (condition.this, condition.expression)]
+        numbers = [0 if side == value else _get_constant(side) for side in sides]
+        if value in sides and None not in numbers:
+            return COMPARISONS[type(condition)](*numbers)
+    return None
 
 
 def _can_be_null(value: exp.Expr, never_null: t.Collection[str] = ()) -> bool:
