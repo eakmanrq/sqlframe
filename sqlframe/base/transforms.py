@@ -6,7 +6,7 @@ import typing as t
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
-from sqlglot.dialects.dialect import pivot_column_names
+from sqlglot.dialects.dialect import DialectType, pivot_column_names
 from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 
@@ -266,12 +266,20 @@ def unnest_subqueries_without_pivots(expression: exp.Expr) -> exp.Expr:
         # SQLGlot before 30.34 returns duplicates for an IN with such a subquery in its SELECT list
         clause = query.find_ancestor(exp.Select, exp.From, exp.Join, exp.Where, exp.Having)
         for node in (query, clause):
-            if isinstance(node, exp.Query) and not node.args.get("limit"):
-                # SQLGlot doesn't change a subquery with a limit
-                limit = exp.Limit(expression=exp.Literal.number(1), temporary=True)
-                node.set("limit", limit)
-    expression = unnest_subqueries(expression)
-    # It can copy the queries around these subqueries
+            if isinstance(node, exp.Query):
+                _keep_query(node)
+    return remove_temporary_limits(unnest_subqueries(expression))
+
+
+def _keep_query(query: exp.Query) -> None:
+    if not query.args.get("limit"):
+        # SQLGlot doesn't change a query with a limit
+        limit = exp.Limit(expression=exp.Literal.number(1), temporary=True)
+        query.set("limit", limit)
+
+
+def remove_temporary_limits(expression: exp.Expr) -> exp.Expr:
+    # SQLGlot can copy the queries with these limits
     for limit in list(expression.find_all(exp.Limit)):
         if limit.args.get("temporary"):
             limit.pop()
@@ -409,32 +417,43 @@ def alias_pivoted_ctes(expression: exp.Expr) -> None:
     Use the name of the CTE as the alias of a pivoted table.
 
     SQLGlot before 30.24 looks up the CTE by this alias. Before 30.33, it can lose the column names
-    of an alias.
+    of an alias. All versions mix up the table with one of an outer query that has the same name.
     """
     from sqlglot.optimizer.scope import traverse_scope
 
-    if sqlglot_version() >= (30, 33) or not expression.find(exp.Pivot):
+    if not expression.find(exp.Pivot):
         return
+    is_old = sqlglot_version() < (30, 33)
     tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF, exp.Pivot)
     names = [table.alias_or_name for table in tables]
     for scope in traverse_scope(expression):
         source_names = [name for name, _ in scope.references]
+        outer_names: t.Set[str] = set()
+        inner = scope
+        while inner.parent:
+            if inner.can_be_correlated:
+                outer_names.update(name for name, _ in inner.parent.references)
+            inner = inner.parent
         for table in scope.tables:
             pivots, alias = table.args.get("pivots"), table.args.get("alias")
-            if not pivots or pivots[0].unpivot or not alias:
+            if not pivots or pivots[0].unpivot or table.db or table.name not in scope.cte_sources:
                 continue
-            if table.db or table.name not in scope.cte_sources:
+            is_outer_name = table.alias_or_name in outer_names
+            if not is_outer_name and not (alias and is_old):
                 continue
             if pivots[0].args.get("has_other_values"):
                 # SQLGlot's error is better than a wrong result
                 continue
-            is_next_to_star = pivots[0].args.get("next_to_star")
+            if not alias:
+                alias = exp.TableAlias(this=table.this.copy())
+                table.set("alias", alias)
+            is_next_to_star = is_old and pivots[0].args.get("next_to_star")
             cte = scope.cte_sources[table.name].expression.find_ancestor(exp.CTE)
             own_name = cte and cte.args.get("own_name")
             if is_next_to_star and not (alias.name == own_name != pivots[-1].alias):
                 continue
             # SQLGlot can mix up tables that have the same name, also if one is in an inner query
-            is_taken = alias.name != table.name and table.name in names
+            is_taken = table.name in (outer_names if alias.name == table.name else names)
             needs_subquery = (alias.columns or is_taken) and not is_next_to_star
             name = table.this
             if needs_subquery:
@@ -453,6 +472,104 @@ def alias_pivoted_ctes(expression: exp.Expr) -> None:
             if needs_subquery:
                 query = exp.select("*").from_(exp.Table(this=table.this.copy()))
                 table.replace(exp.Subquery(**{**table.args, "this": query}))
+
+
+def pushdown_unambiguous_predicates(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
+    """
+    Move conditions into the queries they filter, unless a subquery in them reuses a table name.
+
+    SQLGlot only compares names. It would take the columns of a table in the subquery for those of
+    the outer table with the same name.
+    """
+    from sqlglot.optimizer.pushdown_predicates import pushdown_predicates
+    from sqlglot.optimizer.scope import traverse_scope
+
+    scopes = traverse_scope(expression)
+    references = scopes[-1].ref_count() if scopes else {}
+    for scope in scopes:
+        for subquery in scope.subquery_scopes:
+            tables = subquery.expression.find_all(exp.Table, exp.Subquery, exp.UDTF, exp.Pivot)
+            names = {table.alias_or_name for table in tables}
+            if any(_renames_columns(scope, name, references) for name in names):
+                _keep_condition(subquery.expression)
+        if sqlglot_version() < (30, 22):
+            # These versions can move some parts of an OR and forget the others
+            for condition in scope.find_all(exp.Or):
+                if len(exp.column_table_names(condition)) > 1:
+                    _keep_condition(condition)
+    expression = pushdown_predicates(expression, dialect=dialect)
+    if sqlglot_version() < (30, 23):
+        # To merge a joined query, these versions look for all columns of the join condition in it,
+        # also for those of a table in a subquery
+        for scope in traverse_scope(expression):
+            for join in scope.expression.args.get("joins") or []:
+                queries = join.args["on"].find_all(exp.Query) if join.args.get("on") else []
+                query = _get_source_query(scope, join.alias_or_name)
+                if query and any(subquery.args.get("other_table") for subquery in queries):
+                    _keep_query(query)
+    for node in list(expression.find_all(exp.Column, exp.Query)):
+        node.set("other_table", None)
+    return expression
+
+
+def _renames_columns(scope: t.Any, name: str, references: t.Mapping[int, int]) -> bool:
+    """
+    Whether SQLGlot can move a condition on this table into a query that renames its columns.
+
+    It only moves a condition into a SELECT that is read once, and from there into the next one.
+    """
+    while isinstance(select := _get_source_query(scope, name), exp.Select):
+        scope = scope.selected_sources[name][1]
+        if references[id(scope)] > 1:
+            return False
+        for projection in select.selects:
+            column = projection.unalias()
+            names = (name, projection.alias_or_name)
+            if not isinstance(column, exp.Column) or (column.table, column.name) != names:
+                return True
+    return False
+
+
+def _get_source_query(scope: t.Any, name: str) -> t.Optional[exp.Query]:
+    _, source = scope.selected_sources.get(name, (None, None))
+    query = getattr(source, "expression", None)
+    return query if isinstance(query, exp.Query) else None
+
+
+def _keep_condition(condition: exp.Expr) -> None:
+    query = condition.parent_select
+    for node in list(condition.find_all(exp.Column, exp.Query)):
+        if node.parent_select is query:
+            # SQLGlot doesn't move a condition with columns of another table
+            node.set("other_table", exp.column("_", table="_"))
+
+
+def has_unknown_columns(expression: exp.Expr) -> bool:
+    """
+    Find columns that their query can't see.
+
+    SQLGlot can lose a column that a CTE or a derived table in a subquery reads from an outer query.
+    """
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+
+    pivots = {pivot.alias for pivot in expression.find_all(exp.Pivot)}
+    for scope in traverse_scope(expression):
+        tables = {name for name, _ in scope.references}
+        for column in scope.columns:
+            # A field of a struct can have more names in front of it than just the table
+            names = [part.name for part in column.parts[:-1]]
+            if not names or not pivots.isdisjoint(names) or column.find_ancestor(exp.Pivot):
+                continue
+            if tables.isdisjoint(names):
+                if not scope.can_be_correlated:
+                    return True
+                continue
+            source = scope.sources.get(column.table) if len(names) == 1 else None
+            if isinstance(source, Scope) and isinstance(source.expression, exp.Query):
+                columns = source.outer_columns or source.expression.named_selects
+                if column.name not in columns and "*" not in columns:
+                    return True
+    return False
 
 
 def wrap_table_aliases(expression: exp.Expr) -> exp.Expr:

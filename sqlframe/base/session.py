@@ -21,6 +21,7 @@ from sqlglot.optimizer import RULES as OPTIMIZER_RULES
 from sqlglot.optimizer import optimize
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.pushdown_predicates import pushdown_predicates
 from sqlglot.optimizer.qualify import qualify as qualify_func
 from sqlglot.optimizer.qualify_columns import (
     quote_identifiers as quote_identifiers_func,
@@ -36,9 +37,12 @@ from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parame
 from sqlframe.base.table import _BaseTable
 from sqlframe.base.transforms import (
     alias_pivoted_ctes,
+    has_unknown_columns,
     mark_stars_next_to_pivots,
     name_pivots,
     parse_preserving_bracket_offsets,
+    pushdown_unambiguous_predicates,
+    remove_temporary_limits,
     rename_lambda_parameters,
     unnest_subqueries_without_pivots,
     use_spark_nulls_in_pivots,
@@ -805,7 +809,10 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         normalize_identifiers(expression, dialect=dialect)
         rules: t.List[t.Any] = list(OPTIMIZER_RULES)
         if self._is_duckdb:
-            rules.insert(rules.index(merge_subqueries), wrap_table_aliases)
+            rules[rules.index(pushdown_predicates)] = pushdown_unambiguous_predicates
+            position = rules.index(merge_subqueries)
+            rules.insert(position + 1, remove_temporary_limits)
+            rules.insert(position, wrap_table_aliases)
             if expression.find(exp.Pivot):
                 alias_pivoted_ctes(expression)
                 rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
@@ -813,7 +820,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             quote_identifiers_func(expression, dialect=dialect)
         else:
             rules = [rule for rule in rules if rule is not quote_identifiers_func]
-        return optimize(
+        optimized = optimize(
             expression,
             dialect=dialect,
             schema=self.catalog._schema,
@@ -821,6 +828,10 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             quote_identifiers=quote_identifiers,
             rules=rules,
         )
+        if self._is_duckdb and has_unknown_columns(optimized):
+            # This query only works without the optimizer
+            return expression
+        return optimized
 
     def _execute(self, sql: str) -> None:
         self._cur.execute(sql)
