@@ -949,12 +949,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 qualify(
                     select_expression,
                     dialect=self.session.input_dialect,
-                    schema=self.session.catalog._schema,
+                    schema=self.session._get_schema(select_expression),
                 )
                 # SQLGlot <30.21 needs the schema; newer versions rely on the prior qualify
                 pushdown_kwargs: t.Dict[str, t.Any] = {}
                 if "schema" in inspect.signature(pushdown_projections).parameters:
-                    pushdown_kwargs["schema"] = self.session.catalog._schema
+                    pushdown_kwargs["schema"] = self.session._get_schema(select_expression)
                 pushdown_projections(select_expression, **pushdown_kwargs)
 
             if select_expression.find(exp.BitwiseNot):
@@ -983,14 +983,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     qualify(
                         typed_expression,
                         dialect=self.session.input_dialect,
-                        schema=self.session.catalog._schema,
+                        schema=self.session._get_schema(select_expression),
                         expand_alias_refs=False,
                         expand_stars=False,
                         validate_qualify_columns=False,
                         quote_identifiers=False,
                         identify=False,
                     )
-                ContainerTypeAnnotator(schema=self.session.catalog._schema).annotate(
+                ContainerTypeAnnotator(schema=self.session._get_schema(select_expression)).annotate(
                     typed_expression
                 )
                 # Keep index expressions and the original query structure unchanged.

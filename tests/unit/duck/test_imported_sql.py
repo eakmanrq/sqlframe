@@ -961,6 +961,82 @@ def test_column_that_only_an_outer_table_with_the_name_of_a_view_has(session, qu
         assert session._conn.execute(sql).fetchall() == [(7,)]
 
 
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("dialect", ["spark", "duckdb"])
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT * FROM a.t", (7, 8)),
+        ("SELECT t.* FROM a.t", (7, 8)),
+        ("SELECT o.* FROM a.t AS o CROSS JOIN t", (7, 8)),
+        ("SELECT y FROM a.t", (8,)),
+        ("SELECT t.y FROM a.t", (8,)),
+        ("SELECT y FROM t.t", (4,)),
+        ("SELECT o.y, t.x FROM a.t AS o CROSS JOIN t", (8, 1)),
+        ("SELECT s.t.x AS y FROM s CROSS JOIN a.t AS o", (5,)),
+        ("SELECT s.t.x AS y FROM s CROSS JOIN a.t", (5,)),
+        ("SELECT s.o.x AS y FROM s CROSS JOIN a.t AS o", (5,)),
+        ("SELECT s.o.x AS y FROM s CROSS JOIN s.t AS o", (5,)),
+        ("SELECT s.p.t.x AS y FROM s CROSS JOIN a.t", (5,)),
+        ("SELECT s.a.t.x AS y FROM s CROSS JOIN a.t", (5,)),
+        # The columns of the subquery aren't those of the outer query
+        ("SELECT x FROM t WHERE x NOT IN (SELECT x FROM a.t)", (1,)),
+        ("SELECT o.x FROM t AS o WHERE o.x NOT IN (SELECT x FROM a.t)", (1,)),
+        ("SELECT o.x FROM t AS o WHERE o.x < (SELECT MAX(x) FROM a.t)", (1,)),
+        ("SELECT o.x FROM a.t AS o WHERE o.x NOT IN (SELECT x FROM r)", (7,)),
+        ("SELECT o.x FROM a.t AS o WHERE o.x NOT IN (SELECT x FROM a.r)", (7,)),
+    ],
+)
+def test_columns_of_a_table_in_a_database_with_the_name_of_a_view(
+    session, query, expected, dialect, qualify
+):
+    for schema in ("a", "s", "t"):
+        session._conn.execute(f"CREATE SCHEMA {schema}")
+    session._conn.execute("CREATE TABLE a.t AS SELECT 7 AS x, 8 AS y")
+    session._conn.execute("CREATE TABLE s.t AS SELECT 7 AS x")
+    session._conn.execute("CREATE TABLE t.t AS SELECT 3 AS x, 4 AS y")
+    session._conn.execute("CREATE TABLE a.r AS SELECT 5 AS x")
+    session._conn.execute("CREATE TABLE r AS SELECT 5 AS x")
+    fields = "{'x': 5} AS t, {'x': 5} AS o, {'t': {'x': 5}} AS p, {'t': {'x': 5}} AS a"
+    session._conn.execute(f"CREATE TABLE s AS SELECT {fields}")
+    session.sql("SELECT 1 AS x").createOrReplaceTempView("t")
+
+    df = session.sql(query, dialect=dialect, qualify=qualify)
+
+    assert df.collect() == [expected]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [expected]
+
+
+def test_temporary_table_next_to_a_table_with_the_name_of_a_view(session):
+    session._conn.execute("CREATE SCHEMA a")
+    session._conn.execute("CREATE TABLE a.t AS SELECT 7 AS x")
+    session._conn.execute("CREATE TEMP TABLE r AS SELECT 5 AS x")
+    session.sql("SELECT 1 AS y").createOrReplaceTempView("t")
+    query = "SELECT o.x FROM a.t AS o WHERE x NOT IN (SELECT x FROM r)"
+
+    # The catalog doesn't know the columns of `r`, which must not become those of `o`
+    with pytest.raises(OptimizeError, match="resolve"):
+        session.sql(query)
+    assert session.sql(query, qualify=False).collect() == [(7,)]
+
+
+def test_map_next_to_a_table_in_a_database_with_the_name_of_a_view(session):
+    session._conn.execute("CREATE SCHEMA a")
+    session._conn.execute("CREATE TABLE a.t AS SELECT 7 AS x")
+    session._conn.execute("CREATE TABLE s AS SELECT MAP {0: 5, 1: 6} AS m")
+    session.table("s")  # SQLFrame has to know that this is a map
+    session.sql("SELECT array(8, 9) AS m").createOrReplaceTempView("t")
+
+    df = session.sql("SELECT m[0] AS y FROM a.t AS o CROSS JOIN s", qualify=False)
+
+    assert df.collect() == [(5,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(5,)]
+
+
 def test_outer_table_in_a_database_with_the_name_of_a_view(session):
     session._conn.execute("CREATE SCHEMA a")
     session._conn.execute("CREATE TABLE a.t AS SELECT 7 AS s")
