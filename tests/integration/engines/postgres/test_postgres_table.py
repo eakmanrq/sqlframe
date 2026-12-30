@@ -408,6 +408,19 @@ DIFFERENT = {
         "the edge of a word",
         [],
     ),
+    # Spark selects none, because it splits by the first alternative, so that " b" is left.
+    "split by the longest match": (
+        lambda t: F.array_contains(F.split(F.lit("a, b"), ",|, "), "b"),
+        "the longest match",
+        [1, 4, 9],
+    ),
+    "split before a line break": (
+        lambda t: F.array_contains(F.split(F.lit("a-b\nc"), "-.*"), ""),
+        "treat line breaks in another way",
+        [1, 4, 9],
+    ),
+    # The locale of the database says whether `a` comes before `B`.
+    "array_max of texts": (lambda t: F.array_max(t["s"]) == "a", "the locale", [1]),
     # Spark cuts the fractions off and selects 1 and 9.
     "cast": (lambda t: F.element_at(t["f"], 1).cast("int") == 3, "rounds a fraction", [4, 9]),
     # Spark only selects 9.
@@ -534,6 +547,7 @@ SAFE = {
     "two dimensions with cast": lambda t: t["v"].cast("array<array<int>>")[1][0] == 30,
     "not NULL": lambda t: t["v"].isNotNull() & t["a"][1].isNotNull(),
     "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
+    "split by a pattern": lambda t: F.size(F.split(F.lit("a, b;c"), r"\s*,\s*|;")) == 3,
     "limit of split below 0": lambda t: F.array_contains(F.split(F.lit("a,b,c"), ",", -1), "b"),
     "split before a comma": lambda t: F.size(F.split(t["words"], "(?=,)")) == 2,
     "cast of a whole number": lambda t: t["a"][0].cast("bigint").cast("string") == "30",
@@ -659,6 +673,10 @@ DIFFERENT_SOURCES = {
     "split after a comma": (
         lambda df: df.where((df["n"] == 5) & (F.size(F.split(F.lit("a,"), "(?<=,)")) == 1)),
         "an empty text",
+    ),
+    "split by the longest match": (
+        lambda df: df.where((df["n"] == 5) & F.array_contains(F.split(F.lit("a, b"), ",|, "), "b")),
+        "the longest match",
     ),
     "cast": (lambda df: df.where((df["n"] * 0.7).cast("int") == 4), "rounds a fraction"),
     "substring": (
