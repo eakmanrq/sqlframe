@@ -12,6 +12,9 @@ from collections import Counter
 from uuid import uuid4
 
 from sqlglot import expressions as exp
+from sqlglot.helper import find_new_name
+
+from sqlframe.base.util import get_names
 
 if t.TYPE_CHECKING:
     from sqlglot.dialects.dialect import Dialect
@@ -236,6 +239,15 @@ class Query:
                 return exp.Coalesce(this=inputs[0], expressions=inputs[1:])
         return None
 
+    def can_add_column(self) -> bool:
+        """Whether this query can return any other column of the CTEs that it reads"""
+        return not (
+            isinstance(self.expression, exp.SetOperation)
+            or self.is_grouped()
+            or self.select.is_star
+            or bool(self.select.args.get("distinct"))
+        )
+
     def is_grouped(self) -> bool:
         """Whether a row stands for a group of rows"""
         return bool(self.select.args.get("group")) or any(
@@ -253,9 +265,18 @@ class Step(t.NamedTuple):
     alias: str = ""
     next: t.Optional[Step] = None
 
+    def can_add_column(self) -> bool:
+        """Whether every query on the way can return another column"""
+        step = self
+        while step.next:
+            if not step.query.can_add_column():
+                return False
+            step = step.next
+        return True
+
 
 class Lineage:
-    """The queries of a DataFrame"""
+    """The queries of a DataFrame, and the columns that they have to keep for a later one"""
 
     def __init__(self, expression: exp.Query, dialect: Dialect, other: t.Optional[Lineage] = None):
         self.dialect = dialect
@@ -270,8 +291,10 @@ class Lineage:
                 )
             self.queries[name] = self.ctes[id(cte)]
         self.query = Query(expression, self.queries, dialect)
+        # The columns to add to each CTE
+        self.hidden_columns: t.Dict[str, t.Dict[str, exp.Expr]] = {}
 
-    def _get_steps(self) -> t.Iterator[Step]:
+    def _get_steps(self, can_add_column: bool = False) -> t.Iterator[Step]:
         """The steps to every query, the shortest ways first"""
         steps = [Step(self.query)]
         names: t.Set[str] = set()
@@ -279,7 +302,7 @@ class Lineage:
             yield step
             for source in step.query.sources:
                 query = source.query
-                if query.name not in names:
+                if query.name not in names and (not can_add_column or query.can_add_column()):
                     names.add(query.name)
                     steps.append(Step(query, source.alias, step))
 
@@ -324,3 +347,28 @@ class Lineage:
             return None
         args = {key: arg for key, arg in query.expression.args.items() if key != "with_"}
         return args, column_id[1]
+
+    def get_column(
+        self, column_id: ColumnId, reader: t.Optional[Step] = None
+    ) -> t.Optional[exp.Expr]:
+        """
+        The column with this ID for the DataFrame's own query, after adding it to the CTEs without it.
+
+        If a query is known to read the column, this doesn't look for another one.
+        """
+        for step in [reader] if reader else self._get_steps(can_add_column=True):
+            column = step.query.find_input(column_id)
+            if column and step.can_add_column():
+                while step.next:
+                    columns = self.hidden_columns.setdefault(step.query.name, {})
+                    # The query can also sort by a column that it doesn't return
+                    taken_names = get_names([step.query.select]) | set(columns)
+                    name = next(
+                        (name for name in columns if columns[name] == column),
+                        find_new_name(taken_names, "__hidden__"),
+                    )
+                    columns[name] = column
+                    column = exp.column(name, table=step.alias)
+                    step = step.next
+                return column
+        return None
