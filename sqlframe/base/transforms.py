@@ -34,6 +34,47 @@ def parse_preserving_bracket_offsets(
     return query.copy() if copy_expr else query
 
 
+def sqlglot_version() -> t.Tuple[int, ...]:
+    return tuple(map(int, sqlglot.__version__.split(".")[:2]))  # type: ignore
+
+
+def mark_stars_next_to_pivots(expression: exp.Expr) -> None:
+    """
+    Mark the pivots of a query with a star that SQLGlot can't expand correctly.
+
+    SQLGlot before 30.24 fails if a pivoted table has another alias, and before 30.33 if the alias
+    has column names. Without that error, the result of such a query would have the wrong columns.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    if sqlglot_version() >= (30, 33) or not expression.find(exp.Pivot):
+        return
+    for scope in traverse_scope(expression):
+        select = scope.expression
+        pivots = [pivot for table in scope.tables for pivot in table.args.get("pivots") or []]
+        if pivots and select.is_star:
+            # Only `SELECT *` from a single simple pivot is safe
+            values = [value for key in pivots[0].fields for value in key.expressions]
+            is_safe = (
+                select.expressions == [exp.Star()]
+                and len(scope.references) == len(pivots) == 1
+                and not pivots[0].args.get("group")
+                and values
+                and all(isinstance(value, (exp.Literal, exp.PivotAlias)) for value in values)
+            )
+        elif any(isinstance(column, exp.Star) for column in select.expressions):
+            # Older versions put the columns of tables before those of subqueries
+            sources = [select.args.get("from_"), *(select.args.get("joins") or [])]
+            is_table = [isinstance(source.this, exp.Table) for source in sources if source]
+            is_safe = is_table == sorted(is_table, reverse=True)
+        else:
+            continue
+        if not is_safe:
+            for pivot in expression.find_all(exp.Pivot):
+                pivot.set("next_to_star", True)
+            return
+
+
 def name_pivots(
     expression: exp.Expr, views: t.Mapping[str, t.Sequence[str]], qualify: bool
 ) -> None:
@@ -91,6 +132,51 @@ def name_pivots(
             pivots[-1].set("alias", exp.TableAlias(this=alias))
             for column in columns:
                 column.parts[0].replace(alias.copy())
+
+
+def alias_pivoted_ctes(expression: exp.Expr) -> None:
+    """
+    Use the name of the CTE as the alias of a pivoted table.
+
+    SQLGlot before 30.24 looks up the CTE by this alias. Before 30.33, it can lose the column names
+    of an alias.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    if sqlglot_version() >= (30, 33) or not expression.find(exp.Pivot):
+        return
+    tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF, exp.Pivot)
+    names = [table.alias_or_name for table in tables]
+    for scope in traverse_scope(expression):
+        source_names = [name for name, _ in scope.references]
+        for table in scope.tables:
+            pivots, alias = table.args.get("pivots"), table.args.get("alias")
+            if not pivots or pivots[0].unpivot or not alias:
+                continue
+            if table.db or table.name not in scope.cte_sources:
+                continue
+            if pivots[0].args.get("next_to_star"):
+                continue
+            # SQLGlot can mix up tables that have the same name, also if one is in an inner query
+            is_taken = alias.name != table.name and table.name in names
+            needs_subquery = alias.columns or is_taken
+            name = table.this
+            if needs_subquery:
+                name = exp.to_identifier(find_new_name(names, name.name), quoted=name.quoted)
+            columns = [column for pivot in pivots for column in pivot.find_all(exp.Column)]
+            if source_names.count(alias.name) == 1:
+                columns += [star for star in scope.stars if isinstance(star, exp.Column)]
+            if names.count(alias.name) == 1:
+                # Another table can't have this name, also not in an outer query
+                columns += scope.columns
+            for column in columns:
+                if len(column.parts) > 1 and column.parts[0].name == alias.name:
+                    column.parts[0].replace(name.copy())
+            alias.set("this", name.copy())
+            names.append(name.name)
+            if needs_subquery:
+                query = exp.select("*").from_(exp.Table(this=table.this.copy()))
+                table.replace(exp.Subquery(**{**table.args, "this": query}))
 
 
 def _extract_struct_field_type(

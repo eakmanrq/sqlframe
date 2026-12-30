@@ -31,7 +31,12 @@ from sqlframe.base.normalize import normalize_dict
 from sqlframe.base.readerwriter import _BaseDataFrameReader, _BaseDataFrameWriter
 from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parameters
 from sqlframe.base.table import _BaseTable
-from sqlframe.base.transforms import name_pivots, parse_preserving_bracket_offsets
+from sqlframe.base.transforms import (
+    alias_pivoted_ctes,
+    mark_stars_next_to_pivots,
+    name_pivots,
+    parse_preserving_bracket_offsets,
+)
 from sqlframe.base.udf import _BaseUDFRegistration
 from sqlframe.base.util import (
     get_column_mapping_from_schema_input,
@@ -547,13 +552,15 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 ),
                 dialect=self.input_dialect,
             )
-        if self._is_duckdb and isinstance(dialect, sqlglot.dialects.Hive):
-            pivoted_views = {
-                table.name: self.temp_views[table.name].expression.named_selects
-                for table in expression.find_all(exp.Table)
-                if table.args.get("pivots") and table.name in self.temp_views
-            }
-            name_pivots(expression, pivoted_views, qualify)
+        if self._is_duckdb:
+            if isinstance(dialect, sqlglot.dialects.Hive):
+                pivoted_views = {
+                    table.name: self.temp_views[table.name].expression.named_selects
+                    for table in expression.find_all(exp.Table)
+                    if table.args.get("pivots") and table.name in self.temp_views
+                }
+                name_pivots(expression, pivoted_views, qualify)
+            mark_stars_next_to_pivots(expression)
         if qualify:
             expression = qualify_func(
                 expression,
@@ -741,6 +748,8 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         dialect = dialect or self.input_dialect
         normalize_identifiers(expression, dialect=dialect)
         rules = list(OPTIMIZER_RULES)
+        if self._is_duckdb:
+            alias_pivoted_ctes(expression)
         if quote_identifiers:
             quote_identifiers_func(expression, dialect=dialect)
         else:
