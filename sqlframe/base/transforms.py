@@ -151,6 +151,11 @@ class ContainerTypeAnnotator(TypeAnnotator):
             exp.Array: {
                 "annotator": lambda annotator, expression: annotator._annotate_array(expression)
             },
+            exp.ArrayCompact: {
+                "annotator": lambda annotator, expression: annotator._annotate_by_args(
+                    expression, "this"
+                )
+            },
             exp.DPipe: {
                 "annotator": lambda annotator, expression: annotator._annotate_dpipe(expression)
             },
@@ -216,6 +221,14 @@ class ContainerTypeAnnotator(TypeAnnotator):
         return expression
 
     def _annotate_anonymous(self, expression: exp.Anonymous) -> exp.Anonymous:
+        if expression.name.upper() == "LIST_SLICE" and len(expression.expressions) == 3:
+            arg_type = expression.expressions[0].type
+            if arg_type and arg_type.is_type(exp.DataType.Type.ARRAY):
+                # Slicing preserves the array type, including nested element types.
+                # Copy to avoid reparenting schema nodes.
+                self._set_type(expression, arg_type.copy())
+                return expression
+
         if expression.name.upper() == "LIST_EXTRACT" and len(expression.expressions) == 2:
             arg_type = expression.expressions[0].type
             if arg_type and arg_type.is_type(exp.DataType.Type.ARRAY):

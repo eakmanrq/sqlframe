@@ -948,13 +948,10 @@ def slice_with_brackets(
 def get_with_list_extract(col: ColumnOrName, index: ColumnOrName) -> Column:
     """Spark ``get`` (0-based, NULL when out of bounds) via DuckDB's 1-based ``LIST_EXTRACT``.
 
-    The index is referenced exactly once so non-deterministic index expressions are evaluated
-    once. Casting to DOUBLE accepts numeric strings and widens narrow integers before adding
-    one; TRUNC avoids DuckDB's rounding integer cast for fractional indices. This conversion
-    can lose decimal precision and does not emulate Spark's ANSI cast errors or INT wrapping.
-    TRY_CAST maps shifted indices outside the BIGINT range (including NaN and infinity) to
-    NULL. Negative indices are clamped to 0 because DuckDB would otherwise count them from
-    the end; LIST_EXTRACT returns NULL for 0 and for indices past the end.
+    The index is referenced once so non-deterministic expressions are evaluated once. It is
+    widened to DOUBLE before adding one to avoid narrow-integer overflow; TRUNC keeps
+    best-effort truncation for non-integer indices. TRY_CAST maps out-of-range results to NULL,
+    and GREATEST clamps negative indices to 0 because DuckDB would count them from the end.
     """
     col_func = get_func_from_session("col")
     lit = get_func_from_session("lit")

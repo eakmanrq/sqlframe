@@ -3485,7 +3485,7 @@ def get(col: ColumnOrName, index: t.Union[ColumnOrName, int]) -> Column:
     col : Column or str
         Array column or its name.
     index : Column, str or int
-        Index expression, index column name, or literal integer index.
+        Column that evaluates to an integer, its name, or a literal integer index.
 
     Returns
     -------
