@@ -1619,3 +1619,20 @@ def test_condition(session, condition, expected, engines):
         is_different = session.execution_dialect_name in engines
         assert is_selected == (expected != is_different)
         assert bool(get_differences(session, condition(F), is_condition=True)) == is_different
+
+
+def test_division_guarded_by_where(session):
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("Only DuckDB returns infinity instead of NULL for division by 0")
+    df = session.createDataFrame([(1, 0, [30]), (2, 2, [30])], "id int, n int, a array<int>")
+    assert get_differences(session, df.where(df["n"] != 0).select(df["a"][0] / df["n"])) == []
+    assert (
+        get_differences(
+            session, df.where((df["n"] != 0) & (df["id"] == 2)).select(df["a"][0] / df["n"])
+        )
+        == []
+    )
+    (diff,) = get_differences(
+        session, df.where((df["n"] != 0) | (df["id"] == 1)).select(df["a"][0] / df["n"])
+    )
+    assert "division by 0" in diff
