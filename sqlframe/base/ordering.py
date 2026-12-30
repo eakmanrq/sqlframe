@@ -108,8 +108,11 @@ class OrderResolver(t.Generic[DF]):
     column with that name, it moves to a CTE, so that the ordering can only find the right one.
     """
 
-    def __init__(self, df: DF):
+    def __init__(self, df: DF, replaces_order: bool = False):
         self.df = df
+        self.replaces_order = replaces_order
+        # Whether the sort can keep the SQL that it has without this class
+        self.is_plain = True
         expression = df.expression
         self.tables = get_cte_names_from_from_clause(expression)
         # The tables that have a column of this name
@@ -160,15 +163,17 @@ class OrderResolver(t.Generic[DF]):
         keys = exp.Tuple(expressions=[column.expression.copy() for column in columns])
         # A plain sort keeps its SQL if the engine finds the right columns with it. There's no valid SQL to
         # keep for a list, for an alias, which every function has, or for a constant that had one.
-        is_plain = not any(map(is_iterable, cols)) and not any(
-            isinstance(key, exp.Alias) or has_no_effect(key, is_changed=False)
-            for key in keys.expressions
+        self.is_plain = not (
+            any(map(is_iterable, cols))
+            or any(
+                isinstance(key, exp.Alias) or has_no_effect(key, is_changed=False)
+                for key in keys.expressions
+            )
+            or self._has_changed_order()
         )
-        # A plain sort uses the name of an earlier column, even if it isn't the same column
-        if not is_plain:
-            self._replace_earlier_columns(keys)
+        self._replace_earlier_columns(keys)
         columns = [Column(key.copy()) for key in keys.expressions]
-        needs_change = not is_plain
+        needs_change = not self.is_plain
         operands = []
         for key in keys.expressions:
             key = key.unalias()
@@ -180,12 +185,9 @@ class OrderResolver(t.Generic[DF]):
             needs_change |= self.is_distinct and isinstance(self.engine, Postgres)
             operands.extend(self._find_operands(key))
         if self.is_distinct and not all(operand.output for operand in operands):
-            if not is_plain:
-                raise UnsupportedOperationError(
-                    "Cannot sort distinct rows by a column that they don't have. Sort by one of their columns."
-                )
-            # This leaves the error to the engine
-            return self.df, self.df._ensure_and_normalize_cols(columns)
+            raise UnsupportedOperationError(
+                "Cannot sort distinct rows by a column that they don't have. Sort by one of their columns."
+            )
         needs_change |= any(operand.is_misread for operand in operands)
         if not needs_change:
             return self.df, self.df._ensure_and_normalize_cols(columns)
@@ -208,6 +210,24 @@ class OrderResolver(t.Generic[DF]):
                 source = build_column(df.latest_cte_name, name, *fields)
             operand.node.replace(source)
         return df, [Column(key.copy()) for key in keys.expressions]
+
+    def has_unsupported_limit(self) -> bool:
+        """Whether a `limit()` chose its rows by another column than the one that the user sorted by"""
+        is_unsupported = False
+        for cte in self.df.expression.ctes:
+            # The rows stay in the last order until a later step has another one
+            order = cte.this.args.get("order")
+            is_unsupported = order.meta.get("is_unsupported", False) if order else is_unsupported
+            if is_unsupported and cte.this.args.get("limit"):
+                return True
+        return False
+
+    def _has_changed_order(self) -> bool:
+        """Whether the ordering replaces another one, or a step before it has one that isn't plain"""
+        orders = [cte.this.args.get("order") for cte in self.df.expression.ctes]
+        return self.replaces_order or any(
+            order and not order.meta.get("is_plain", True) for order in orders
+        )
 
     def _replace_earlier_columns(self, keys: exp.Expr) -> None:
         """
@@ -249,6 +269,9 @@ class OrderResolver(t.Generic[DF]):
         named = self._add_table(named)
         named = named.find(exp.Column) or named
         named_id = lineage.query.get_input_id(named)
+        if isinstance(named, exp.Column) and named.parts[0].name not in {name.name, *self.tables}:
+            # There's no SQL to keep, because the query doesn't read that table
+            self.is_plain = False
         is_same = earlier_id == named_id and not is_inner_reader
         # After DISTINCT, only the projection has the column
         if not earlier_id or (is_same and not self.is_distinct):
@@ -363,14 +386,19 @@ class OrderResolver(t.Generic[DF]):
                 self.is_distinct and self._has_table(current) and isinstance(self.engine, Spark)
             )
             return Operand(column, source, output, is_misread=is_misread)
+        if len(output) == 1 and self._has_equal_values(source, value):
+            # A plain sort can use either of them
+            return Operand(column, value, output)
         is_written_differently = self._is_written_differently(output[0].name)
         finds_source_first = self.finds_source_first or is_written_differently
-        # A name by itself always means the column of the projection. After a join, every name has a
-        # table, which `_resolve_ambiguous_columns` chooses.
+        # A name by itself always means the column of the projection
         is_name = len(self.tables) > 1 or not self._has_table(current)
         reads_source = is_written_differently and self._has_table(source)
         if is_key and len(output) == 1 and is_name and not reads_source:
-            return Operand(column, exp.column(output[0]), output)
+            # After a join, `_resolve_ambiguous_columns` gives it the first table with such a column
+            is_misread = self._has_table(current)
+            source = value if is_misread and self._has_table(value) else exp.column(output[0])
+            return Operand(column, source, output, is_misread=is_misread)
         is_misread = (
             self._has_table(current)
             or (finds_source_first and self._has_table(source))
@@ -378,6 +406,26 @@ class OrderResolver(t.Generic[DF]):
             or len(output) > 1
         )
         return Operand(column, source, output, is_replaced=True, is_misread=is_misread)
+
+    def _has_equal_values(self, column: exp.Expr, other: exp.Expr) -> bool:
+        """Whether an inner join or a filter only keeps the rows in which two columns are equal"""
+        expression = self.df.expression
+        if self.is_distinct or expression.args.get("group"):
+            # Only the column of the projection is left
+            return False
+        joins = expression.args.get("joins") or []
+        conditions = [join.args["on"] for join in joins if join.kind == "INNER"]
+        conditions.extend(where.this for where in ensure_list(expression.args.get("where")))
+        equal_columns = {column.sql(identify=True)}
+        for condition in conditions:
+            for node in condition.walk(
+                prune=lambda node: not isinstance(node, (exp.And, exp.Paren))
+            ):
+                if isinstance(node, (exp.EQ, exp.NullSafeEQ)):
+                    sides = {side.sql(identify=True) for side in node.iter_expressions()}
+                    if sides & equal_columns:
+                        equal_columns |= sides
+        return other.sql(identify=True) in equal_columns
 
     def _is_written_differently(self, name: str) -> bool:
         """Whether the final SQL has another spelling of an output, so that `a` doesn't mean `"A"` there"""

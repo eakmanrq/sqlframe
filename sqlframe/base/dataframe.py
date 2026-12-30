@@ -26,6 +26,7 @@ from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
+from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.origin import Origin, add_hidden_columns, get_output_name, set_new_id
 from sqlframe.base.transforms import (
@@ -1544,7 +1545,28 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         """
         from sqlframe.base.ordering import OrderResolver, has_no_effect
 
-        df, columns = OrderResolver(self).resolve(cols)
+        order = self.expression.args.get("order")
+        unsorted_df = self
+        if order:
+            # Like in Spark, this replaces the earlier order
+            unsorted_df = self.copy(expression=order.meta["unsorted"].query)
+            # It's still the same DataFrame for the columns that come from it
+            unsorted_df.join_on_uuid = self.join_on_uuid
+        resolver = OrderResolver(unsorted_df, replaces_order=bool(order))
+        is_unsupported = False
+        try:
+            df, columns = resolver.resolve(cols)
+        except UnsupportedOperationError:
+            if not resolver.is_plain:
+                raise
+            # A plain sort uses the name of the column then, even if it belongs to another one here
+            df, columns = self, self._ensure_and_normalize_cols(cols)
+            is_unsupported = True
+        if not resolver.is_plain and resolver.has_unsupported_limit():
+            raise UnsupportedOperationError(
+                "Cannot sort like this after a `limit()` that chose its rows by a column that isn't available"
+                " anymore. Keep that column under another name to sort by it."
+            )
         if ascending is None:
             ascending = [True] * len(columns)
         elif not isinstance(ascending, list):
@@ -1557,7 +1579,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             # Every function has an alias, which SQL doesn't allow in an ordering
             ((col.asc() if asc else col.desc()) if col.is_alias else col, asc)
             for col, asc in zip(columns, ascending)
-            if not has_no_effect(col.expression, is_changed=df is not self)
+            if not has_no_effect(col.expression, is_changed=df is not unsorted_df)
         ]
         columns = [col for col, _ in col_and_ascending]
         pre_ordered_col_indexes = [
@@ -1576,10 +1598,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             for i, (col, asc) in enumerate(col_and_ascending)
         ]
         if not order_by_columns:
-            return df.copy()
-        # Like in Spark, this replaces an earlier order
-        expression = df.expression.order_by(*order_by_columns, append=False)
-        if df is not self:
+            return self.copy()
+        expression = df.expression.order_by(*order_by_columns)
+        expression.args["order"].meta["unsorted"] = Origin(unsorted_df.expression, ())
+        meta = {"is_plain": resolver.is_plain, "is_unsupported": is_unsupported}
+        expression.args["order"].meta.update(meta)
+        if df is not unsorted_df:
             # The changed sort can read the same column as the projection
             expression.meta["repeats_columns"] = True
         return df.copy(expression=expression)

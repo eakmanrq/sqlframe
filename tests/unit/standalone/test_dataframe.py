@@ -685,24 +685,57 @@ def test_order_by_keeps_sql_after_a_join(standalone_session: StandaloneSession):
             assert _order_text(ordered) == expected
             assert _cte_texts(ordered) == _cte_texts(df)
 
-    # Both sides have the same `id` here, so it doesn't matter which one it uses
-    selected = left.join(right, left.id == right.id).select(right.id)
-    ordered = selected.orderBy("id")
-    assert _order_text(ordered) == f"ORDER BY {table}.id"
-    assert _cte_texts(ordered) == _cte_texts(selected)
+
+def test_order_by_uses_the_projected_column_after_a_join(standalone_session: StandaloneSession):
+    left = _id_value_dataframe(standalone_session)
+    right = standalone_session.createDataFrame([(1, "a")], ["id", "value"])
+    other = standalone_session.createDataFrame([(1, 3)], ["id", "size"])
+    condition = left.id == right.id
+    chained = left.join(right, condition).join(other, right.id == other.id)
+
+    # The two columns are equal, so the first one of them, which has always been here, is right as well
+    for selected in (
+        left.join(right, condition).select(right.id),
+        left.join(right, [left.value != right.value, right.id == left.id]).select(right.id),
+        left.join(right, left.id.eqNullSafe(right.id)).select(right.id),
+        left.crossJoin(right).where(condition).select(right.id),
+        chained.select(other.id),
+    ):
+        table = selected.expression.args["from_"].this.name
+        for column, expected in (
+            ("id", "id"),
+            (F.col("id").desc(), "id DESC"),
+            (F.abs("id").desc(), "ABS(id) DESC"),
+        ):
+            ordered = selected.orderBy(column)
+            assert _order_text(ordered) == f"ORDER BY {expected.replace('id', f'{table}.id')}"
+            assert _cte_texts(ordered) == _cte_texts(selected)
+
+    # These can be different, so it has to be the one of the projection
+    for selected, name in (
+        (left.join(right, condition).select(left.id, right.value), "value"),
+        (left.join(right, condition | (left.value == right.value)).select(right.id), "id"),
+        (left.join(right, condition, "left").select(right.id), "id"),
+    ):
+        table = selected.expression.args["joins"][0].this.name
+        for df in (selected, selected.orderBy("id")):
+            for column in (name, F.col(name), selected[name]):
+                ordered = df.orderBy(column)
+                assert _order_text(ordered) == f"ORDER BY {table}.{name}"
+                assert _cte_texts(ordered) == _cte_texts(selected)
 
 
 def test_order_by_replaces_an_earlier_order(standalone_session: StandaloneSession):
     df = _id_value_dataframe(standalone_session)
+    table = df.expression.args["from_"].this.name
 
     for first in ("id", F.abs("id"), ["id", "value"]):
-        assert _order_text(df.orderBy(first).orderBy("value")) == "ORDER BY value"
-        assert (
-            _order_text(df.orderBy(first).orderBy(F.col("value").desc())) == "ORDER BY value DESC"
-        )
-        ordered = df.orderBy(first).orderBy(F.length("value"))
-        table = ordered.expression.args["from_"].this.name
-        assert _order_text(ordered) == f"ORDER BY LENGTH({table}.value) ASC"
+        for column, expected in (
+            ("value", f"ORDER BY {table}.value"),
+            (F.col("value").desc(), f"ORDER BY {table}.value DESC"),
+            (F.length("value"), f"ORDER BY LENGTH({table}.value) ASC"),
+        ):
+            assert _order_text(df.orderBy(first).orderBy(column)) == expected
 
 
 def test_order_by_reads_a_replaced_column_from_a_cte(standalone_session: StandaloneSession):

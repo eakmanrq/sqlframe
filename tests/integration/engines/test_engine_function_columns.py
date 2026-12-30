@@ -785,13 +785,115 @@ def test_order_by_replaces_an_earlier_order(get_engine_session_and_spark, get_fu
     abs, col = (get_func(name, session) for name in ("abs", "col"))
     source, replaced = get_replaced(session, col)
 
-    for first in ("id", abs("id"), ["id"]):
-        for second in ("a", ["a"], abs("a"), abs(replaced.a)):
-            assert_ordered_ids(replaced.orderBy(first).orderBy(second), [3, 1, 2])
-            assert_ordered_ids(replaced.orderBy(second).orderBy(first), [1, 2, 3])
-        assert_ordered_ids(replaced.orderBy(first).orderBy(abs(source.a).desc()), [1, 3, 2])
-        # The limit applies to the first order
-        assert_ordered_ids(replaced.orderBy(first).limit(2).orderBy(abs("a").desc()), [2, 1])
+    for df in (replaced, replaced.where("id > 0"), replaced.distinct()):
+        for first in ("id", abs("id"), ["id"]):
+            for second in ("a", ["a"], replaced.a, abs("a"), abs(replaced.a), col("a") * 1):
+                assert_ordered_ids(df.orderBy(first).orderBy(second), [3, 1, 2])
+                assert_ordered_ids(df.orderBy(second).orderBy(first), [1, 2, 3])
+            # The first order is the same as the second one, or the opposite
+            for second in ((col("a") * 1).desc(), abs("a").desc()):
+                assert_ordered_ids(df.orderBy(first).orderBy(second), [2, 1, 3])
+                assert_ordered_ids(df.orderBy(col("a").desc()).orderBy(second), [2, 1, 3])
+                assert_ordered_ids(df.orderBy("a").orderBy(second).limit(1), [2])
+    for second in (source.a.desc(), abs(source.a).desc()):
+        assert_ordered_ids(replaced.orderBy("id").orderBy(second), [1, 3, 2])
+        assert_ordered_ids(replaced.orderBy(abs("id")).orderBy(second), [1, 3, 2])
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right"])
+def test_order_by_replaces_an_earlier_order_after_a_join(
+    get_engine_session_and_spark, get_func, how
+):
+    session = get_engine_session_and_spark()
+    abs, col, max = (get_func(name, session) for name in ("abs", "col", "max"))
+    left = session.createDataFrame([(1, 9), (2, 1), (3, 5)], "id int, a int").alias("lhs")
+    right = session.createDataFrame([(1, 2), (2, 3), (3, 1)], "id int, a int").alias("rhs")
+    joined = left.join(right, left.id == right.id, how)
+    types = {"id": "int", "a": "int"}
+    by_left, by_right = [2, 3, 1], [3, 1, 2]
+
+    for df, rows, expected in (
+        (joined.select(left.id, right.a), {1: 2, 2: 3, 3: 1}, by_right),
+        (joined.select(right.id, left.a), {1: 9, 2: 1, 3: 5}, by_left),
+        (joined.select(left.id, (right.a * -1).alias("a")), {1: -2, 2: -3, 3: -1}, by_right[::-1]),
+    ):
+        # The rows only have one `a`, whichever column sorted them before
+        for ordered in (
+            df,
+            *(df.orderBy(x) for x in ("id", abs("id"), left.a, right.a, abs(right.a))),
+        ):
+            for column in ("a", col("a"), ["a"], df.a, col("a") * 1):
+                result = ordered.orderBy(column)
+                assert_table(result, types, [(id, rows[id]) for id in expected])
+                assert_ordered_ids(result.limit(1), expected[:1])
+            for column in (col("a").desc(), [col("a").desc()], df.a.desc()):
+                assert_ordered_ids(ordered.orderBy(column), expected[::-1])
+                assert_ordered_ids(ordered.orderBy(column).limit(1), expected[-1:])
+            # The columns of both sides are something else
+            for column, ids in ((left.a, by_left), (right.a, by_right), (abs("rhs.a"), by_right)):
+                assert_ordered_ids(ordered.orderBy(column), ids)
+            assert_ordered_ids(ordered.orderBy(col("lhs.a").desc()), by_left[::-1])
+
+    # The highest value of the group has the name of a column that the group doesn't have
+    grouped = joined.groupBy(left.id).agg(max(right.a).alias("a"))
+    for df in (grouped, grouped.orderBy("id"), grouped.orderBy(abs("a").desc())):
+        assert_ordered_ids(df.orderBy("a"), by_right)
+        assert_ordered_ids(df.orderBy(col("a").desc()), by_right[::-1])
+
+
+def test_order_by_after_a_limited_order(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, replaced = get_replaced(session, col)
+
+    for df in (replaced, replaced.where("id > 0"), replaced.distinct().where("id > 0")):
+        for first in (abs("id"), ["id"], [df.id.asc()]):
+            # The limit applies to the first order
+            limited = df.orderBy(first).limit(2)
+            for column in ("a", limited.a, replaced.a, source.b, abs("a"), col("a") * 1):
+                assert_ordered_rows(limited.orderBy(column), [(1, 2), (2, 3)])
+            for column in (
+                col("a").desc(),
+                abs("a").desc(),
+                (col("a") * 1).desc(),
+                [source.b.desc()],
+            ):
+                assert_ordered_rows(limited.orderBy(column), [(2, 3), (1, 2)])
+    for first in (source.a, abs(source.a), [source.a]):
+        ordered = replaced.orderBy(first)
+        for limited in (ordered.limit(2), ordered.select("id", "a").limit(2)):
+            for column in (abs("id"), ["id"]):
+                assert_ordered_rows(limited.orderBy(column), [(2, 3), (3, 1)])
+            assert_ordered_rows(limited.orderBy(["a"]), [(3, 1), (2, 3)])
+
+
+def test_order_by_rejects_an_original_column_after_an_earlier_order(
+    get_engine_session_and_spark, get_func
+):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, replaced = get_replaced(session, col)
+
+    for df in (replaced.where("id > 0"), replaced.distinct()):
+        by_id, by_name = df.orderBy(abs("id")), df.orderBy(source.a)
+        for ordered, column, expected in (
+            # The rows don't have the old `a` anymore, and the new one must not take its place
+            (df.orderBy("id"), source.a, [2, 3, 1]),
+            (by_id, source.a, [2, 3, 1]),
+            (by_id, abs(source.a), [2, 3, 1]),
+            (by_id.limit(2), source.a, [2, 1]),
+            (by_id.limit(2), [source.a.desc()], [1, 2]),
+            (by_id.select("id", "a").limit(2), source.a, [2, 1]),
+            # A plain sort by the old `a` still uses the new one, so the limit leaves the wrong rows
+            (by_name.limit(2), abs("id"), [2, 3]),
+            (by_name.limit(2), ["a"], [3, 2]),
+            (by_name.select("id", "a").limit(2), ["id"], [2, 3]),
+        ):
+            if isinstance(session, _BaseSession):
+                with pytest.raises(UnsupportedOperationError, match="Cannot sort"):
+                    ordered.orderBy(column)
+            else:
+                assert_ordered_ids(ordered.orderBy(column), expected)
 
 
 def test_order_by_list_finds_the_same_columns(get_engine_session_and_spark, get_func):
