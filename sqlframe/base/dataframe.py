@@ -27,7 +27,7 @@ from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.operations import Operation, operation
-from sqlframe.base.origin import add_hidden_columns, get_output_name
+from sqlframe.base.origin import Origin, add_hidden_columns, get_output_name, set_new_id
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
     parenthesize_bitwise_not,
@@ -285,6 +285,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     ):
         self.session = session
         self.expression: exp.Select = expression
+        if "id" not in expression.meta:
+            set_new_id(expression)
         self.branch_id = branch_id or self.session._random_branch_id
         self.sequence_id = sequence_id or self.session._random_sequence_id
         self.join_on_uuid = join_on_uuid or str(uuid4())
@@ -307,6 +309,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         column_name = f"{self.branch_id}.{column_name}"
         col = col_func(column_name)
         col.expression.meta["join_on_uuid"] = self.join_on_uuid
+        # The field of a struct can be around the column
+        column = col.expression.find(exp.Column)
+        if column and column.table:
+            column.meta["origin"] = Origin(self.expression, column.parts[1:])
         return col
 
     def __copy__(self):
@@ -1193,6 +1199,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         expression = _copy_sharing_ctes(self.expression).select(
             *[x.expression for x in columns], copy=False, **kwargs
         )
+        set_new_id(expression)
         return self.copy(expression=expression, **kwargs)
 
     @operation(Operation.NO_OP)
@@ -1206,7 +1213,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 if expression.alias_or_name == self.sequence_id:
                     expression.set("this", Column.ensure_col(new_sequence_id).expression)
         df.session._add_alias_to_mapping(name, new_sequence_id)
-        return df._convert_leaf_to_cte(sequence_id=new_sequence_id)
+        df = df._convert_leaf_to_cte(sequence_id=new_sequence_id)
+        df.expression.ctes[-1].set("alias_name", df.session._normalize_string(name))
+        return df
 
     @operation(Operation.WHERE)
     def where(self, column: t.Union[Column, str, bool], **kwargs) -> Self:
@@ -1417,6 +1426,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             join_expression.ctes[-1].alias,
         )
         join_expression = join_expression.join(effective_join_alias, join_type=join_type)
+        set_new_id(join_expression.args["joins"][-1])
         self_columns = self._get_outer_select_columns(join_expression)
         other_columns = self._get_outer_select_columns(other_df.expression)
         join_columns = self._ensure_and_normalize_cols(on)
@@ -2359,11 +2369,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
         selects = []
         for value in value_columns:
+            value_expression = value.alias(valueColumnName).expression
+            # It has the values of other columns, too
+            set_new_id(value_expression)
             selects.append(
                 exp.select(
                     *[x.expression for x in id_columns],
                     F.lit(value.alias_or_name).alias(variableColumnName).expression,
-                    value.alias(valueColumnName).expression,
+                    value_expression,
                 ).from_(df.expression.ctes[-1].alias_or_name)
             )
         unioned_expression = functools.reduce(lambda x, y: x.union(y, distinct=False), selects)

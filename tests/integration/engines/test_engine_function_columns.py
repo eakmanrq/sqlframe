@@ -11,9 +11,12 @@ import datetime
 import typing as t
 
 import pytest
+from pyspark.errors import AnalysisException
 from pyspark.sql import SparkSession as PySparkSession
 
 from sqlframe.base.dataframe import BaseDataFrame
+from sqlframe.base.exceptions import UnsupportedOperationError
+from sqlframe.base.session import _BaseSession
 from sqlframe.bigquery import BigQuerySession
 from sqlframe.duckdb import DuckDBSession
 from sqlframe.postgres import PostgresSession
@@ -456,6 +459,57 @@ def test_order_by_original_column(get_engine_session_and_spark, get_func):
     assert_table(df.orderBy(abs(source.a)).limit(1), types, [rows[2]])
 
 
+@pytest.mark.parametrize(
+    "step",
+    [
+        lambda df: df.where("id > 0"),
+        lambda df: df.select("id", "a"),
+        lambda df: df.limit(3),
+        lambda df: df.dropDuplicates(["id"]),
+        lambda df: df.distinct(),
+        lambda df: df.distinct().where("id > 0"),
+        lambda df: df.where("id > 0").distinct(),
+    ],
+    ids=[
+        "where",
+        "select",
+        "limit",
+        "dropDuplicates",
+        "distinct",
+        "distinct_where",
+        "where_distinct",
+    ],
+)
+def test_order_by_rejects_an_original_column_after_a_step(
+    get_engine_session_and_spark, get_func, step
+):
+    session = get_engine_session_and_spark()
+    abs, col, lit = (get_func(name, session) for name in ("abs", "col", "lit"))
+    source, replaced = get_replaced(session, col)
+    df = step(replaced)
+
+    # The rows don't have the old `a` anymore, and the new one must not take its place
+    for keys, expected in (
+        ([abs(source.a)], [2, 3, 1]),
+        ([abs("source.a").alias("a")], [2, 3, 1]),
+        ([source.a.alias("a")], [2, 3, 1]),
+        ([[source.a]], [2, 3, 1]),
+        ([[abs(source.a).desc()]], [1, 3, 2]),
+        ([abs(df.id * 0), source.a], [2, 3, 1]),
+        ([lit(1).alias("a").desc(), source.a], [2, 3, 1]),
+    ):
+        if isinstance(session, _BaseSession):
+            with pytest.raises(UnsupportedOperationError, match="Cannot sort"):
+                df.orderBy(*keys)
+        else:
+            assert_ordered_ids(df.orderBy(*keys), expected)
+    # It still has these columns. The old `b` is the new `a`.
+    for column in ("a", df.a, replaced.a, source.b):
+        assert_ordered_ids(df.orderBy(abs(column)), [3, 1, 2])
+        assert_ordered_ids(df.orderBy([column]).limit(1), [3])
+    assert_ordered_ids(df.orderBy([abs(source.id).desc()]), [3, 2, 1])
+
+
 def test_order_by_original_random_value(get_engine_session_and_spark, get_func):
     session = get_engine_session_and_spark()
     abs, rand = (get_func(name, session) for name in ("abs", "rand"))
@@ -509,6 +563,49 @@ def test_order_by_original_struct_field(get_engine_session_and_spark, get_func):
     for column in (source.s.x, source.s.x + 1, abs(source.s["x"])):
         assert_ordered_ids(replaced.orderBy(column), [2, 3, 1])
     assert_ordered_ids(replaced.orderBy(abs(replaced.s.x).desc()), [3, 2, 1])
+
+
+def test_order_by_rejects_an_original_column_after_a_join_and_a_step(
+    get_engine_session_and_spark, get_func
+):
+    session = get_engine_session_and_spark()
+    abs = get_func("abs", session)
+    left = session.createDataFrame([(1, 9), (2, 1), (3, 5)], "id int, a int").alias("lhs")
+    right = session.createDataFrame([(1, 2), (2, 3), (3, 1)], "id int, a int").alias("rhs")
+    df = left.join(right, left.id == right.id).select(left.id, right.a).where("id > 0")
+
+    for key in (abs(left.a), abs("lhs.a"), [left.a], ["lhs.a"]):
+        if isinstance(session, _BaseSession):
+            with pytest.raises(UnsupportedOperationError, match="Cannot sort by `a` of another"):
+                df.orderBy(key)
+        else:
+            assert_ordered_ids(df.orderBy(key), [2, 3, 1])
+    for key in (abs(right.a), abs("rhs.a"), [right.a], ["rhs.a"], ["a"], abs(left.id * 0 + df.a)):
+        assert_ordered_ids(df.orderBy(key), [3, 1, 2])
+
+
+def test_order_by_rejects_a_column_that_is_gone(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col, max = (get_func(name, session) for name in ("abs", "col", "max"))
+    source, replaced = get_replaced(session, col)
+    error = UnsupportedOperationError if isinstance(session, _BaseSession) else AnalysisException
+    # This doesn't come from `replaced`
+    other = source.select("id", (col("b") * -1).alias("a"))
+
+    for df in (replaced, replaced.where("id > 0")):
+        for key in (abs(other.a), [other.a]):
+            with pytest.raises(error):
+                df.orderBy(key)
+    for df in (
+        replaced.groupBy("id").agg(max("a").alias("a")).where("id > 0"),
+        replaced.union(replaced),
+        replaced.union(replaced).where("id > 0"),
+    ):
+        for key in (abs(source.a), ["source.a"], [abs("source.a").desc()]):
+            with pytest.raises(error):
+                df.orderBy(key)
+        assert_ordered_ids(df.orderBy(abs("a"), "id").limit(1), [3])
+        assert_ordered_ids(df.orderBy(abs(df.a).desc(), "id").limit(1), [2])
 
 
 def test_order_by_replaced_array(get_engine_session_and_spark, get_func, aliased):
@@ -689,7 +786,7 @@ def test_order_by_replaces_an_earlier_order(get_engine_session_and_spark, get_fu
     source, replaced = get_replaced(session, col)
 
     for first in ("id", abs("id"), ["id"]):
-        for second in ("a", ["a"], abs("a")):
+        for second in ("a", ["a"], abs("a"), abs(replaced.a)):
             assert_ordered_ids(replaced.orderBy(first).orderBy(second), [3, 1, 2])
             assert_ordered_ids(replaced.orderBy(second).orderBy(first), [1, 2, 3])
         assert_ordered_ids(replaced.orderBy(first).orderBy(abs(source.a).desc()), [1, 3, 2])

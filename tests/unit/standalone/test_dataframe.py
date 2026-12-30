@@ -896,6 +896,42 @@ def test_order_by_keeps_sql_that_sorts_distinct_rows(
         assert (_cte_texts(ordered) == _cte_texts(df)) == is_kept
 
 
+def test_order_by_rejects_an_original_column_that_is_gone(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    source.createOrReplaceTempView("rejects_a_column")
+    replaced = source.select("id", (source.value * 2).alias("value"))
+    other = source.select("id", (source.value * 3).alias("value"))
+    queries = (
+        "SELECT id, COUNT(value) AS value FROM rejects_a_column GROUP BY id",
+        "SELECT COUNT(id) AS id, MAX(value) AS value FROM rejects_a_column",
+    )
+
+    for df, column in (
+        (replaced.where("id > 0"), source.value),
+        (replaced.withColumn("value", F.col("value") + 1), source.value),
+        (replaced.distinct(), source.value),
+        (replaced.distinct().where("id > 0"), source.value),
+        (source.select("id").distinct(), source.value),
+        (replaced.groupBy("id").agg(F.max("value").alias("value")), source.value),
+        (replaced.agg(F.max("value").alias("value")), source.value),
+        (replaced.union(replaced), source.value),
+        (replaced.intersect(replaced).where("id > 0"), source.value),
+        (source.join(replaced, "id", "left_semi"), replaced.value),
+        (replaced, other.value),
+        (replaced.where("id > 0"), other.value),
+        *((standalone_session.sql(query).where("id > 0"), source.value) for query in queries),
+    ):
+        for keys in (
+            [F.abs(column)],
+            [column.alias("value")],
+            [[column]],
+            [[F.abs(column).desc()]],
+            [F.lit(1).alias("value").desc(), column],
+        ):
+            with pytest.raises(UnsupportedOperationError, match="Cannot sort"):
+                df.orderBy(*keys)
+
+
 def test_order_by_keeps_sql_if_only_the_case_of_a_name_changed():
     session = StandaloneSession.builder.config("sqlframe.output.dialect", "duckdb").getOrCreate()
     df = _id_value_dataframe(session).withColumnRenamed("value", "VALUE")

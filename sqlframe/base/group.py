@@ -9,6 +9,7 @@ import typing as t
 from sqlglot.helper import find_new_name, flatten
 
 from sqlframe.base.operations import Operation, group_operation, nested_operation, operation
+from sqlframe.base.origin import set_new_id
 from sqlframe.base.util import get_names
 
 if sys.version_info >= (3, 11):
@@ -260,6 +261,7 @@ class _BaseGroupedData(t.Generic[DF]):
                     [x.column_expression for x in group_by_cols],  # type: ignore
                 )
         expression = expression.select(*[x.expression for x in group_by_cols + cols], append=False)  # type: ignore
+        set_new_id(expression)
         return self._df.copy(expression=expression)
 
     def count(self) -> DF:
