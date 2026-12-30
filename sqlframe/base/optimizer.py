@@ -257,8 +257,6 @@ def merge_subqueries(expression: exp.Expr, is_careful: bool) -> exp.Expr:
     """
     # The names of the columns that are read more than once, by the ID of their query
     repeated_names: t.DefaultDict[int, t.Set[str]] = defaultdict(set)
-    # Columns used directly as an ORDER BY key (inlining a constant there turns it into a position)
-    ordered_names: t.DefaultDict[int, t.Set[str]] = defaultdict(set)
     offsets: t.List[exp.Offset] = []
 
     def keep(query: exp.Query) -> None:
@@ -284,22 +282,12 @@ def merge_subqueries(expression: exp.Expr, is_careful: bool) -> exp.Expr:
             columns += [
                 column
                 for column in scope.columns
-                if has_join_or_udtf or not isinstance(column.parent, (exp.Alias, exp.Ordered))
+                if has_join_or_udtf or not isinstance(column.parent, exp.Alias)
             ]
-            for column in scope.columns:
-                if isinstance(column.parent, exp.Ordered):
-                    source = scope.sources.get(column.table)
-                    if isinstance(source, Scope):
-                        ordered_names[id(source.expression)].add(column.name)
         names = repeated_names[id(query)]
         selects = [select for select in query.selects if select.alias_or_name in names]
         functions = [x for select in selects for x in select.find_all(exp.Func)]
-        constant_names = names | ordered_names[id(query)]
-        has_constant = any(
-            not select.find(exp.Column)
-            for select in query.selects
-            if select.alias_or_name in constant_names
-        )
+        has_constant = any(not select.find(exp.Column) for select in selects)
         has_unmergeable = is_careful and (
             query.is_star
             or any(select.find(exp.Window, *SET_RETURNING_FUNCTIONS) for select in query.selects)
@@ -313,12 +301,6 @@ def merge_subqueries(expression: exp.Expr, is_careful: bool) -> exp.Expr:
             keep(query)
         else:
             columns += [x for select in selects for x in select.find_all(exp.Column)]
-            for select in query.selects:
-                if select.alias_or_name in ordered_names[id(query)]:
-                    for column in select.find_all(exp.Column):
-                        source = scope.sources.get(column.table)
-                        if isinstance(source, Scope):
-                            ordered_names[id(source.expression)].add(column.name)
         for column in columns:
             source = scope.sources.get(column.table)
             if isinstance(source, Scope):
