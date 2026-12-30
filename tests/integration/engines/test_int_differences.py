@@ -978,6 +978,7 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     ),
     "overlay": (lambda F: F.overlay("s", F.lit("x"), F.lit(2)), "2x7"),
     "division": (lambda F: F.col("id") / F.lit(2), 0.5),
+    "division by a fraction": (lambda F: F.col("d") / F.lit(0.5), 5.4),
     "division by a size": (
         lambda F: F.col("id") / (F.size(F.array(F.lit(5), F.lit(6), F.lit(7))) + 1),
         0.25,
@@ -1105,6 +1106,22 @@ CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
         lambda F: (ZERO(only(F, "duckdb")) == 0) | ~(F.col("d") / ZERO(F) > 25),
         True,
         (),
+    ),
+    "quotient with a negated check": (
+        lambda F: ~(ZERO(only(F, "duckdb")) == 0) & (F.col("d") / ZERO(F) > 25),
+        False,
+        (),
+    ),
+    # `n` is NULL, so these checks are too.
+    "quotient or an unknown check": (
+        lambda F: (only(F, "duckdb").col("d") / ZERO(F) > 25) | ~(F.col("n") > F.col("id")),
+        False,
+        ("duckdb",),
+    ),
+    "quotient or a check and an unknown one": (
+        lambda F: (only(F, "duckdb").col("d") / ZERO(F) > 25) | ((ZERO(F) == 0) & (F.col("n") > 1)),
+        False,
+        ("duckdb",),
     ),
     "quotient with another check": (
         lambda F: (F.col("id") != 0) & (only(F, "duckdb").col("d") / ZERO(F) > 25),
