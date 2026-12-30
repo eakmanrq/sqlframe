@@ -10,7 +10,7 @@ from sqlglot import exp as expression
 from sqlglot.helper import ensure_list, flatten
 
 from sqlframe.base.column import Column
-from sqlframe.base.differences import IGNORED_LIMIT
+from sqlframe.base.differences import DIFFERENCE, IGNORED_LIMIT
 from sqlframe.base.util import (
     get_func_from_session,
 )
@@ -854,6 +854,8 @@ def split_from_regex_split_to_array(
     if limit is not None:
         logger.warning("Limit is ignored since it is not supported in this dialect")
         column.column_expression.meta[IGNORED_LIMIT] = limit
+    if isinstance(pattern, Column):  # The text above is its repr.
+        column.column_expression.meta[DIFFERENCE] = "`split` can't use a column as the pattern"
     return column
 
 
