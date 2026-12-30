@@ -1,5 +1,5 @@
 """
-Sorts by the results of functions and by constants, checked by the rows.
+Sorts by the results of functions, constants and replaced columns, checked by the rows.
 
 CI runs these with the oldest supported SQLGlot, too. More engines and cases are in
 `test_engine_function_columns.py`.
@@ -48,6 +48,18 @@ def assert_called_once(df, calls, expected):
     for rows in get_results(df):
         assert (rows, calls) == (expected, [0, 1, 2, 3])
         calls.clear()
+
+
+def test_order_by_original_function_results():
+    # The numbers of the first four calls have another order than the ones of the next calls
+    source, calls = get_source_and_calls([3, 1, 2, 0, 0, 2, 3, 1])
+    taken = source.select("id", F.expr("take(id)").alias("value"))
+    replaced = taken.select("id", F.floor(taken.value / 2).alias("value"))
+    by_value = [(3, 0), (1, 0), (2, 1), (0, 1)]
+
+    for df in (replaced.where("id >= 0"), replaced.limit(4)):
+        assert_called_once(df.orderBy(taken.value), calls, by_value)
+        assert_called_once(df.orderBy(taken.value).limit(1), calls, by_value[:1])
 
 
 @pytest.mark.parametrize("name", ["id", "value"])
