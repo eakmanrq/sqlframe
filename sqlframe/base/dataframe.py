@@ -504,8 +504,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                 if views is None or hashed_name is None:
                                     pass
                                 elif not is_view or old_name in aliases:
-                                    # Columns and hints can still use this name
-                                    table.set("alias", exp.TableAlias(this=table.this.copy()))
+                                    named = pivots and pivots[-1].unpivot and pivots[-1].alias
+                                    columns = pivots[-1].find_all(exp.Column) if named else []
+                                    # Columns and hints can still use this name. SQLGlot can't
+                                    # optimize an UNPIVOT if both it and its table have an alias
+                                    if not named or any(column.table for column in columns):
+                                        table.set("alias", exp.TableAlias(this=table.this.copy()))
                                     hashed_name = None
                                 elif pivots and pivots[-1].alias == old_name:
                                     for pivot in pivots:
