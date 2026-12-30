@@ -1532,9 +1532,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         has irregular behavior and can result in runtime errors. Users shouldn't be mixing the two anyways so this
         is unlikely to come up.
         """
-        from sqlframe.base.ordering import OrderResolver, is_constant
+        from sqlframe.base.ordering import OrderResolver, has_no_effect
 
-        df, columns = OrderResolver(self).resolve(list(flatten(cols)))
+        df, columns = OrderResolver(self).resolve(cols)
         if ascending is None:
             ascending = [True] * len(columns)
         elif not isinstance(ascending, list):
@@ -1547,8 +1547,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             # Every function has an alias, which SQL doesn't allow in an ordering
             ((col.asc() if asc else col.desc()) if col.is_alias else col, asc)
             for col, asc in zip(columns, ascending)
-            # Without its alias, SQL would take a number as the position of a column
-            if not (col.is_alias and is_constant(col.column_expression))
+            if not has_no_effect(col.expression, is_changed=df is not self)
         ]
         columns = [col for col, _ in col_and_ascending]
         pre_ordered_col_indexes = [
@@ -1568,7 +1567,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         ]
         if not order_by_columns:
             return df.copy()
-        expression = df.expression.order_by(*order_by_columns)
+        # Like in Spark, this replaces an earlier order
+        expression = df.expression.order_by(*order_by_columns, append=False)
         if df is not self:
             # The changed sort can read the same column as the projection
             expression.meta["repeats_columns"] = True

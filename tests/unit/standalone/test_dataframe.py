@@ -692,6 +692,19 @@ def test_order_by_keeps_sql_after_a_join(standalone_session: StandaloneSession):
     assert _cte_texts(ordered) == _cte_texts(selected)
 
 
+def test_order_by_replaces_an_earlier_order(standalone_session: StandaloneSession):
+    df = _id_value_dataframe(standalone_session)
+
+    for first in ("id", F.abs("id"), ["id", "value"]):
+        assert _order_text(df.orderBy(first).orderBy("value")) == "ORDER BY value"
+        assert (
+            _order_text(df.orderBy(first).orderBy(F.col("value").desc())) == "ORDER BY value DESC"
+        )
+        ordered = df.orderBy(first).orderBy(F.length("value"))
+        table = ordered.expression.args["from_"].this.name
+        assert _order_text(ordered) == f"ORDER BY LENGTH({table}.value) ASC"
+
+
 def test_order_by_reads_a_replaced_column_from_a_cte(standalone_session: StandaloneSession):
     source = _id_value_dataframe(standalone_session)
     df = source.select("id", F.length("value").alias("value"))

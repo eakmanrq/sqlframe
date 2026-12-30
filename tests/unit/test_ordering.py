@@ -3,7 +3,8 @@ import typing as t
 import pytest
 from sqlglot import exp, parse_one
 
-from sqlframe.base.ordering import get_variables, is_aggregate, is_constant
+from sqlframe.base.ordering import get_variables, has_no_effect, is_aggregate, is_constant
+from sqlframe.standalone import functions as F
 
 
 @pytest.mark.parametrize(
@@ -56,3 +57,31 @@ def test_get_variables(expression: str, expected: t.Set[str]):
     scope = parse_one(expression, dialect="bigquery").find(exp.Lambda, exp.Select)
     assert scope is not None
     assert get_variables(scope) == expected
+
+
+@pytest.mark.parametrize(
+    "get_column, expected, expected_if_changed",
+    [
+        # The position of a column
+        (lambda: F.lit(1), False, False),
+        (lambda: F.lit(1).desc(), False, False),
+        # A constant, because it has an alias
+        (lambda: F.lit(1).alias("a"), True, True),
+        (lambda: F.lit(1).alias("a").asc(), True, True),
+        (lambda: F.lit(1).alias("a").desc(), True, True),
+        (lambda: F.lit(1).alias("a").asc_nulls_last(), True, True),
+        (lambda: F.expr("1 AS a").desc_nulls_first(), True, True),
+        (lambda: F.when(F.lit(True), 1).desc(), True, True),
+        # SQLGlot turns this constant into a position
+        (lambda: F.lit(1) + 0, False, True),
+        (lambda: (F.lit(1) + 0).asc(), False, True),
+        (lambda: F.col("a").alias("b").asc(), False, False),
+        (lambda: F.abs("a").desc(), False, False),
+    ],
+)
+def test_has_no_effect(get_column: t.Callable, expected: bool, expected_if_changed: bool):
+    key = get_column().expression
+
+    for node in (key, key.copy()):
+        assert has_no_effect(node, is_changed=False) == expected
+        assert has_no_effect(node, is_changed=True) == expected_if_changed

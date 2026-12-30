@@ -4,7 +4,7 @@ import typing as t
 
 from sqlglot import expressions as exp
 from sqlglot.dialects import DuckDB, Postgres, Spark
-from sqlglot.helper import ensure_list
+from sqlglot.helper import ensure_list, flatten, is_iterable
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from sqlframe.base.column import Column
@@ -37,6 +37,18 @@ def is_constant(expression: exp.Expr) -> bool:
         or (isinstance(node, exp.Func) and not isinstance(node, functions))
         for node in expression.walk()
     )
+
+
+def has_no_effect(key: exp.Expr, is_changed: bool) -> bool:
+    """
+    Whether a key of an ordering is a constant, and not the position of a column.
+
+    For SQL, every integer is a position, but for Spark, it isn't one if it has an alias. SQLGlot can also
+    turn another constant into an integer. A sort that didn't change keeps this one, like the rest of its SQL.
+    """
+    has_alias = isinstance(key, exp.Alias) or key.meta.get("has_alias", False)
+    value = key.this if isinstance(key, (exp.Alias, exp.Ordered)) else key
+    return is_constant(value) and (has_alias or (is_changed and not value.is_int))
 
 
 def get_variables(scope: t.Union[exp.Lambda, exp.Select]) -> t.FrozenSet[str]:
@@ -140,15 +152,19 @@ class OrderResolver(t.Generic[DF]):
         normalize_identifiers(projection, dialect=self.df.session.input_dialect)
         return projection
 
-    def resolve(self, cols: t.List[t.Any]) -> t.Tuple[DF, t.List[Column]]:
+    def resolve(self, cols: t.Collection[t.Any]) -> t.Tuple[DF, t.List[Column]]:
         """The DataFrame to sort, or a copy if the sort has to change, and the columns to sort it by"""
+        columns = self.df._ensure_list_of_columns(list(flatten(cols)))
         # Resolving a column changes it, so this uses copies. In a tuple, each of them can be replaced.
-        keys = exp.Tuple(
-            expressions=[x.expression.copy() for x in self.df._ensure_list_of_columns(cols)]
+        keys = exp.Tuple(expressions=[column.expression.copy() for column in columns])
+        # A plain sort keeps its SQL if the engine finds the right columns with it. There's no valid SQL to
+        # keep for a list, for an alias, which every function has, or for a constant that had one.
+        is_plain = not any(map(is_iterable, cols)) and not any(
+            isinstance(key, exp.Alias) or has_no_effect(key, is_changed=False)
+            for key in keys.expressions
         )
-        cols = [Column(key.copy()) for key in keys.expressions]
-        # Every function has an alias. SQL doesn't allow that in an ordering, so there's no SQL to preserve.
-        needs_change = any(isinstance(key, exp.Alias) for key in keys.expressions)
+        columns = [Column(key.copy()) for key in keys.expressions]
+        needs_change = not is_plain
         operands = []
         for key in keys.expressions:
             key = key.unalias()
@@ -161,10 +177,10 @@ class OrderResolver(t.Generic[DF]):
             operands.extend(self._find_operands(key))
         if self.is_distinct and not all(operand.output for operand in operands):
             # The distinct rows don't have this column, so this leaves the error to the engine
-            return self.df, self.df._ensure_and_normalize_cols(cols)
+            return self.df, self.df._ensure_and_normalize_cols(columns)
         needs_change |= any(operand.is_misread for operand in operands)
         if not needs_change:
-            return self.df, self.df._ensure_and_normalize_cols(cols)
+            return self.df, self.df._ensure_and_normalize_cols(columns)
 
         df = self.df.copy()
         # DISTINCT only leaves the columns of the projection, and grouping sets change the ones they group by

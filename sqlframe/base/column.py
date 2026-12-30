@@ -412,23 +412,25 @@ class Column:
             new_expression._meta = {"display_name": name, **(new_expression._meta or {})}
         return Column(new_expression)
 
+    def _ordered(self, desc: bool, nulls_first: bool) -> Column:
+        expression = exp.Ordered(this=self.column_expression, desc=desc, nulls_first=nulls_first)
+        # SQL doesn't allow the alias here, but `orderBy` has to know that a number isn't a position then
+        expression.meta["has_alias"] = self.is_alias
+        return Column(expression)
+
     def asc(self) -> Column:
-        new_expression = exp.Ordered(this=self.column_expression, desc=False, nulls_first=True)
-        return Column(new_expression)
+        return self._ordered(desc=False, nulls_first=True)
 
     def desc(self) -> Column:
-        new_expression = exp.Ordered(this=self.column_expression, desc=True, nulls_first=False)
-        return Column(new_expression)
+        return self._ordered(desc=True, nulls_first=False)
 
     asc_nulls_first = asc
 
     def asc_nulls_last(self) -> Column:
-        new_expression = exp.Ordered(this=self.column_expression, desc=False, nulls_first=False)
-        return Column(new_expression)
+        return self._ordered(desc=False, nulls_first=False)
 
     def desc_nulls_first(self) -> Column:
-        new_expression = exp.Ordered(this=self.column_expression, desc=True, nulls_first=True)
-        return Column(new_expression)
+        return self._ordered(desc=True, nulls_first=True)
 
     desc_nulls_last = desc
 

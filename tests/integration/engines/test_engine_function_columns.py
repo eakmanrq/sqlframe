@@ -649,6 +649,77 @@ def test_order_by_literal(get_engine_session_and_spark, get_func):
         assert_ordered_ids(constant.orderBy(constant.s, constant.id.desc()), [4, 3, 2, 1])
 
 
+@pytest.mark.parametrize(
+    "direction",
+    ["asc", "desc", "asc_nulls_first", "asc_nulls_last", "desc_nulls_first", "desc_nulls_last"],
+)
+def test_order_by_literal_with_a_direction(get_engine_session_and_spark, get_func, direction):
+    session = get_engine_session_and_spark()
+    abs, expr, lit, order = (get_func(name, session) for name in ("abs", "expr", "lit", direction))
+    df = session.createDataFrame([(1, 2), (2, 1)], "id int, n int")
+    rows = {"id": [(1, 2), (2, 1)], "n": [(2, 1), (1, 2)]}
+
+    # With an alias, a literal is still a constant, and not the position of a column. In each direction,
+    # the position would be wrong for one of the two other keys.
+    for key in (
+        getattr(lit(1).alias("id"), direction)(),
+        order(lit(2).alias("n")),
+        order(expr("1 AS id")),
+        order((lit(1) + 0).alias("x")),
+    ):
+        for name, expected in rows.items():
+            for keys in ([[key, name]], [key, name], [key, abs(name)]):
+                assert_ordered_rows(df.orderBy(*keys), expected)
+            assert_table(df.orderBy([key, name]).limit(1), {"id": "int", "n": "int"}, expected[:1])
+
+    # Without one, an integer is a position, but a computed one isn't
+    by_position = rows["id"] if direction.startswith("asc") else rows["n"]
+    for name, expected in rows.items():
+        position = order(lit(1))
+        for keys in ([[position, name]], [position, name], [position, abs(name)]):
+            assert_ordered_rows(df.orderBy(*keys), by_position)
+        for literal in (lit(1) + 0, lit("s")):
+            assert_ordered_rows(df.orderBy([order(literal), name]), expected)
+            assert_ordered_rows(df.orderBy(order(literal), abs(name)), expected)
+
+
+def test_order_by_replaces_an_earlier_order(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source, replaced = get_replaced(session, col)
+
+    for first in ("id", abs("id"), ["id"]):
+        for second in ("a", ["a"], abs("a")):
+            assert_ordered_ids(replaced.orderBy(first).orderBy(second), [3, 1, 2])
+            assert_ordered_ids(replaced.orderBy(second).orderBy(first), [1, 2, 3])
+        assert_ordered_ids(replaced.orderBy(first).orderBy(abs(source.a).desc()), [1, 3, 2])
+        # The limit applies to the first order
+        assert_ordered_ids(replaced.orderBy(first).limit(2).orderBy(abs("a").desc()), [2, 1])
+
+
+def test_order_by_list_finds_the_same_columns(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col, lit = (get_func(name, session) for name in ("abs", "col", "lit"))
+    source, replaced = get_replaced(session, col)
+    other = session.createDataFrame([(1, 2), (2, 3), (3, 1)], "key int, a int")
+    # Both sides have an `a`
+    joined = source.join(other, source.id == other.key).select(source.id, other.a)
+    constant = replaced.select(lit(1).alias("x"), "id", "a")
+
+    for df in (replaced, replaced.where("id > 0"), replaced.distinct(), joined):
+        for column in ("a", df.a, col("a") * 1, abs("a")):
+            assert_ordered_ids(df.orderBy([column]), [3, 1, 2])
+            assert_ordered_ids(df.orderBy(abs(df.id * 0), column), [3, 1, 2])
+        for column in (df.a.desc(), (col("a") * 1).desc(), abs("a").desc()):
+            assert_ordered_ids(df.orderBy([column]), [2, 1, 3])
+            assert_ordered_ids(df.orderBy(abs(df.id * 0), column), [2, 1, 3])
+    for df in (constant, constant.where("id > 0"), constant.distinct()):
+        # The column `x` isn't a position, even if it always has the same number
+        for column in ("x", df.x, df.x.desc()):
+            for keys in ([[column, "a"]], [column, abs("a")]):
+                assert_ordered_rows(df.orderBy(*keys), [(1, 3, 1), (1, 1, 2), (1, 2, 3)])
+
+
 def test_order_by_aggregate(get_engine_session_and_spark, get_func, aliased):
     session = get_engine_session_and_spark()
     abs, count, length, max = (

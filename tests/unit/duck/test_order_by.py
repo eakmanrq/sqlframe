@@ -74,3 +74,35 @@ def test_order_by_constant_column(constant, name):
     assert_ordered_rows(
         without_b.orderBy(without_b[name], source.b), [(2, constant), (1, constant)]
     )
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc", "asc_nulls_last", "desc_nulls_first"])
+def test_order_by_constant_with_a_direction(direction):
+    df = DuckDBSession().createDataFrame([(1, 2), (2, 1)], "id int, n int")
+
+    # In each direction, the position of the first column would be wrong for one of the two orders
+    for constant in (F.lit(1).alias("id"), F.expr("1 AS id"), (F.lit(1) + 0).alias("id")):
+        key = getattr(constant, direction)()
+        for name, expected in (("id", [(1, 2), (2, 1)]), ("n", [(2, 1), (1, 2)])):
+            for keys in ([[key, name]], [key, name], [key, F.abs(name)]):
+                assert_ordered_rows(df.orderBy(*keys), expected)
+                assert_ordered_rows(df.orderBy(*keys).limit(1), expected[:1])
+
+
+def test_order_by_list_finds_the_same_columns():
+    source = DuckDBSession().createDataFrame(
+        [(1, 9, 2), (2, 1, 3), (3, 5, 1)], "id int, a int, b int"
+    )
+    df = source.select("id", F.col("b").alias("a"), F.lit(1).alias("x")).where("id > 0")
+    expected = [(3, 1, 1), (1, 2, 1), (2, 3, 1)]
+
+    for keys in (
+        ["a"],
+        [df.a],
+        [F.abs("a").asc()],
+        [df.x, "a"],
+        [df.x.desc(), F.abs(df.a)],
+        [F.lit(1) + 0, "a"],
+    ):
+        assert_ordered_rows(df.orderBy(keys), expected)
+        assert_ordered_rows(df.orderBy(F.abs(df.id * 0), *keys).limit(1), expected[:1])
