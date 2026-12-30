@@ -2851,3 +2851,68 @@ def test_exact_seed_70961_schema_table_and_local_struct(duckdb_output_session, q
         result = conn.execute(sql)
         assert result.fetchall() == [(11, 24)]
         assert [column[0] for column in result.description] == ["a", "x"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+def test_view_struct_field_path_when_same_schema_table_lacks_column(duckdb_output_session, qualify):
+    if qualify and SQLGLOT_VERSION < Version("30.24"):
+        pytest.skip("SQLGlot 30.2 cannot resolve view struct path over shadowed physical table")
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SCHEMA IF NOT EXISTS b")
+    conn.execute("CREATE OR REPLACE TABLE b.a AS SELECT 19 AS x, {'s': 20, 'a': 21} AS b")
+    session.sql("SELECT 1 AS z", dialect="duckdb").createOrReplaceTempView("a")
+    session.sql(
+        "SELECT 6 AS s, 7 AS b, {'z': 8, 's': {'x': 25, 's': 10}} AS a",
+        dialect="duckdb",
+    ).createOrReplaceTempView("b")
+
+    # b.a has no column `s`, so DuckDB resolves `b.a.s.x` through view `b`'s struct column `a`.
+    query = "SELECT (SELECT MAX(b.s) FROM b) AS m, b.b AS z FROM b.a, b WHERE b.a.s.x > 22"
+    df = session.sql(query, dialect="spark", qualify=qualify)
+
+    rows = df.collect()
+    assert rows == [(6, 7)]
+    assert rows[0].__fields__ == ["m", "z"]
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        result = conn.execute(sql)
+        assert result.fetchall() == [(6, 7)]
+        assert [column[0] for column in result.description] == ["m", "z"]
+
+
+def test_physical_inner_table_struct_column_does_not_force_outer_view_alias(duckdb_output_session):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SCHEMA IF NOT EXISTS b")
+    conn.execute("CREATE OR REPLACE TABLE b.b AS SELECT {'s': 16, 'z': 17} AS s, 18 AS z, 19 AS b")
+    session.sql(
+        "SELECT 7 AS s, 8 AS z, {'x': 9, 's': 10} AS b", dialect="duckdb"
+    ).createOrReplaceTempView("s")
+
+    # Inner b.b has struct column `s`, so MAX(s.s) is local to b.b, not an outer reference to view `s`.
+    query = (
+        "SELECT n.* FROM ("
+        "WITH b AS (SELECT 4 AS z, {'a': 5, 'x': 6} AS a) "
+        "SELECT (SELECT MAX(s.s) FROM b.b) AS b FROM s WHERE s.b.s > 20"
+        ") AS n"
+    )
+    df = session.sql(query, dialect="duckdb", qualify=False)
+
+    assert df.collect() == []
+    res_unopt = conn.execute(df.sql(dialect="duckdb", optimize=False))
+    assert res_unopt.fetchall() == []
+    assert [column[0] for column in res_unopt.description] == ["b"]
+    for sql in (df.sql(), df.sql(dialect="duckdb", optimize=True)):
+        if SQLGLOT_VERSION < Version("30.24"):
+            result = conn.execute(sql)
+            assert result.fetchall() == []
+            assert [column[0] for column in result.description] == ["b"]
+        else:
+            # SQLGlot 30.41 qualifies s.s against outer scalar s when b.b is unregistered,
+            # raising a binder error instead of silently returning a spurious [(None,)] row.
+            with pytest.raises(duckdb.BinderException):
+                conn.execute(sql)
