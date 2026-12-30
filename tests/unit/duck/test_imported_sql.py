@@ -2,6 +2,8 @@
 Queries that a DuckDB session reads into a DataFrame and exports again.
 """
 
+import datetime
+
 import duckdb
 import pytest
 import sqlglot
@@ -713,11 +715,167 @@ def test_count_in_a_pivot_in_spark_sql(
         result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
         assert set(result.fetchall()) == expected
         assert [column[0] for column in result.description] == columns.split()
+        spark_sql = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert spark_sql.find(exp.Count, exp.CountIf) is not None
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "rows_sql, aggregations, columns, expected",
+    [
+        (
+            "SELECT 'red' AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 1, "red")},
+        ),
+        (
+            "SELECT DATE '2024-01-01' AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 1, datetime.date(2024, 1, 1))},
+        ),
+        (
+            "SELECT 42 AS x, 9 AS y",
+            "CAST(COUNT(x) AS STRING)",
+            "a b",
+            {("0", "1")},
+        ),
+        (
+            "SELECT 'red' AS x, 9 AS y",
+            "COUNT(x)",
+            "a b",
+            {(None, 1)},
+        ),
+        (
+            "SELECT 42 AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(None, None, 1, 42)},
+        ),
+        (
+            "SELECT NULL AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 0, None)},
+        ),
+        (
+            "SELECT 'red' AS x, 9 AS y",
+            "COUNT(*), MAX(x)",
+            "a_count(1) a_max(x) b_count(1) b_max(x)",
+            {(0, None, 1, "red")},
+        ),
+        (
+            "SELECT g, CAST(x AS STRING) AS x, y FROM (VALUES (1, NULL, 9), (2, 'red', 7)) AS t(g, x, y)",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "g a_n a_m b_n b_m",
+            {(1, 0, None, 0, None), (2, 1, "red", 0, None)},
+        ),
+        (
+            "SELECT g, CAST(x AS DATE) AS x, y FROM (VALUES (1, NULL, 9), (2, DATE '2024-01-01', 7)) AS t(g, x, y)",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "g a_n a_m b_n b_m",
+            {(1, 0, None, 0, None), (2, 1, datetime.date(2024, 1, 1), 0, None)},
+        ),
+        (
+            "SELECT g, CAST(x AS INT) AS x, y FROM (VALUES (1, NULL, 9), (2, 42, 7)) AS t(g, x, y)",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "g a_n a_m b_n b_m",
+            {(1, None, None, 0, None), (2, 1, 42, None, None)},
+        ),
+        (
+            "SELECT g, CAST(x AS INT) AS x, y FROM (VALUES (1, NULL, 9), (2, 42, 7)) AS t(g, x, y)",
+            "CAST(COUNT(x) AS STRING)",
+            "g a b",
+            {(1, "0", "0"), (2, "1", "0")},
+        ),
+        (
+            "SELECT TRUE AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(None, None, 1, True)},
+        ),
+    ],
+)
+def test_count_in_a_pivot_depends_on_aggregate_types_in_spark_sql(
+    session, rows_sql, aggregations, columns, expected, source, qualify
+):
+    query = f"SELECT * FROM src PIVOT ({aggregations} FOR y IN (7 AS a, 9 AS b))"
+    if source == "view":
+        session.sql(rows_sql).createOrReplaceTempView("src")
+    else:
+        query = f"WITH src AS ({rows_sql}) {query}"
+
+    df = session.sql(query, qualify=qualify)
+
+    rows = df.collect()
+    assert set(rows) == expected
+    assert rows[0].__fields__ == columns.split()
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert set(result.fetchall()) == expected
+        assert [column[0] for column in result.description] == columns.split()
+        spark_sql = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert spark_sql.find(exp.Count) is not None
+        assert spark_sql.find(exp.Sum) is None
+
+
+@pytest.mark.parametrize(
+    "rows_sql, aggregations, columns, expected",
+    [
+        (
+            "SELECT 'red' AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 1, "red")},
+        ),
+        (
+            "SELECT DATE '2024-01-01' AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 1, datetime.date(2024, 1, 1))},
+        ),
+        (
+            "SELECT 42 AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(None, None, 1, 42)},
+        ),
+    ],
+)
+def test_count_in_a_pivot_on_a_physical_table_in_spark_sql(
+    session, rows_sql, aggregations, columns, expected
+):
+    session._conn.execute(f"CREATE TABLE src AS {parse_one(rows_sql, read='spark').sql('duckdb')}")
+    session.catalog.add_table("src", session.catalog.get_columns("src"))
+    query = f"SELECT * FROM src PIVOT ({aggregations} FOR y IN (7 AS a, 9 AS b))"
+
+    df = session.sql(query, qualify=False)
+
+    rows = df.collect()
+    assert set(rows) == expected
+    assert rows[0].__fields__ == columns.split()
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert set(result.fetchall()) == expected
+        assert [column[0] for column in result.description] == columns.split()
+        spark_sql = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert spark_sql.find(exp.Count) is not None
+        assert spark_sql.find(exp.Sum) is None
 
 
 @pytest.mark.parametrize("alias", ["", "AS p"])
 @pytest.mark.parametrize(
-    "aggregations", ["COUNT(x)", "COUNT(*)", "COUNT(DISTINCT x)", "COUNT_IF(x > 1)"]
+    "aggregations",
+    [
+        "COUNT(x)",
+        "COUNT(*)",
+        "COUNT(DISTINCT x)",
+        "COUNT_IF(x > 1)",
+        "COUNT(x) AS n, MAX(x) AS m",
+        "CAST(COUNT(x) AS VARCHAR)",
+    ],
 )
 def test_count_in_a_pivot_in_duckdb_sql(session, aggregations, alias):
     query = f"""
