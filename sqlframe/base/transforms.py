@@ -306,15 +306,126 @@ _NULL_WITH_AGGREGATION = (
 )
 
 
-def use_spark_nulls_in_pivots(expression: exp.Expr) -> None:
-    """
-    Make the counts of a PIVOT return NULL if a group has no rows for a value.
+# Spark's PivotFirst only runs when every pivot aggregate resolves to one of these types;
+# otherwise Spark falls back to conditional aggregation where missing COUNTs return 0.
+_SPARK_PIVOT_FIRST_TYPES = (
+    exp.DataType.Type.BOOLEAN,
+    exp.DataType.Type.TINYINT,
+    exp.DataType.Type.SMALLINT,
+    exp.DataType.Type.INT,
+    exp.DataType.Type.BIGINT,
+    exp.DataType.Type.INT128,
+    exp.DataType.Type.UTINYINT,
+    exp.DataType.Type.USMALLINT,
+    exp.DataType.Type.UINT,
+    exp.DataType.Type.UBIGINT,
+    exp.DataType.Type.UINT128,
+    exp.DataType.Type.FLOAT,
+    exp.DataType.Type.DOUBLE,
+    exp.DataType.Type.DECIMAL,
+)
 
-    Spark leaves out these aggregations. DuckDB evaluates them without any rows, and COUNT returns 0.
-    Pivots with another aggregation that doesn't return NULL then get a mark.
+
+def mark_spark_pivots(expression: exp.Expr) -> None:
+    """
+    Mark Spark PIVOTs so DuckDB execution matches Spark's missing-group counts without
+    mutating expressions emitted back to Spark SQL.
     """
     for pivot in expression.find_all(exp.Pivot):
         if pivot.unpivot:
+            continue
+        pivot.set("spark_pivot", True)
+        if len(pivot.expressions) > 1:
+            for aggregation in pivot.expressions:
+                if not aggregation.alias:
+                    if name := _count_name(aggregation):
+                        aggregation.set("spark_count_name", name)
+        for column in pivot.args.get("columns") or []:
+            # Spark's name for COUNT(*)
+            column.set("this", column.name.replace("_count(*)", "_count(1)"))
+
+
+def pivot_aggregates_query(pivot: exp.Pivot) -> t.Optional[exp.Select]:
+    """Build a SELECT computing a PIVOT's aggregate expressions in its lexical CTE scope."""
+    parent = pivot.parent
+    if not isinstance(parent, (exp.Table, exp.Subquery)):
+        return None
+    pivots = list(parent.args.get("pivots") or [])
+    if pivot not in pivots:
+        return None
+    source = parent.copy()
+    prior_pivots = [p.copy() for p in pivots[: pivots.index(pivot)]]
+    source.set("pivots", prior_pivots or None)
+    probe = exp.select(*(agg.copy() for agg in pivot.expressions)).from_(source)
+
+    layers: t.List[t.Tuple[t.List[exp.CTE], bool]] = []
+    node: t.Optional[exp.Expr] = parent
+    skip_with: t.Optional[exp.With] = None
+    while node is not None:
+        if isinstance(node, exp.CTE) and isinstance(node.parent, exp.With):
+            with_node = node.parent
+            ctes = list(with_node.expressions)
+            pos = ctes.index(node)
+            if pos > 0:
+                layers.append(
+                    ([c.copy() for c in ctes[:pos]], bool(with_node.args.get("recursive")))
+                )
+            skip_with = with_node
+        elif isinstance(node, exp.Query):
+            with_node = node.args.get("with_")
+            if (
+                isinstance(with_node, exp.With)
+                and with_node is not skip_with
+                and with_node.expressions
+            ):
+                layers.append(
+                    (
+                        [c.copy() for c in with_node.expressions],
+                        bool(with_node.args.get("recursive")),
+                    )
+                )
+        node = node.parent
+
+    for ctes, recursive in layers:
+        if probe.args.get("with_"):
+            probe = exp.select("*").from_(probe.subquery())
+        probe.set("with_", exp.With(expressions=ctes, recursive=recursive))
+    return probe
+
+
+def use_spark_nulls_in_pivots(
+    expression: exp.Expr,
+    get_types: t.Callable[[exp.Expr, exp.Pivot], t.Optional[t.List[t.Optional[exp.DataType]]]],
+    *,
+    rewrite: bool = True,
+) -> None:
+    """
+    Make the counts of a Spark PIVOT return NULL for missing groups only when Spark itself
+    selects PivotFirst (all aggregate result types are boolean, integer, float, or decimal).
+
+    Otherwise Spark uses conditional aggregation, where missing COUNTs return 0 as in DuckDB.
+    """
+    for pivot in reversed(list(expression.find_all(exp.Pivot))):
+        if pivot.unpivot or not pivot.args.get("spark_pivot"):
+            continue
+        types = get_types(expression, pivot)
+        if (
+            not types
+            or len(types) != len(pivot.expressions)
+            or any(dt is None or dt.is_type(exp.DataType.Type.UNKNOWN) for dt in types)
+        ):
+            pivot.set("has_other_values", True)
+            continue
+        if not all(dt is not None and dt.is_type(*_SPARK_PIVOT_FIRST_TYPES) for dt in types):
+            # Spark conditional-aggregate path: DuckDB's 0 matches Spark, only align COUNT(*) name.
+            if rewrite and len(pivot.expressions) > 1:
+                for aggregation in list(pivot.expressions):
+                    if (
+                        not aggregation.alias
+                        and isinstance(aggregation, exp.Count)
+                        and isinstance(aggregation.this, exp.Star)
+                    ):
+                        aggregation.replace(exp.alias_(aggregation.copy(), "count(1)", quoted=True))
             continue
         for aggregation in list(pivot.expressions):
             aggregate = aggregation.find(exp.AggFunc, exp.Anonymous)
@@ -323,21 +434,18 @@ def use_spark_nulls_in_pivots(expression: exp.Expr) -> None:
                 parent = parent.parent
             is_null = parent is pivot and not isinstance(aggregate, exp.ApproxDistinct)
             if isinstance(aggregate, (exp.Count, exp.CountIf)):
-                count = _count_or_null(aggregate)
+                count = _count_or_null(aggregate) if is_null else None
                 name = None
                 if len(pivot.expressions) > 1 and not aggregation.alias:
-                    name = _count_name(aggregation)
+                    name = aggregation.args.get("spark_count_name") or _count_name(aggregation)
                     count = count if name else None
-                if count:
+                if count and rewrite:
                     aggregate.replace(exp.alias_(count, name, quoted=True) if name else count)
                 is_null = is_null and count is not None
             elif isinstance(aggregate, exp.Anonymous) and aggregate.find(exp.AggFunc):
                 is_null = False
             if not is_null:
                 pivot.set("has_other_values", True)
-        for column in pivot.args.get("columns") or []:
-            # Spark's name for COUNT(*)
-            column.set("this", column.name.replace("_count(*)", "_count(1)"))
 
 
 def _count_or_null(count: exp.Expr) -> t.Optional[exp.Expr]:
@@ -368,7 +476,14 @@ def _count_name(aggregation: exp.Expr) -> t.Optional[str]:
         value, (exp.Column, exp.Literal, exp.Star)
     ):
         return None
-    return pivot_column_names([aggregation], dialect="spark")[0].replace("(*)", "(1)")
+    clean = aggregation.copy()
+    for column in clean.find_all(exp.Column):
+        column.set("table", None)
+        column.set("db", None)
+        column.set("catalog", None)
+        if isinstance(column.this, exp.Identifier):
+            column.this.set("quoted", False)
+    return pivot_column_names([clean], dialect="spark")[0].replace("(*)", "(1)")
 
 
 def rename_lambda_parameters(expression: exp.Expr, view_columns: t.Iterable[str]) -> None:
@@ -625,7 +740,29 @@ def has_unclear_names(expression: exp.Expr, schema: Schema) -> bool:
         or has_repeated_aliases(expression)
         or any(is_unclear for _, _, is_unclear in find_columns_of_outer_ctes(expression, schema))
         or any(True for _ in find_columns_of_unclear_tables(expression, schema))
+        or any(True for _ in find_whole_row_columns(expression, schema))
     )
+
+
+def has_outer_cte_shadowing(expression: exp.Expr, schema: Schema) -> bool:
+    """Whether any outer table reference in a subquery is shadowed by an inner column."""
+    from sqlglot.optimizer.scope import traverse_scope
+
+    for scope in traverse_scope(expression):
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        if len(own_tables) != len(set(own_tables)):
+            continue
+        for column in scope.external_columns:
+            _, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            table_scope, count, _ = next(_find_tables(scope, names), (scope, 0, []))
+            if table_scope is scope or count != 1:
+                continue
+            if any(names[0] in _source_columns(scope, table, schema) for table in own_tables):
+                return True
+    return False
 
 
 def has_repeated_aliases(expression: exp.Expr) -> bool:
@@ -657,6 +794,157 @@ def _column_root_and_parts(column: exp.Column) -> t.Tuple[exp.Expr, t.List[exp.I
     return node, parts
 
 
+def _source_columns(
+    scope: t.Any, table_name: str, schema: Schema, seen: t.Optional[t.Set[int]] = None
+) -> t.Sequence[str]:
+    """Get columns of a source, following SELECT * through derived tables and CTEs."""
+    from sqlglot.optimizer.resolver import Resolver
+    from sqlglot.optimizer.scope import Scope
+
+    ref_names = [name for name, _ in scope.references]
+    if table_name not in scope.sources or len(ref_names) > len(set(ref_names)):
+        return []
+    columns = list(Resolver(scope, schema).get_source_columns(table_name))
+    if "*" not in columns:
+        return columns
+    source = scope.sources.get(table_name)
+    if not isinstance(source, Scope):
+        return columns
+    seen = seen if seen is not None else set()
+    if id(source) in seen:
+        return columns
+    seen.add(id(source))
+    sub_names = [name for name, _ in source.references]
+    if len(sub_names) > len(set(sub_names)):
+        return columns
+    resolved: t.List[str] = [col for col in columns if col != "*"]
+    for sub_name in source.selected_sources:
+        for col in _source_columns(source, sub_name, schema, seen):
+            if col != "*" and col not in resolved:
+                resolved.append(col)
+    return resolved or columns
+
+
+def _is_lambda_parameter(column: exp.Column) -> bool:
+    """Whether a column's leading identifier is bound by an enclosing lambda parameter."""
+    if not column.parts or not isinstance(column.parts[0], exp.Identifier):
+        return False
+    lead = column.parts[0].name
+    node: t.Optional[exp.Expr] = column.parent
+    while node is not None:
+        if isinstance(node, exp.Lambda) and any(p.name == lead for p in node.expressions):
+            return True
+        node = node.parent
+    return False
+
+
+def find_whole_row_columns(expression: exp.Expr, schema: Schema) -> t.Iterator[exp.Column]:
+    """
+    Find bare columns matching a local table name that is not a known local column.
+
+    In DuckDB, `MAX(s)` over `FROM d.s` reads the whole row of `d.s` as a struct, whereas SQLGlot
+    would rebind bare `s` to an outer scalar column `d.s` or raise an unresolved-column error.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    for scope in traverse_scope(expression):
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        if not own_tables:
+            continue
+        own_table_set = set(own_tables)
+        own_cols = {
+            col
+            for tname in own_tables
+            for col in _source_columns(scope, tname, schema)
+            if col != "*"
+        }
+        select_aliases = (
+            set(scope.expression.named_selects)
+            if isinstance(scope.expression, exp.Select)
+            else set()
+        )
+        for column in columns:
+            if (
+                column.table
+                or column.db
+                or column.catalog
+                or not isinstance(column.this, exp.Identifier)
+                or column.find_ancestor(exp.Pivot)
+                or _is_lambda_parameter(column)
+                or (isinstance(column.parent, exp.Dot) and column.arg_key == "this")
+            ):
+                continue
+            name = column.name
+            if name not in own_table_set or name in own_cols:
+                continue
+            if name in select_aliases and column.find_ancestor(
+                exp.Order, exp.Group, exp.Having, exp.Qualify
+            ):
+                continue
+            yield column
+
+
+def find_shadowed_outer_columns(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier]]]:
+    """
+    Find unqualified outer references that `qualify` would prefix with an outer table name
+    colliding with a column of the inner query (for example `z.x` turned into `s.z.x` next to
+    an inner column `s`).
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    for scope in traverse_scope(expression):
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        if not scope.is_subquery:
+            continue
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        own_cols = {
+            col
+            for tname in own_tables
+            for col in _source_columns(scope, tname, schema)
+            if col != "*"
+        }
+        if not own_cols:
+            continue
+        for column in columns:
+            if column.find_ancestor(exp.Pivot) or _is_lambda_parameter(column):
+                continue
+            node, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            if len(parts) > 1 and next(_find_tables(scope, names), None) is not None:
+                continue
+            col_name = names[0]
+            if col_name in own_cols or (len(parts) == 1 and col_name in scope.sources):
+                continue
+            outer = scope.parent
+            can_read = scope.is_subquery
+            while outer is not None and can_read:
+                outer_refs = [name for name, _ in outer.references]
+                outer_matches = (
+                    [
+                        tname
+                        for tname in outer.selected_sources
+                        if col_name in _source_columns(outer, tname, schema)
+                    ]
+                    if len(outer_refs) == len(set(outer_refs))
+                    else []
+                )
+                if outer_matches:
+                    if any(tname in own_cols for tname in outer_matches):
+                        yield node, parts
+                    break
+                can_read = outer.is_subquery
+                outer = outer.parent
+
+
 def find_columns_of_outer_ctes(
     expression: exp.Expr, schema: Schema
 ) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier], bool]]:
@@ -667,12 +955,10 @@ def find_columns_of_outer_ctes(
     outer table. The third value is whether the query has a column with that name, too. Only DuckDB
     can tell then which one is meant.
     """
-    from sqlglot.optimizer.resolver import Resolver
     from sqlglot.optimizer.scope import traverse_scope
 
     ctes = {cte.alias: cte for cte in expression.find_all(exp.CTE)}
     for scope in traverse_scope(expression):
-        resolver = Resolver(scope, schema)
         own_tables = [name for name, _ in scope.references if name in scope.sources]
         has_unique_names = len(own_tables) == len(set(own_tables))
         next_sources = scope.parent.sources if scope.parent else {}
@@ -697,7 +983,7 @@ def find_columns_of_outer_ctes(
                 node,
                 parts,
                 has_unique_names
-                and any(names[0] in resolver.get_source_columns(table) for table in own_tables),
+                and any(names[0] in _source_columns(scope, table, schema) for table in own_tables),
             )
 
 
@@ -746,7 +1032,9 @@ def find_columns_of_unclear_tables(
                     yield node, parts, count, full_tables
 
 
-def hide_columns_of_outer_tables(expression: exp.Expr, schema: Schema) -> exp.Expr:
+def hide_columns_of_outer_tables(
+    expression: exp.Expr, schema: Schema, *, hide_shadowed_outer: bool = True
+) -> exp.Expr:
     """
     Rule that has to run before `qualify`, and `show_columns_of_outer_tables` after it.
 
@@ -758,14 +1046,36 @@ def hide_columns_of_outer_tables(expression: exp.Expr, schema: Schema) -> exp.Ex
         (node, parts, 1, []) for node, parts, _ in find_columns_of_outer_ctes(expression, schema)
     ]
     columns.extend(find_columns_of_unclear_tables(expression, schema))
+    verbatim: t.Dict[int, t.Tuple[exp.Expr, t.List[exp.Identifier]]] = (
+        {id(node): (node, parts) for node, parts in find_shadowed_outer_columns(expression, schema)}
+        if hide_shadowed_outer
+        else {}
+    )
+    for column in find_whole_row_columns(expression, schema):
+        verbatim.setdefault(id(column), (column, [t.cast(exp.Identifier, column.this)]))
+
+    hidden_ids: t.Set[int] = set()
     for node, parts, count, full_tables in {
         id(node): (node, parts, count, full_tables) for node, parts, count, full_tables in columns
     }.values():
+        hidden_ids.add(id(node))
         for table in full_tables:
             table.meta["keep_full_name"] = True
         hidden = exp.Dot.build(parts)
         hidden.meta["table_names"] = count
         node.replace(hidden)
+
+    for node_id, (node, parts) in verbatim.items():
+        if node_id in hidden_ids:
+            continue
+        if len(parts) > 1:
+            hidden_node: exp.Expr = exp.Dot.build([p.copy() for p in parts])
+            hidden_node.meta["hidden_column"] = node.copy()
+            node.replace(hidden_node)
+        else:
+            var = exp.Var(this=parts[0].name)
+            var.meta["hidden_column"] = node.copy()
+            node.replace(var)
     return expression
 
 
@@ -774,14 +1084,19 @@ def show_columns_of_outer_tables(expression: exp.Expr) -> exp.Expr:
         # The alias is from `qualify`
         if table.meta.pop("keep_full_name", False) and table.alias == table.name:
             table.set("alias", None)
-    for hidden in list(expression.find_all(exp.Dot)):
-        count = hidden.meta.get("table_names")
-        if not count:
+    for hidden in list(expression.find_all(exp.Var, exp.Dot)):
+        original = hidden.meta.get("hidden_column")
+        if original is not None:
+            hidden.replace(original)
             continue
-        parts = t.cast(t.List[exp.Identifier], list(hidden.flatten()))
-        hidden.replace(
-            exp.column(parts[count], *reversed(parts[:count]), fields=parts[count + 1 :])
-        )
+        if isinstance(hidden, exp.Dot):
+            count = hidden.meta.get("table_names")
+            if not count:
+                continue
+            parts = t.cast(t.List[exp.Identifier], list(hidden.flatten()))
+            hidden.replace(
+                exp.column(parts[count], *reversed(parts[:count]), fields=parts[count + 1 :])
+            )
     return expression
 
 

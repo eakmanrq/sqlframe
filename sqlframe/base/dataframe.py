@@ -493,6 +493,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         if views is None or new_name is None
                     }
                     sources = [node.args.get("from_"), *(node.args.get("joins") or [])]
+                    pending_views: t.Dict[str, t.Tuple[exp.Table, exp.Identifier]] = {}
                     for source in sources:
                         if source is None:
                             continue
@@ -518,11 +519,63 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                     for pivot in pivots:
                                         rename(pivot, visible_ctes, {old_name: hashed_name})
                                     hashed_name = None
+                                elif is_view and not pivots:
+                                    pending_views[old_name] = (table, hashed_name)
                                 qualifiers[old_name] = hashed_name
                             else:
                                 qualifiers[alias or old_name] = None
                         elif table.alias:
                             qualifiers[table.alias] = None
+
+                    if pending_views:
+                        has_pivot = node.find(exp.Pivot) is not None
+                        needs_alias: t.Set[str] = set()
+
+                        def scan_retained_views(cur: exp.Expr, active: t.Set[str]) -> None:
+                            if not active or (isinstance(cur, exp.Select) and cur is not node):
+                                return
+                            if isinstance(cur, exp.Column):
+                                if cur.table:
+                                    view_part, col_part, *fields = cur.parts
+                                    vname = view_part.name
+                                    if vname in active:
+                                        if col_part.is_star:
+                                            if has_pivot:
+                                                needs_alias.add(vname)
+                                        elif (
+                                            col_part.name in view_columns[vname]
+                                            and fields
+                                            and not qualifiers.get(
+                                                col_part.name, pending_views[vname][1]
+                                            )
+                                        ):
+                                            needs_alias.add(vname)
+                                elif (
+                                    isinstance(cur.this, exp.Identifier)
+                                    and cur.name in active
+                                    and cur.name not in view_columns[cur.name]
+                                    and not (
+                                        isinstance(cur.parent, exp.Dot) and cur.arg_key == "this"
+                                    )
+                                ):
+                                    needs_alias.add(cur.name)
+                            for key, child in cur.args.items():
+                                if key == "with_" and cur is node:
+                                    continue
+                                if isinstance(cur, exp.Lambda) and key == "expressions":
+                                    continue
+                                next_active = active
+                                if isinstance(cur, exp.Lambda):
+                                    next_active = active - {p.name for p in cur.expressions}
+                                for item in child if isinstance(child, list) else [child]:
+                                    if isinstance(item, exp.Expression):
+                                        scan_retained_views(item, next_active)
+
+                        scan_retained_views(node, set(pending_views))
+                        for vname in needs_alias:
+                            view_table, _ = pending_views[vname]
+                            view_table.set("alias", exp.TableAlias(this=view_table.this.copy()))
+                            qualifiers[vname] = None
 
                 for key, child in node.args.items():
                     # An INSERT or CREATE writes to the table in `this`

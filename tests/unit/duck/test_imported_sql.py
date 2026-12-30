@@ -2,6 +2,8 @@
 Queries that a DuckDB session reads into a DataFrame and exports again.
 """
 
+import datetime
+
 import duckdb
 import pytest
 import sqlglot
@@ -741,11 +743,167 @@ def test_count_in_a_pivot_in_spark_sql(
         result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
         assert set(result.fetchall()) == expected
         assert [column[0] for column in result.description] == columns.split()
+        spark_sql = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert spark_sql.find(exp.Count, exp.CountIf) is not None
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "rows_sql, aggregations, columns, expected",
+    [
+        (
+            "SELECT 'red' AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 1, "red")},
+        ),
+        (
+            "SELECT DATE '2024-01-01' AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 1, datetime.date(2024, 1, 1))},
+        ),
+        (
+            "SELECT 42 AS x, 9 AS y",
+            "CAST(COUNT(x) AS STRING)",
+            "a b",
+            {("0", "1")},
+        ),
+        (
+            "SELECT 'red' AS x, 9 AS y",
+            "COUNT(x)",
+            "a b",
+            {(None, 1)},
+        ),
+        (
+            "SELECT 42 AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(None, None, 1, 42)},
+        ),
+        (
+            "SELECT NULL AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 0, None)},
+        ),
+        (
+            "SELECT 'red' AS x, 9 AS y",
+            "COUNT(*), MAX(x)",
+            "a_count(1) a_max(x) b_count(1) b_max(x)",
+            {(0, None, 1, "red")},
+        ),
+        (
+            "SELECT g, CAST(x AS STRING) AS x, y FROM (VALUES (1, NULL, 9), (2, 'red', 7)) AS t(g, x, y)",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "g a_n a_m b_n b_m",
+            {(1, 0, None, 0, None), (2, 1, "red", 0, None)},
+        ),
+        (
+            "SELECT g, CAST(x AS DATE) AS x, y FROM (VALUES (1, NULL, 9), (2, DATE '2024-01-01', 7)) AS t(g, x, y)",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "g a_n a_m b_n b_m",
+            {(1, 0, None, 0, None), (2, 1, datetime.date(2024, 1, 1), 0, None)},
+        ),
+        (
+            "SELECT g, CAST(x AS INT) AS x, y FROM (VALUES (1, NULL, 9), (2, 42, 7)) AS t(g, x, y)",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "g a_n a_m b_n b_m",
+            {(1, None, None, 0, None), (2, 1, 42, None, None)},
+        ),
+        (
+            "SELECT g, CAST(x AS INT) AS x, y FROM (VALUES (1, NULL, 9), (2, 42, 7)) AS t(g, x, y)",
+            "CAST(COUNT(x) AS STRING)",
+            "g a b",
+            {(1, "0", "0"), (2, "1", "0")},
+        ),
+        (
+            "SELECT TRUE AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(None, None, 1, True)},
+        ),
+    ],
+)
+def test_count_in_a_pivot_depends_on_aggregate_types_in_spark_sql(
+    session, rows_sql, aggregations, columns, expected, source, qualify
+):
+    query = f"SELECT * FROM src PIVOT ({aggregations} FOR y IN (7 AS a, 9 AS b))"
+    if source == "view":
+        session.sql(rows_sql).createOrReplaceTempView("src")
+    else:
+        query = f"WITH src AS ({rows_sql}) {query}"
+
+    df = session.sql(query, qualify=qualify)
+
+    rows = df.collect()
+    assert set(rows) == expected
+    assert rows[0].__fields__ == columns.split()
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert set(result.fetchall()) == expected
+        assert [column[0] for column in result.description] == columns.split()
+        spark_sql = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert spark_sql.find(exp.Count) is not None
+        assert spark_sql.find(exp.Sum) is None
+
+
+@pytest.mark.parametrize(
+    "rows_sql, aggregations, columns, expected",
+    [
+        (
+            "SELECT 'red' AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 1, "red")},
+        ),
+        (
+            "SELECT DATE '2024-01-01' AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(0, None, 1, datetime.date(2024, 1, 1))},
+        ),
+        (
+            "SELECT 42 AS x, 9 AS y",
+            "COUNT(x) AS n, MAX(x) AS m",
+            "a_n a_m b_n b_m",
+            {(None, None, 1, 42)},
+        ),
+    ],
+)
+def test_count_in_a_pivot_on_a_physical_table_in_spark_sql(
+    session, rows_sql, aggregations, columns, expected
+):
+    session._conn.execute(f"CREATE TABLE src AS {parse_one(rows_sql, read='spark').sql('duckdb')}")
+    session.catalog.add_table("src", session.catalog.get_columns("src"))
+    query = f"SELECT * FROM src PIVOT ({aggregations} FOR y IN (7 AS a, 9 AS b))"
+
+    df = session.sql(query, qualify=False)
+
+    rows = df.collect()
+    assert set(rows) == expected
+    assert rows[0].__fields__ == columns.split()
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert set(result.fetchall()) == expected
+        assert [column[0] for column in result.description] == columns.split()
+        spark_sql = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert spark_sql.find(exp.Count) is not None
+        assert spark_sql.find(exp.Sum) is None
 
 
 @pytest.mark.parametrize("alias", ["", "AS p"])
 @pytest.mark.parametrize(
-    "aggregations", ["COUNT(x)", "COUNT(*)", "COUNT(DISTINCT x)", "COUNT_IF(x > 1)"]
+    "aggregations",
+    [
+        "COUNT(x)",
+        "COUNT(*)",
+        "COUNT(DISTINCT x)",
+        "COUNT_IF(x > 1)",
+        "COUNT(x) AS n, MAX(x) AS m",
+        "CAST(COUNT(x) AS VARCHAR)",
+    ],
 )
 def test_count_in_a_pivot_in_duckdb_sql(session, aggregations, alias):
     query = f"""
@@ -1941,3 +2099,230 @@ def test_outer_table_in_a_nested_query_that_sqlglot_can_merge(session):
     sql = df.sql(dialect="duckdb", optimize=True, pretty=False)
     assert 'MAX("a"."x" + "b"."x")' in sql
     assert session._conn.execute(sql).fetchall() == [(5,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize(
+    "outer_src, inner_expr, inner_src, expected",
+    [
+        (
+            "SELECT STRUCT(16 AS x) AS z UNION ALL SELECT STRUCT(24 AS x) AS z",
+            "z.x",
+            "SELECT STRUCT(STRUCT(99 AS x) AS z) AS s",
+            [(16,), (24,)],
+        ),
+        (
+            "SELECT STRUCT(16 AS x) AS z UNION ALL SELECT STRUCT(24 AS x) AS z",
+            "z.x",
+            "SELECT 1 AS s",
+            [(16,), (24,)],
+        ),
+        (
+            "SELECT 16 AS w UNION ALL SELECT 24 AS w",
+            "w",
+            "SELECT STRUCT(99 AS w) AS s",
+            [(16,), (24,)],
+        ),
+        (
+            "SELECT STRUCT(16 AS x) AS z UNION ALL SELECT STRUCT(24 AS x) AS z",
+            "s.z.x",
+            "SELECT STRUCT(STRUCT(99 AS x) AS z) AS s",
+            [(99,), (99,)],
+        ),
+    ],
+)
+@pytest.mark.parametrize("limit", ["", " LIMIT 1"])
+def test_outer_column_not_captured_by_inner_column_named_like_outer_table(
+    session, outer_src, inner_expr, inner_src, expected, limit, qualify
+):
+    query = (
+        f"WITH s AS ({outer_src}) "
+        f"SELECT (SELECT {inner_expr} FROM ({inner_src}) AS a{limit}) AS n FROM s"
+    )
+
+    df = session.sql(query, qualify=qualify)
+
+    rows = df.collect()
+    assert sorted(tuple(r) for r in rows) == expected
+    assert rows[0].__fields__ == ["n"]
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert sorted(result.fetchall()) == expected
+        assert [column[0] for column in result.description] == ["n"]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+def test_outer_struct_column_with_inner_star_derived_table(session, qualify):
+    session._conn.execute("CREATE SCHEMA a")
+    session._conn.execute("CREATE TABLE a.s AS SELECT 18 AS s, 19 AS b")
+    session._conn.execute("CREATE SCHEMA b")
+    session._conn.execute("CREATE TABLE b.s AS SELECT 20 AS b, {'a': 21, 's': 22} AS z, 23 AS s")
+    session.sql(
+        "SELECT {'x': 1, 's': 2} AS x, 3 AS a, 4 AS s", dialect="duckdb"
+    ).createOrReplaceTempView("a")
+    session.sql(
+        "SELECT {'s': 5, 'x': {'s': 6, 'a': 7}} AS x, 8 AS s, {'x': 9, 's': 10} AS a",
+        dialect="duckdb",
+    ).createOrReplaceTempView("b")
+    query = (
+        "WITH s AS (SELECT {'z': 11, 'x': {'z': 12, 'a': 13}} AS b, {'z': 14, 's': 15} AS s, "
+        "{'x': 16, 'a': 17} AS z) "
+        "SELECT (SELECT MAX(z.x) FROM (SELECT * FROM a) AS a) AS a FROM s "
+        "WHERE EXISTS (SELECT 1 FROM b.s WHERE b.s.b > 0)"
+    )
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    rows = df.collect()
+    assert [tuple(r) for r in rows] == [(16,)]
+    assert rows[0].__fields__ == ["a"]
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert result.fetchall() == [(16,)]
+        assert [column[0] for column in result.description] == ["a"]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("has_view", [True, False])
+@pytest.mark.parametrize("where_clause, is_empty", [("", False), (" WHERE FALSE", True)])
+@pytest.mark.parametrize("agg_expr, is_scalar", [("MAX(s)", False), ("MAX(s.z)", True)])
+def test_whole_row_aggregate_keeps_inner_relation(
+    session, agg_expr, is_scalar, where_clause, is_empty, has_view, qualify
+):
+    session._conn.execute("CREATE SCHEMA d")
+    session._conn.execute("CREATE TABLE d.s AS SELECT 23 AS z")
+    if has_view:
+        session.sql("SELECT 91 AS x", dialect="duckdb").createOrReplaceTempView("s")
+    query = f"SELECT (SELECT {agg_expr} FROM d.s) AS x FROM (SELECT 22 AS s) AS d{where_clause}"
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    rows = df.collect()
+    if is_empty:
+        assert rows == []
+    elif is_scalar:
+        assert [tuple(r) for r in rows] == [(23,)]
+        assert rows[0].__fields__ == ["x"]
+    else:
+        assert len(rows) == 1
+        assert rows[0].__fields__ == ["x"]
+        assert rows[0].x.asDict() == {"z": 23}
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        fetched = result.fetchall()
+        assert [column[0] for column in result.description] == ["x"]
+        if is_empty:
+            assert fetched == []
+        elif is_scalar:
+            assert fetched == [(23,)]
+        else:
+            assert fetched == [({"z": 23},)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+def test_whole_row_aggregate_on_false_outer_predicate_with_same_name_view(session, qualify):
+    session._conn.execute(
+        "CREATE TABLE main.b AS SELECT {'x': 7, 'a': {'z': 8, 'x': 9}} AS b, 10 AS z"
+    )
+    session._conn.execute("CREATE SCHEMA a")
+    session._conn.execute(
+        "CREATE TABLE a.b AS SELECT {'x': 18, 's': 19} AS a, {'a': 20, 'z': 21} AS z, 22 AS s"
+    )
+    session._conn.execute("CREATE SCHEMA b")
+    session._conn.execute("CREATE TABLE b.s AS SELECT 23 AS z, {'s': 24, 'x': 25} AS x, 26 AS a")
+    session.sql(
+        "SELECT {'a': {'z': 11, 's': 12}, 'z': 13} AS s, "
+        "{'x': 14, 's': {'s': 15, 'a': 16}} AS x, 17 AS b",
+        dialect="duckdb",
+    ).createOrReplaceTempView("s")
+    query = (
+        "WITH a AS (SELECT 1 AS z, {'a': {'z': 2, 's': 3}, 's': 4} AS a, {'z': 5, 'x': 6} AS x) "
+        "SELECT (SELECT MAX(s) FROM b.s) AS x FROM b.s, a.b AS b "
+        "WHERE b.s.z > 27 AND EXISTS (SELECT 1 FROM s WHERE b.z.z > 0)"
+    )
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    assert df.collect() == []
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert result.fetchall() == []
+        assert [column[0] for column in result.description] == ["x"]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+def test_whole_row_aggregate_over_temp_view(session, qualify):
+    session.sql("SELECT 23 AS z", dialect="duckdb").createOrReplaceTempView("s")
+    for where_clause, expected in [("", [({"z": 23},)]), (" WHERE FALSE", [])]:
+        query = f"SELECT (SELECT MAX(s) FROM s) AS x FROM (SELECT 22 AS s) AS d{where_clause}"
+        df = session.sql(query, dialect="duckdb", qualify=qualify)
+        rows = df.collect()
+        if not expected:
+            assert rows == []
+        else:
+            assert len(rows) == 1 and rows[0].x.asDict() == {"z": 23}
+        for optimize in (True, False):
+            result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+            assert result.fetchall() == expected
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("inner_z, outer_z", [(5, 3), (-1, 3), (5, -3), (-1, -3)])
+@pytest.mark.parametrize("nested", [False, True])
+def test_view_dotted_qualifier_kept_with_outer_same_name_cte(
+    session, nested, inner_z, outer_z, qualify
+):
+    session._conn.execute("CREATE SCHEMA s")
+    session._conn.execute("CREATE TABLE s.b AS SELECT 14 AS a, {'z': 15, 'x': 16} AS s")
+    session._conn.execute("CREATE SCHEMA a")
+    session._conn.execute("CREATE TABLE a.b AS SELECT 17 AS b, {'x': 18, 'a': 19} AS s, 20 AS a")
+    session.sql(
+        f"SELECT 4 AS s, {{'z': {inner_z}, 'x': {{'z': 6, 'a': 7}}}} AS a", dialect="duckdb"
+    ).createOrReplaceTempView("b")
+    session.sql(
+        "SELECT 8 AS b, {'s': 9, 'z': {'s': 10, 'x': 11}} AS s, {'s': 12, 'a': 13} AS a",
+        dialect="duckdb",
+    ).createOrReplaceTempView("s")
+    if nested:
+        query = (
+            f"SELECT o.* FROM (SELECT n.* FROM ("
+            f"WITH a AS (SELECT {{'z': 1, 'a': 2}} AS a, {outer_z} AS z) "
+            f"SELECT a.a.z AS a, a.z AS x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a.z > 0)"
+            f") AS n) AS o"
+        )
+        expected = [(1, outer_z)] if inner_z > 0 else []
+        cols = ["a", "x"]
+    else:
+        query = (
+            f"WITH a AS (SELECT {{'z': 1}} AS a, {outer_z} AS z) "
+            f"SELECT a.a.z AS n FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a.z > 0)"
+        )
+        expected = [(1,)] if inner_z > 0 else []
+        cols = ["n"]
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    rows = df.collect()
+    assert [tuple(r) for r in rows] == expected
+    if expected:
+        assert rows[0].__fields__ == cols
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert result.fetchall() == expected
+        assert [column[0] for column in result.description] == cols
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+def test_view_sibling_column_and_dotted_qualifier_with_outer_cte(session, qualify):
+    session.sql("SELECT 4 AS s, {'z': 5} AS a", dialect="duckdb").createOrReplaceTempView("b")
+    query = (
+        "WITH a AS (SELECT {'z': 1} AS a, 3 AS z) "
+        "SELECT a.a.z AS n FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.s = 4 AND b.a.z > 0)"
+    )
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    assert [tuple(r) for r in df.collect()] == [(1,)]
+    for optimize in (True, False):
+        result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
+        assert result.fetchall() == [(1,)]
