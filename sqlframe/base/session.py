@@ -40,6 +40,7 @@ from sqlframe.base.transforms import (
     name_pivots,
     parse_preserving_bracket_offsets,
     rename_lambda_parameters,
+    sqlglot_version,
     unnest_subqueries_without_pivots,
     use_spark_nulls_in_pivots,
 )
@@ -769,8 +770,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         normalize_identifiers(expression, dialect=dialect)
         rules: t.List[t.Any] = list(OPTIMIZER_RULES)
         if self._is_duckdb and expression.find(exp.Pivot):
-            use_spark_nulls_in_pivots(expression, self._get_pivot_aggregate_types, rewrite=False)
-            alias_pivoted_ctes(expression)
+            if sqlglot_version() < (30, 33):
+                use_spark_nulls_in_pivots(
+                    expression, self._get_pivot_aggregate_types, rewrite=False
+                )
+                alias_pivoted_ctes(expression)
             rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
         if quote_identifiers:
             quote_identifiers_func(expression, dialect=dialect)
