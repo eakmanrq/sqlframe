@@ -1225,11 +1225,15 @@ def find_ambiguous_select_aliases(expression: exp.Expr, schema: Schema) -> t.Ite
     seen: t.Set[int] = set()
     older_sqlglot = sqlglot_version() < (30, 33)
     for scope in traverse_scope(expression):
-        columns = [column for column in scope.columns if id(column) not in seen]
-        seen.update(map(id, columns))
         select = scope.expression
         if not isinstance(select, exp.Select) or not scope.sources:
             continue
+        columns = [
+            column
+            for column in select.find_all(exp.Column)
+            if column.parent_select is select and id(column) not in seen
+        ]
+        seen.update(map(id, columns))
         alias_projections: t.Dict[str, t.List[exp.Expr]] = {}
         for proj in select.selects:
             if isinstance(proj, exp.Alias) and proj.alias:
@@ -1253,6 +1257,8 @@ def find_ambiguous_select_aliases(expression: exp.Expr, schema: Schema) -> t.Ite
                 if not cols or "*" in cols:
                     has_unknown_source = True
                 own_cols.update(c.lower() for c in cols if c != "*")
+        candidates: t.List[exp.Column] = []
+        ambiguous_names: t.Set[str] = set()
         for column in columns:
             if (
                 column.parent_select is not select
@@ -1271,17 +1277,20 @@ def find_ambiguous_select_aliases(expression: exp.Expr, schema: Schema) -> t.Ite
                 continue
             if not (has_unknown_source or (older_sqlglot and lname in own_cols)):
                 continue
+            candidates.append(column)
+            in_own_def = False
             if len(projs) == 1:
-                in_own_def = False
                 parent = column.parent
                 while parent is not None and parent is not select:
                     if parent is projs[0]:
                         in_own_def = True
                         break
                     parent = parent.parent
-                if in_own_def:
-                    continue
-            yield column
+            if not in_own_def:
+                ambiguous_names.add(lname)
+        for column in candidates:
+            if column.name.lower() in ambiguous_names:
+                yield column
 
 
 def find_shadowed_outer_columns(
