@@ -10,7 +10,13 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlframe.base.column import Column
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.normalize import get_cte_names_from_from_clause, normalize
-from sqlframe.base.origin import Lineage, Step, get_query_ids, is_aggregate
+from sqlframe.base.origin import (
+    Lineage,
+    Step,
+    add_hidden_columns,
+    get_query_ids,
+    is_aggregate,
+)
 
 if t.TYPE_CHECKING:
     from sqlframe.base.dataframe import BaseDataFrame
@@ -211,6 +217,12 @@ class OrderResolver(t.Generic[DF]):
             operand.node.replace(source)
         return df, [Column(key.copy()) for key in keys.expressions]
 
+    def has_distinct_query(self) -> bool:
+        """Whether a query of the DataFrame uses DISTINCT, which can't return another column"""
+        expression = self.df.expression
+        queries = [expression, *(cte.this.unnest() for cte in expression.ctes)]
+        return any(isinstance(x, exp.Select) and x.args.get("distinct") for x in queries)
+
     def has_unsupported_limit(self) -> bool:
         """Whether a `limit()` chose its rows by another column than the one that the user sorted by"""
         is_unsupported = False
@@ -248,6 +260,12 @@ class OrderResolver(t.Generic[DF]):
             earlier_column = self._find_earlier_column(column, lineage)
             if earlier_column:
                 column.replace(earlier_column)
+        if lineage.hidden_columns:
+            join_on_uuid = self.df.join_on_uuid
+            self.df = self.df.copy()
+            # It's still the same DataFrame for the columns that come from it
+            self.df.join_on_uuid = join_on_uuid
+            add_hidden_columns(self.df.expression.args["with_"], lineage.hidden_columns)
 
     def _find_earlier_column(self, column: exp.Column, lineage: Lineage) -> t.Optional[exp.Expr]:
         """The column of an earlier DataFrame here, or nothing if its name is enough to find it"""
@@ -286,8 +304,8 @@ class OrderResolver(t.Generic[DF]):
         if output and (self.is_distinct or is_grouped or earlier_id[0] == lineage.query.id):
             earlier_column = exp.column(output.name.copy(), table=self.df.branch_id)
             earlier_column.meta["join_on_uuid"] = self.df.join_on_uuid
-        elif not is_inner_reader and (not is_grouped or column.find_ancestor(exp.AggFunc)):
-            earlier_column = lineage.query.find_input(earlier_id)
+        elif not is_grouped or column.find_ancestor(exp.AggFunc):
+            earlier_column = lineage.get_column(earlier_id, reader if is_inner_reader else None)
         if earlier_column:
             fields = [field.copy() for field in fields]
             return exp.Dot.build([exp.paren(earlier_column), *fields]) if fields else earlier_column
@@ -296,7 +314,7 @@ class OrderResolver(t.Generic[DF]):
             return None
         raise UnsupportedOperationError(
             f"Cannot sort by `{name.name}` of another DataFrame: this one doesn't come from it, or a later"
-            " step left the column out. Keep it under another name to sort by it."
+            " step like a grouping or a union left the column out. Keep it under another name to sort by it."
         )
 
     def _add_tables_to_inputs(self) -> DF:

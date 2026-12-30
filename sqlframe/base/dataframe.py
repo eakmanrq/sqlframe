@@ -1557,7 +1557,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         try:
             df, columns = resolver.resolve(cols)
         except UnsupportedOperationError:
-            if not resolver.is_plain:
+            if not (resolver.is_plain and resolver.has_distinct_query()):
                 raise
             # A plain sort uses the name of the column then, even if it belongs to another one here
             df, columns = self, self._ensure_and_normalize_cols(cols)
