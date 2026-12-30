@@ -896,6 +896,38 @@ def test_order_by_rejects_an_original_column_after_an_earlier_order(
                 assert_ordered_ids(ordered.orderBy(column), expected)
 
 
+def test_order_by_before_a_step_without_the_column(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    _, replaced = get_replaced(session, col)
+
+    for df in (replaced, replaced.where("id > 0"), replaced.distinct()):
+        for ordered in (
+            df.orderBy(["a"]),
+            df.orderBy([df.a]),
+            df.orderBy(col("a").alias("key")),
+            df.orderBy("id").orderBy("a"),
+        ):
+            # The next step drops the column, or gives its name to another one
+            for result in (
+                ordered.select("id"),
+                ordered.where("id > 0").drop("a"),
+                ordered.withColumnRenamed("a", "n"),
+                ordered.withColumn("a", col("id") * 5),
+                ordered.select("id", col("a").alias("n"), (col("id") * 5).alias("a")),
+            ):
+                assert_ordered_ids(result, [3, 1, 2])
+                assert_ordered_ids(result.limit(2), [3, 1])
+        for first in ("a", col("a") * 1):
+            # The limit applies to the first order
+            for limited in (
+                df.orderBy(first).limit(2).select("id"),
+                df.orderBy(first).select("id").limit(2),
+            ):
+                assert_ordered_ids(limited.orderBy(abs("id")), [1, 3])
+                assert_ordered_ids(limited.orderBy([col("id").desc()]), [3, 1])
+
+
 def test_order_by_list_finds_the_same_columns(get_engine_session_and_spark, get_func):
     session = get_engine_session_and_spark()
     abs, col, lit = (get_func(name, session) for name in ("abs", "col", "lit"))

@@ -170,6 +170,36 @@ def test_order_by_rejects_an_original_column_after_an_earlier_order():
                     limited.orderBy(column)
 
 
+def test_order_by_before_a_step_without_the_column():
+    source = DuckDBSession().createDataFrame(
+        [(1, 9, 2), (2, 1, 3), (3, 5, 1)], "id int, a int, b int"
+    )
+    replaced = source.select("id", F.col("b").alias("a"))
+
+    for df in (replaced, replaced.where("id > 0"), replaced.distinct()):
+        for ordered in (
+            df.orderBy(["a"]),
+            df.orderBy([df.a]),
+            df.orderBy(F.col("a").alias("key")),
+            df.orderBy("id").orderBy("a"),
+        ):
+            # SQLGlot moves the ORDER BY into the query of the next step
+            for result in (ordered.select("id"), ordered.where("id > 0").drop("a")):
+                assert_ordered_rows(result, [(3,), (1,), (2,)])
+                assert_ordered_rows(result.limit(2), [(3,), (1,)])
+            for result in (
+                ordered.withColumn("a", F.col("id") * 5),
+                ordered.select("id", (F.col("id") * 5).alias("a")),
+            ):
+                assert_ordered_rows(result, [(3, 15), (1, 5), (2, 10)])
+                assert_ordered_rows(result.limit(2), [(3, 15), (1, 5)])
+        for first in ("a", F.col("a") * 1):
+            # The limit applies to the first order
+            limited = df.orderBy(first).select("id").limit(2)
+            assert_ordered_rows(limited.orderBy(F.abs("id")), [(1,), (3,)])
+            assert_ordered_rows(limited.orderBy([F.col("id").desc()]), [(3,), (1,)])
+
+
 def test_order_by_list_finds_the_same_columns():
     source = DuckDBSession().createDataFrame(
         [(1, 9, 2), (2, 1, 3), (3, 5, 1)], "id int, a int, b int"

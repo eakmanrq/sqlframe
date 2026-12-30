@@ -97,6 +97,54 @@ def _is_limited(query: exp.Query) -> bool:
     return bool(query.args.get("limit") or query.args.get("offset"))
 
 
+def _find_unmergeable_queries(scopes: t.Collection[Scope]) -> t.Iterator[exp.Query]:
+    """
+    The queries that have to stay in a CTE, so that the names in every ORDER BY keep their meaning.
+
+    SQLGlot moves an `ORDER BY a` as it is into the query that reads this one, but that one may not return
+    `a`, or another column as `a`. In an expression, some engines look for `a` in the source first, so the
+    source has to return it. SQL without a changed sort stays the same.
+    """
+    if not any(scope.expression.meta.get("repeats_columns") for scope in scopes):
+        return
+    # The names of the outputs that a query sorts by, by its ID
+    order_names: t.Dict[int, t.Set[str]] = {}
+    # In this order, every query comes after the ones that it reads
+    for scope in scopes:
+        query = scope.expression
+        if not isinstance(query, exp.Select):
+            continue
+        sources = [
+            source.expression
+            for _, source in scope.selected_sources.values()
+            if isinstance(source, Scope)
+        ]
+        order = query.args.get("order")
+        if order:
+            columns = [column for column in order.find_all(exp.Column) if not column.table]
+            order_names[id(query)] = {column.name for column in columns}
+            if any(not isinstance(column.parent, exp.Ordered) for column in columns):
+                yield from sources
+        # SQLGlot only moves an ORDER BY if nothing in the query can change the rows
+        if (
+            len(scope.selected_sources) != 1
+            or any(query.args.get(key) for key in ("order", "group", "distinct", "having"))
+            or any(select.find(exp.AggFunc) for select in query.selects)
+        ):
+            continue
+        kept_names = {
+            name
+            for name, select in zip(query.named_selects, query.selects)
+            if isinstance(select.unalias(), exp.Column) and select.unalias().name == name
+        }
+        for source in sources:
+            names = order_names.get(id(source), set())
+            if names <= kept_names:
+                order_names[id(query)] = names
+            else:
+                yield source
+
+
 def merge_subqueries(expression: exp.Expr, *args: t.Any, **kwargs: t.Any) -> exp.Expr:
     """
     SQLGlot's rule with this name, but a column that `orderBy` reads in addition keeps its value.
@@ -109,8 +157,16 @@ def merge_subqueries(expression: exp.Expr, *args: t.Any, **kwargs: t.Any) -> exp
     # The names of the columns that are read more than once, by the ID of their query
     repeated_names: t.DefaultDict[int, t.Set[str]] = defaultdict(set)
     offsets: t.List[exp.Offset] = []
+
+    def keep(query: exp.Query) -> None:
+        if not _is_limited(query):
+            # SQLGlot doesn't merge a query with an offset, and this one has no effect
+            offsets.append(exp.Offset(expression=exp.Literal.number(0)))
+            query.set("offset", offsets[-1])
+
+    scopes = traverse_scope(expression)
     # In this order, every query comes before the ones that it reads
-    for scope in reversed(traverse_scope(expression)):
+    for scope in reversed(scopes):
         query = scope.expression
         if not isinstance(query, exp.Select):
             continue
@@ -125,14 +181,14 @@ def merge_subqueries(expression: exp.Expr, *args: t.Any, **kwargs: t.Any) -> exp
         # `createDataFrame` has a cast for every column
         if not has_constant and all(isinstance(function, exp.Cast) for function in functions):
             columns += [x for select in selects for x in select.find_all(exp.Column)]
-        elif not _is_limited(query):
-            # SQLGlot doesn't merge a query with an offset, and this one has no effect
-            offsets.append(exp.Offset(expression=exp.Literal.number(0)))
-            query.set("offset", offsets[-1])
+        else:
+            keep(query)
         for column in columns:
             source = scope.sources.get(column.table)
             if isinstance(source, Scope):
                 repeated_names[id(source.expression)].add(column.name)
+    for query in list(_find_unmergeable_queries(scopes)):
+        keep(query)
     expression = merge_subqueries_func(expression, *args, **kwargs)
     for offset in offsets:
         offset.pop()

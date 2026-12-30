@@ -738,6 +738,20 @@ def test_order_by_replaces_an_earlier_order(standalone_session: StandaloneSessio
             assert _order_text(df.orderBy(first).orderBy(column)) == expected
 
 
+def test_order_by_keeps_a_cte_for_a_name_that_is_gone(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    df = source.select("id", F.length("value").alias("value"))
+
+    for column in (["value"], F.col("value").alias("key")):
+        ordered = df.orderBy(column)
+        # SQLGlot moves the ORDER BY into the last query, which can return the same `value`
+        for result in (ordered.select("value", "id"), ordered.where("id > 0"), ordered.limit(1)):
+            assert "WITH" not in result.sql()
+            assert "ORDER BY" in result.sql()
+        for result in (ordered.select("id"), ordered.withColumn("value", F.col("id"))):
+            assert "WITH" in result.sql()
+
+
 def test_order_by_reads_a_replaced_column_from_a_cte(standalone_session: StandaloneSession):
     source = _id_value_dataframe(standalone_session)
     df = source.select("id", F.length("value").alias("value"))
