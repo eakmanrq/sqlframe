@@ -855,6 +855,8 @@ SAFE = {
     "division in when": lambda t: F.when(t["i"] > 0, t["a"][0] / t["i"]) == 1,
     "division by nullif": lambda t: t["a"][0] / F.nullif(t["i"], F.lit(0)) == 1,
     "try_divide": lambda t: F.try_divide(t["a"][0], t["i"]) == 1,
+    "remainder of whole numbers": lambda t: t["a"][0] % t["id"] < 5,
+    "cast of a size in SQL": lambda t: F.expr("CAST(size(a) AS INT) = 3"),
     "structs": lambda t: F.struct(t["a"][0].alias("v")) == F.struct(t["i"].alias("v")),
     "date_trunc": lambda t: F.date_trunc("year", F.current_date()) < F.current_timestamp(),
     "day": lambda t: F.day(F.lit("2024-01-05 10:00:00").cast("timestamp")) == 5,
