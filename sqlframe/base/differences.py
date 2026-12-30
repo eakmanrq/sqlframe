@@ -8,6 +8,7 @@ rows before, and could now write the wrong ones. Queries and other statements do
 
 from __future__ import annotations
 
+import itertools
 import math
 import operator
 import re
@@ -79,6 +80,12 @@ LOOKBEHIND = re.compile(r"(\\[^bB])|\\[bB]|\(\?<" + _REST)
 LOOKAHEAD = re.compile(r"(\\.)|\(\?" + _REST)
 WORD_EDGE = re.compile(r"(?<!\\)(\\\\)*\\[bB]")
 TEXT_START = re.compile(r"(?<!\\)(\\\\)*(\\A|(?<!\[)\^)")
+# A part of a pattern: an escape, a class such as `[a-z]`, or a character
+PATTERN_PART = re.compile(r"\\.|\[(?:\\.|[^\\\]])*\]|.", re.DOTALL)
+# Parts that only Java knows: a class in a class, `&&` in one, and `\v` for all line breaks
+ONLY_IN_JAVA = re.compile(r"\\v|\[.*(?<!\\)(\[|&&)", re.DOTALL)
+# What `\s` and other escapes in a pattern can match
+ESCAPES = {"d": "1", "n": "\n", "r": "\r", "s": " ", "t": "\t"}
 # In the format of a time: parts of a second
 SECOND_FRACTION = re.compile(r"(?<!%)S|%f")
 
@@ -126,13 +133,21 @@ def _get_shared_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
     name = _get_name(node)
     if _is_wrong_slice(node):
         return "`slice` can return more or fewer elements"
-    if isinstance(node, exp.RegexpSplit) or name == "REGEXP_SPLIT_TO_ARRAY":
+    is_split = isinstance(node, exp.RegexpSplit) or name == "REGEXP_SPLIT_TO_ARRAY"
+    if is_split:
         limit = node.meta.get(IGNORED_LIMIT, 0)
         if not isinstance(limit, int) or (
             limit > 0 and _get_position(node) not in range(limit - 1)
         ):
             return "SQLFrame ignores the limit of `split`"
-        if _can_match_nothing(node.expression or node.expressions[1]):
+    if is_split or isinstance(node, exp.RegexpExtractAll):
+        pattern = node.expression or node.expressions[1]
+        parts = PATTERN_PART.findall(pattern.name) if pattern.is_string else ["."]
+        if any(part in (".", "$", "\\Z") for part in parts):
+            return "`.` and `$` in a pattern treat line breaks in another way"
+        if any(ONLY_IN_JAVA.match(part) for part in parts):
+            return "`\\v` and a class in a class mean something else in a pattern"
+        if is_split and _can_match_nothing(pattern.name):
             return "`split` returns one element less if the pattern can match an empty text"
 
     is_overlap = isinstance(node, exp.ArrayOverlaps) or (
@@ -376,10 +391,21 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
             return "`concat` returns the other array instead of NULL if an array is NULL"
     if isinstance(node, exp.ConcatWs) and any(x.is_type(ARRAY) for x in node.expressions):
         return "`concat_ws` doesn't join the elements of an array"
-    if _get_name(node) == "REGEXP_SPLIT_TO_ARRAY" and WORD_EDGE.search(node.expressions[1].name):
-        return "`\\b` in a pattern isn't the edge of a word"
+    if _get_name(node) == "REGEXP_SPLIT_TO_ARRAY":
+        pattern = node.expressions[1].name
+        if WORD_EDGE.search(pattern):
+            return "`\\b` in a pattern isn't the edge of a word"
+        if any(re.search(r"\\[wW]", part) for part in PATTERN_PART.findall(pattern)):
+            return "`\\w` in a pattern also matches letters such as `é`"
+        if _can_match_longer(pattern):
+            return "a pattern such as `a|ab` takes the longest match instead of the first"
     if isinstance(node, exp.ArrayRemove) and not _is_constant(node.expression):
         return "`array_remove` returns an array instead of NULL if the value is NULL"
+    if isinstance(node, (exp.Max, exp.Min)) and _is_text(node.this):
+        select = node.find_ancestor(exp.Select)
+        from_ = select.args.get("from_") if select else None
+        if from_ and isinstance(from_.this, exp.Unnest):
+            return "`array_max` and `array_min` order texts by the locale of the database"
     if isinstance(node, exp.GenerateSeries) and not isinstance(node.parent, exp.Table):
         return "`sequence` returns rows instead of an array"
     if isinstance(node, exp.ArraySize) and SQLGLOT_VERSION < (30, 33):
@@ -778,26 +804,52 @@ def _can_count_down(series: exp.Expr) -> bool:
     return True
 
 
-def _can_match_nothing(pattern: exp.Expr) -> bool:
+def _can_match_nothing(pattern: str) -> bool:
     """
     Whether a pattern such as `,?` can match an empty text at the end or right after a match.
 
     An empty pattern is an exception.
     """
-    text = _get_constant(pattern)
-    if text == "":
+    if not pattern:
         return False
     try:
         # What a pattern needs around a match can be there, so look at the rest of it.
-        after_any = LOOKBEHIND.sub(r"\1", text)
+        after_any = LOOKBEHIND.sub(r"\1", pattern)
         alone = LOOKAHEAD.sub(r"\1", after_any)
         return (
             bool(re.compile(after_any).match("a", 1))
             or (alone != "" and bool(re.match(alone, "")))
             or bool(re.search(r"\(\?<?[=!]", alone))
         )
-    except (TypeError, re.error):
+    except re.error:
         return True
+
+
+def _can_match_longer(pattern: str) -> bool:
+    """
+    Whether the longest match can be longer than the first one, as for `,|, `.
+
+    Postgres takes the longest one, and Java the first alternative that matches. This tries the
+    alternatives, and all texts with four characters of the pattern.
+    """
+    parts = PATTERN_PART.findall(pattern)
+    operators = "".join(part for part in parts if len(part) == 1)
+    if re.search(r"[*+?}]\?|\{.*\||\|.*\{", operators):
+        return True
+    plain = "".join(
+        ESCAPES.get(part[1], part[1]) if part[0] == "\\" else part.strip("[^]")
+        for part in parts
+        if part not in "()*+?{}^"
+    )
+    characters = sorted({*plain, *" 1a"})[:8]  # More would take too long.
+    texts = map("".join, itertools.product(characters, repeat=4))
+    regex = re.compile(pattern)
+    for text in itertools.chain(plain.split("|"), texts):
+        match = regex.search(text)
+        ends = range(match.end() + 1, len(text) + 1) if match else ()
+        if match and any(regex.fullmatch(text, match.start(), end) for end in ends):
+            return True
+    return False
 
 
 def _can_have_empty_group(function: exp.RegexpExtractAll) -> bool:
