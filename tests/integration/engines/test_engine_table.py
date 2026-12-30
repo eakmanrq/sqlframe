@@ -411,3 +411,32 @@ def test_merge_table(cleanup_employee_df: BaseDataFrame, merge_data, get_func, c
             end_date=datetime.date(2900, 1, 1),
         ),
     ]
+
+
+def test_array_position_in_update_delete_and_merge(get_session):
+    session = get_session()
+    if not isinstance(session, PostgresSession):
+        pytest.skip("Only Postgres has all three and counts array positions from 1")
+    session._execute(
+        "CREATE TABLE target AS SELECT 1 AS id, 10 AS x, ARRAY[3, 4] AS a "
+        "UNION ALL SELECT 2, 20, ARRAY[5, 6] UNION ALL SELECT 3, 30, ARRAY[7, 8]"
+    )
+    # Positions in JSON start at 0.
+    session._execute(
+        "CREATE TABLE source AS SELECT ARRAY[3, 9] AS a, '[7, 1]'::JSONB AS j "
+        "UNION ALL SELECT ARRAY[0, 2], '[4, 40]'::JSONB"
+    )
+    target, source = session.table("target"), session.table("source")
+
+    target.update({"x": target.a[1]}, where=target.a[0] == 5).execute()
+    target.delete(target.a[0] == 7).execute()
+    clauses = [
+        WhenMatched(condition=source.a[1] == 9).update({"x": source.a[1] + target.a[1]}),
+        WhenNotMatched(condition=source.a[0] == 0).insert(
+            {"id": source.j[0].cast("int"), "x": source.j[1].cast("int")}
+        ),
+    ]
+    target.merge(source, target.a[0] == source.a[0], clauses).execute()
+
+    rows = session._collect("SELECT id, x FROM target ORDER BY id")
+    assert [tuple(row) for row in rows] == [(1, 13), (2, 6), (4, 40)]

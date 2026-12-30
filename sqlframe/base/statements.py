@@ -119,6 +119,20 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
             self._set_type(expression, UNKNOWN)
         return expression
 
+    def _annotate_bracket(self, expression: exp.Bracket) -> exp.Bracket:
+        inner = expression.this
+        if (
+            self._session._is_postgres
+            and isinstance(inner, exp.Bracket)
+            and inner.this.is_type(ARRAY)
+            and not inner.is_type(ARRAY)
+        ):
+            # Postgres reports `text[][]` as `text[]`, and `v[1][2]` is always one position in `v`.
+            self._set_type(expression, inner.type.copy() if inner.type else None)
+            self._set_type(inner, ARRAY)
+            return expression
+        return super()._annotate_bracket(expression)
+
     def _takes_for_array(self, container: exp.Expr) -> bool:
         return container.is_type(exp.DataType.Type.VARIANT)
 
@@ -261,6 +275,14 @@ def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
         joins=[exp.Join(this=source, on=statement.args["on"])] if source else None,
         where=statement.args.get("where"),
     )
+    for function in list(query.find_all(exp.Explode)):
+        parent = function.parent
+        if isinstance(parent, exp.Alias) and isinstance(parent.parent, exp.From):
+            # SQLFrame's array_max() and array_min() have this on Postgres. SQLGlot needs the same as
+            # for `FROM UNNEST(a) AS x(x)` to find out which columns are from the function.
+            name = parent.args["alias"]
+            alias = exp.TableAlias(this=name, columns=[name.copy()])
+            parent.replace(exp.Unnest(expressions=[function.this], alias=alias))
     schema = MappingSchema(dialect=_KEEP_NAMES)
     try:
         qualify_tables(query, dialect=session.input_dialect)
@@ -376,13 +398,13 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     Raises an error if the statement could now write other rows or values than in Spark. If SQLFrame
     can't find the type for one of the lookups, the statement stays as it was.
     """
-    if not session._is_duckdb:
-        return statement  # Postgres counts from 1 too, but SQLFrame doesn't read its types yet.
-
     engine, to_sql = session.execution_dialect, session._to_sql
     prepared = statement.copy()
     for lambda_ in prepared.find_all(exp.Lambda):
         rename_ambiguous_parameters(lambda_, are_columns_qualified=True)
+    if not engine.INDEX_OFFSET:
+        return prepared  # It counts from 0 like Spark.
+
     lookups = list(prepared.find_all(exp.Bracket))
     for lookup in lookups:
         # DuckDB doesn't need them for these.
