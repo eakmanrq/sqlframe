@@ -733,6 +733,13 @@ def _can_be_zero(divisor: exp.Expr) -> bool:
             checks, result = [parent.this], child.arg_key == "false"
         elif isinstance(parent, exp.Case) and child.arg_key == "default":
             checks, result = [case.this for case in parent.args["ifs"]], True
+        elif (
+            isinstance(parent, exp.Select)
+            and child.arg_key == "expressions"
+            and not parent.args.get("group")
+            and parent.args.get("where")
+        ):
+            checks, result = [parent.args["where"].this], False
         if isinstance(parent, (exp.If, exp.Case)):
             checks = list(filter(_selects, checks))
         if any(_is_true_for_zero(check, value) is result for check in checks):
