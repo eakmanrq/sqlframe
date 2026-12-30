@@ -603,24 +603,303 @@ def test_division_by_zero_still_raises_an_error(session):
         assert stored(session, "lists", "*") == before
 
 
-# These values decide nothing about the rows, and SQLFrame stored them before too.
-@pytest.mark.parametrize(
-    "value, expected",
-    [
-        (lambda t: (t["f"][0] * 2).cast("int") + F.length(t["j"][0].cast("string")), 12),
-        (lambda t: F.length(F.substring(t["s"][0], 0, 3)) + F.length(t["j"][0].cast("string")), 6),
-    ],
-    ids=["cast", "substring"],
-)
-def test_scalar_value_still_runs(session, value, expected):
-    lists = session.table("lists")
-    lists.update({"x": value(lists)}, where=lists["n"].cast("double").cast("int") == 1).execute()
-    assert stored(session, "lists") == [(1, expected), (4, 0), (9, 0)]
+def _create_scalar_values_tables(session: PostgresSession) -> None:
+    session._execute(
+        "DROP TABLE IF EXISTS sv, sv_src; "
+        "CREATE TABLE sv ("
+        "id INT, x INT, d FLOAT8[], a INT[], n INT, s TEXT[], num_ok TEXT[], "
+        "dec DECIMAL(10, 2), v FLOAT8, txt TEXT, neg INT, pos INT, j JSONB, "
+        "out_dbl FLOAT8, out_str TEXT, out_bool BOOLEAN); "
+        "INSERT INTO sv VALUES "
+        "(1, 0, ARRAY[2.7, 9.5], ARRAY[30, 10], 0, ARRAY['ab', 'c'], ARRAY['42'], "
+        "2.70, 2.7, 'abc', -1, 2, '[\"one\"]'::JSONB, -1.0, 'init', FALSE), "
+        "(2, 0, ARRAY[3.0, 2.0], ARRAY[30, 20], 2, ARRAY['cd', 'e'], ARRAY['42'], "
+        "2.50, 3.0, 'def', 1, 2, '[\"one\"]'::JSONB, -1.0, 'init', FALSE), "
+        "(9, 0, ARRAY[700.2, 1.0], ARRAY[7, 1], 1, ARRAY['zz', 'a'], ARRAY['7'], "
+        "700.20, 700.2, 'zz', 1, 2, '[\"two\"]'::JSONB, -1.0, 'init', FALSE); "
+        "CREATE TABLE sv_src AS SELECT * FROM sv"
+    )
 
-    session._execute("CREATE TABLE copy AS SELECT id, 0 AS x FROM lists")
-    copy, clause = session.table("copy"), WhenMatched(lists["id"] == 1).update({"x": value(lists)})
-    copy.merge(lists, copy["id"] == lists["id"], [clause]).execute()
-    assert stored(session, "copy") == [(1, expected), (4, 0), (9, 0)]
+
+def _pg_changing(t):
+    return (t["a"][0] == 30) & (t["j"][0] == '"one"')
+
+
+# Risky scalar assignments in UPDATE and MERGE (both matched updates and inserts) must be refused
+# before any DML is sent whenever a corrected lookup enables the write or feeds the value.
+RISKY_SCALAR_VALUES = {
+    "cast double in value": (
+        lambda t: {"out_dbl": t["d"][0].cast("int") + F.length(t["j"][0].cast("string"))},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "cast double via predicate lookup": (
+        lambda t: {"out_dbl": t["v"].cast("int") + 0},
+        _pg_changing,
+        "rounds a fraction",
+    ),
+    "cast decimal via predicate lookup": (
+        lambda t: {"out_dbl": t["dec"].cast("int") + 0},
+        _pg_changing,
+        "rounds a fraction",
+    ),
+    "cast in when value": (
+        lambda t: {
+            "out_dbl": F.when(t["d"][0].cast("int") == 3, 1.0).otherwise(0.0)
+            + F.length(t["j"][0].cast("string"))
+        },
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "cast in unchanged where next to changed value": (
+        lambda t: {"x": t["a"][0] + F.length(t["j"][0].cast("string"))},
+        lambda t: t["v"].cast("int") == 3,
+        "rounds a fraction",
+    ),
+    "sql round double via predicate lookup": (
+        lambda t: {"out_dbl": F.expr(f"round({t['v'].expression.sql()} - 0.2)") + 0},
+        _pg_changing,
+        "to the even number",
+    ),
+    "decimal division scale via predicate lookup": (
+        lambda t: {"out_dbl": (t["dec"] / 3) + 0},
+        _pg_changing,
+        "the last digits",
+    ),
+    "decimal division scale in value": (
+        lambda t: {"out_dbl": (t["dec"] / 3) + t["a"][0] + F.length(t["j"][0].cast("string"))},
+        lambda t: t["id"] == 1,
+        "the last digits",
+    ),
+    "substring from 0 in value": (
+        lambda t: {
+            "out_dbl": F.length(F.substring(t["s"][0], 0, 2)) + F.length(t["j"][0].cast("string"))
+        },
+        lambda t: t["id"] == 1,
+        "a start below 1",
+    ),
+    "substring from 0 via predicate lookup": (
+        lambda t: {"out_dbl": F.length(F.substring(t["txt"], 0, 2)) + 0},
+        _pg_changing,
+        "a start below 1",
+    ),
+    "left negative length in value": (
+        lambda t: {
+            "out_dbl": F.length(F.left(t["s"][0], t["neg"])) + F.length(t["j"][0].cast("string"))
+        },
+        lambda t: t["id"] == 1,
+        "below 0",
+    ),
+    "struct equality with nullable field via predicate lookup": (
+        lambda t: {
+            "out_bool": F.expr(f"({t['n'].expression.sql()}, {t['id'].expression.sql()}) = (1, 1)")
+        },
+        _pg_changing,
+        "is NULL",
+    ),
+    "struct ordering via predicate lookup": (
+        lambda t: {
+            "out_bool": F.expr(f"({t['n'].expression.sql()}, 1) < ({t['id'].expression.sql()}, 2)")
+        },
+        _pg_changing,
+        "is NULL",
+    ),
+    "multiple assignments with one unsafe": (
+        lambda t: {
+            "x": t["a"][0] + F.length(t["j"][0].cast("string")),
+            "out_dbl": t["d"][0].cast("int") + F.length(t["j"][0].cast("string")),
+        },
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "multiple assignments via predicate lookup": (
+        lambda t: {"x": F.lit(5), "out_dbl": t["v"].cast("int") + 0},
+        _pg_changing,
+        "rounds a fraction",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "values, condition, reason", RISKY_SCALAR_VALUES.values(), ids=RISKY_SCALAR_VALUES
+)
+def test_scalar_value_is_refused_in_update_and_merge(
+    postgres_session, monkeypatch, values, condition, reason
+):
+    sent = record_sql(postgres_session, monkeypatch)
+    _create_scalar_values_tables(postgres_session)
+    target, source = postgres_session.table("sv"), postgres_session.table("sv_src")
+    before = stored(postgres_session, "sv", "*")
+
+    # 1. UPDATE
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed") as error:
+        target.update(values(target), where=condition(target)).execute()
+    assert reason in str(error.value)
+    assert "F.element_at" in str(error.value)
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(postgres_session, "sv", "*") == before
+
+    # 2. MERGE WhenMatched UPDATE (alongside a safe clause)
+    sent.clear()
+    clauses = [
+        WhenMatched(target["id"] == 9).update({"x": F.lit(5)}),
+        WhenMatched(condition(target)).update(values(source)),
+    ]
+    with pytest.raises(ValueError, match="no rows were changed") as error:
+        target.merge(source, target["id"] == source["id"], clauses).execute()
+    assert reason in str(error.value)
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(postgres_session, "sv", "*") == before
+
+    # 3. MERGE WhenNotMatched INSERT (alongside a safe matched update clause)
+    postgres_session._execute("DELETE FROM sv WHERE id = 2")
+    before_insert = stored(postgres_session, "sv", "*")
+    sent.clear()
+    insert_vals = {"id": source["id"], **values(source)}
+    clauses = [
+        WhenMatched(target["id"] == 1).update({"x": F.lit(5)}),
+        WhenNotMatched(condition(source)).insert(insert_vals),
+    ]
+    with pytest.raises(ValueError, match="no rows were changed") as error:
+        target.merge(source, target["id"] == source["id"], clauses).execute()
+    assert reason in str(error.value)
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(postgres_session, "sv", "*") == before_insert
+
+
+@pytest.mark.parametrize(
+    "values, col, expected_update, expected_insert",
+    [
+        (
+            lambda t: {"out_dbl": F.floor(t["d"][0]).cast("int") + 0},
+            "out_dbl",
+            [(1, 2.0), (2, 3.0), (9, -1.0)],
+            [(1, -1.0), (2, 3.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": F.round(t["v"] - 0.2).cast("int") + 0},
+            "out_dbl",
+            [(1, 3.0), (2, 3.0), (9, -1.0)],
+            [(1, -1.0), (2, 3.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": t["a"][0].cast("bigint") + 0},
+            "out_dbl",
+            [(1, 30.0), (2, 30.0), (9, -1.0)],
+            [(1, -1.0), (2, 30.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": t["num_ok"][0].cast("int") + 0},
+            "out_dbl",
+            [(1, 42.0), (2, 42.0), (9, -1.0)],
+            [(1, -1.0), (2, 42.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": F.length(F.substring(t["s"][0], 1, 2)) + 0},
+            "out_dbl",
+            [(1, 2.0), (2, 2.0), (9, -1.0)],
+            [(1, -1.0), (2, 2.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": t["a"][0] / t["pos"]},
+            "out_dbl",
+            [(1, 15.0), (2, 15.0), (9, -1.0)],
+            [(1, -1.0), (2, 15.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": t["a"][0] / F.nullif(t["n"], F.lit(0))},
+            "out_dbl",
+            [(1, None), (2, 15.0), (9, -1.0)],
+            [(1, -1.0), (2, 15.0), (9, -1.0)],
+        ),
+    ],
+    ids=[
+        "floor cast",
+        "F.round cast",
+        "int to bigint",
+        "text to int on PG",
+        "substring from 1",
+        "div by col on PG",
+        "div by nullif",
+    ],
+)
+def test_safe_scalar_values_run_in_update_and_merge(
+    postgres_session, values, col, expected_update, expected_insert
+):
+    # UPDATE
+    _create_scalar_values_tables(postgres_session)
+    target = postgres_session.table("sv")
+    target.update(values(target), where=_pg_changing(target)).execute()
+    assert stored(postgres_session, "sv", f"id, {col}") == expected_update
+
+    # MERGE UPDATE
+    _create_scalar_values_tables(postgres_session)
+    target, source = postgres_session.table("sv"), postgres_session.table("sv_src")
+    target.merge(
+        source,
+        target["id"] == source["id"],
+        [WhenMatched(_pg_changing(target)).update(values(source))],
+    ).execute()
+    assert stored(postgres_session, "sv", f"id, {col}") == expected_update
+
+    # MERGE INSERT
+    _create_scalar_values_tables(postgres_session)
+    postgres_session._execute("DELETE FROM sv WHERE id = 2")
+    target, source = postgres_session.table("sv"), postgres_session.table("sv_src")
+    target.merge(
+        source,
+        target["id"] == source["id"],
+        [WhenNotMatched(_pg_changing(source)).insert({"id": source["id"], **values(source)})],
+    ).execute()
+    assert stored(postgres_session, "sv", f"id, {col}") == expected_insert
+
+
+def test_unaffected_scalar_controls_still_run(postgres_session, monkeypatch):
+    sent = record_sql(postgres_session, monkeypatch)
+
+    # No lookup at all: unaffected.
+    _create_scalar_values_tables(postgres_session)
+    t = postgres_session.table("sv")
+    t.update({"out_dbl": t["v"].cast("int") + 0}, where=t["id"] == 1).execute()
+    assert stored(postgres_session, "sv", "id, out_dbl") == [(1, 3.0), (2, -1.0), (9, -1.0)]
+
+    # Explicit element_at() way-out: untouched.
+    _create_scalar_values_tables(postgres_session)
+    t = postgres_session.table("sv")
+    t.update({"out_dbl": F.element_at(t["d"], 1).cast("int") + 0}, where=t["id"] == 1).execute()
+    assert stored(postgres_session, "sv", "id, out_dbl") == [(1, 3.0), (2, -1.0), (9, -1.0)]
+
+    # Independent unchanged scalar assignment alongside a safe changed assignment: untouched.
+    _create_scalar_values_tables(postgres_session)
+    t = postgres_session.table("sv")
+    t.update(
+        {
+            "x": t["a"][0] + F.length(t["j"][0].cast("string")),
+            "out_dbl": t["v"].cast("int") + 0,
+        },
+        where=t["id"] == 1,
+    ).execute()
+    assert stored(postgres_session, "sv", "id, x, out_dbl") == [
+        (1, 35, 3.0),
+        (2, 0, -1.0),
+        (9, 0, -1.0),
+    ]
+
+    # Standalone array-only cast in value: refused on SQLGlot >= 30.41 (where d[0] changed),
+    # unchanged on SQLGlot < 30.41 (where d[0] was already d[1]).
+    _create_scalar_values_tables(postgres_session)
+    t = postgres_session.table("sv")
+    before = stored(postgres_session, "sv", "*")
+    if UNKNOWN_IS_JSON:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed.*rounds a fraction"):
+            t.update({"out_dbl": t["d"][0].cast("int") + 0}, where=t["id"] == 1).execute()
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(postgres_session, "sv", "*") == before
+    else:
+        t.update({"out_dbl": t["d"][0].cast("int") + 0}, where=t["id"] == 1).execute()
+        assert stored(postgres_session, "sv", "id, out_dbl") == [(1, 3.0), (2, -1.0), (9, -1.0)]
 
 
 # In Spark, `js[1][0]` is NULL in row 1 and 5 in row 2. Row 9 is like row 1, but `a[0]` isn't 30.
