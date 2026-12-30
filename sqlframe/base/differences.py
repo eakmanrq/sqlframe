@@ -266,8 +266,6 @@ def _compare_types(
         return next(filter(None, (_compare_types(x, y, is_duckdb) for x, y in pairs)), None)
     if isinstance(value, exp.Null) or _is_plain_text(value):
         return None
-    if source.is_type(TYPE.JSON, TYPE.JSONB, TYPE.VARIANT):
-        return None  # Spark has no columns with JSON.
 
     is_text = source.is_type(*TEXTS) or _is_text(value)
     is_unknown = source.is_type(TYPE.UNKNOWN) and not is_text
