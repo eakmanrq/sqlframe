@@ -61,6 +61,13 @@ RETURNS_TEXT = (
     *(exp.JSONExtractScalar, exp.Left, exp.Pad, exp.RegexpExtract, exp.RegexpReplace),
     *(exp.Right, exp.SplitPart),
 )
+# DuckDB, Postgres or Spark has a double for these, but SQLGlot finds an int or no type.
+RETURNS_DOUBLE = (exp.Ceil, exp.Floor, exp.Sign)
+RETURNS_OPERAND = (
+    *(exp.Binary, exp.Case, exp.Coalesce, exp.Greatest, exp.If, exp.Least, exp.Neg, exp.Nullif),
+)
+COUNTS = (exp.ArraySize, exp.Length, exp.StrPosition)
+INTEGER_SIZES = {TYPE.TINYINT: 1, TYPE.SMALLINT: 2, TYPE.INT: 4, TYPE.BIGINT: 8}
 # With `CASE value WHEN ...`, everything that compares values
 COMPARES_VALUES = (*COMPARISONS, exp.Between, exp.In, exp.Nullif, exp.NullSafeEQ)
 # Numbers, booleans and dates that every engine reads in the same way
@@ -72,7 +79,10 @@ LOOKAHEAD = re.compile(r"(\\.)|\(\?" + _REST)
 WORD_EDGE = re.compile(r"(?<!\\)(\\\\)*\\[bB]")
 TEXT_START = re.compile(r"(?<!\\)(\\\\)*(\\A|(?<!\[)\^)")
 
-LOOKS_DIFFERENT = "an array, map, struct, double or binary value looks different as text"
+TIMES_WITH_ZONE = (TYPE.TIMESTAMPLTZ, TYPE.TIMESTAMPTZ)
+LOOKS_DIFFERENT = (
+    "doubles, arrays, maps, structs, binary data and times with a time zone look different as text"
+)
 IS_OTHER_DATE = "a text such as `2024/01/05` is a date there, but not in Spark"
 
 
@@ -190,6 +200,9 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
     values = _get_compared_values(node)
     if values:
         first, *others = values
+        if isinstance(node, exp.In) and any(map(_is_text, others)):
+            if first.is_type(TYPE.DECIMAL) or _is_double(first):
+                return "`IN` doesn't compare a number with a text as text"
         for value, other in [(first, x) for x in others] + [(x, first) for x in others]:
             if _is_text(value) and not _is_plain_text(value):
                 if other.is_type(*exp.DataType.TEMPORAL_TYPES):
@@ -201,9 +214,17 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
             if is_duckdb and (is_rounded or other.is_type(TYPE.DECIMAL)):
                 if isinstance(value.unnest(), exp.Cast) and value.is_type(TYPE.FLOAT):
                     return "a number is rounded to compare it with a `float`"
-    if isinstance(node, (exp.Concat, exp.ConcatWs, exp.DPipe)) and node.is_type(*TEXTS):
-        if any(x.is_type(*exp.DataType.FLOAT_TYPES) for x in node.iter_expressions()):
-            return LOOKS_DIFFERENT
+    joins = isinstance(node, (exp.ArrayToString, exp.ConcatWs))
+    if joins or isinstance(node, (exp.Concat, exp.DPipe)) and node.is_type(*TEXTS):
+        for value in node.iter_expressions():
+            parts = [value]
+            if value.type and value.is_type(ARRAY):
+                parts = (value if isinstance(value, exp.Array) else value.type).expressions
+            for part in parts:
+                if _is_double(part) or part.is_type(*TIMES_WITH_ZONE):
+                    return LOOKS_DIFFERENT
+                if joins and not is_duckdb and part.is_type(TYPE.BOOLEAN):
+                    return "`concat_ws` and `array_join` write `t` instead of `true`"
 
     if isinstance(node, exp.TsOrDsToDate) and not node.args.get("format"):
         target = exp.DataType.build("date")
@@ -214,6 +235,8 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
     if not is_duckdb and type(node) is exp.Cast and isinstance(node.parent, exp.Round):
         if target == exp.DataType.build("decimal"):
             return None  # SQLFrame writes round() like this for Postgres.
+    if is_duckdb and isinstance(node, exp.TryCast) and _can_be_too_large(node.this, target):
+        return "a number that is too large for a cast is NULL instead of another number"
     values = _get_cast_values(node.this)
     return next(filter(None, (_compare_types(x.type, target, is_duckdb, x) for x in values)), None)
 
@@ -239,10 +262,10 @@ def _compare_types(
 
     is_text = source.is_type(*TEXTS) or _is_text(value)
     is_unknown = source.is_type(TYPE.UNKNOWN) and not is_text
-    is_float = source.is_type(*exp.DataType.FLOAT_TYPES)
+    is_double = _is_double(value or source)
     if target.is_type(*TEXTS):
-        is_nested = source.is_type(*exp.DataType.NESTED_TYPES)
-        if is_unknown or is_nested or is_float or source.is_type(TYPE.BINARY, TYPE.VARBINARY):
+        others = (*exp.DataType.NESTED_TYPES, TYPE.BINARY, TYPE.VARBINARY, *TIMES_WITH_ZONE)
+        if is_unknown or is_double or source.is_type(*others):
             return LOOKS_DIFFERENT
         if target.expressions and not is_duckdb:
             return "a cast to `varchar(n)` cuts off a longer text"
@@ -254,8 +277,8 @@ def _compare_types(
     elif target.is_type(TYPE.DECIMAL) and not target.expressions:
         if not source.is_type(TYPE.INT, TYPE.SMALLINT, TYPE.TINYINT):
             return "a cast to `decimal` isn't the same as to `decimal(10, 0)`"
-    elif target.is_type(TYPE.DECIMAL) and (is_unknown or is_float):
-        if not value or not value.is_number:
+    elif target.is_type(TYPE.DECIMAL) and (is_unknown or is_double):
+        if not value or not (value.is_number or _is_whole(value)):
             return "a cast of a double to a decimal can round the last digit differently"
     elif target.is_type(*exp.DataType.TEMPORAL_TYPES) and (is_unknown or is_text):
         return IS_OTHER_DATE
@@ -278,11 +301,18 @@ def _get_substring_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str
     if not is_duckdb:
         if lowest_start < (1 if length else 0):
             return "`substring` takes a start below 1 for a position before the first character"
-    elif length and not node.args.get("zero_start"):  # SQLGlot sets it for SQL since 30.31.
-        if lowest_start < 1 and not (start.is_int and lowest_start < 0):
-            return "`substring` takes a start of 0 for a position before the first character"
-        if start != exp.Literal.number(1) and _get_minimum(length) < 0:
-            return "`substring` returns the characters before the start if the length is below 0"
+    elif length:
+        if not node.args.get("zero_start"):  # SQLGlot sets it for SQL since 30.31.
+            if lowest_start < 1 and not (start.is_int and lowest_start < 0):
+                return "`substring` takes a start of 0 for a position before the first character"
+            if start != exp.Literal.number(1) and _get_minimum(length) < 0:
+                return (
+                    "`substring` returns the characters before the start if the length is below 0"
+                )
+        # It's only wrong for the columns of a table, and right if the length reaches the end.
+        if lowest_start < 0 and _get_minimum(length) < -lowest_start:
+            if _get_duckdb_version() < (2,):
+                return "`substring` returns too much of a short text before DuckDB 2.0"
     return None
 
 
@@ -306,8 +336,7 @@ def _get_division_difference(
 
     # DuckDB returns NULL or raises an error for `%` with whole numbers and decimals.
     if isinstance(node, exp.Mod):
-        types = (*exp.DataType.FLOAT_TYPES, TYPE.UNKNOWN)
-        if not any(operand.is_type(*types) for operand in operands):
+        if not any(operand.is_type(TYPE.UNKNOWN) or _is_double(operand) for operand in operands):
             return None
     # In SQL, SQLGlot replaces a divisor of 0 with NULL since 30.15, and for `%` since 30.31.
     if node.args.get("safe") and (isinstance(node, exp.Mod) or SQLGLOT_VERSION >= (30, 15)):
@@ -526,9 +555,27 @@ def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
     return [value]
 
 
+def _is_double(value: exp.Expr) -> bool:
+    """Whether a number is a double, also where SQLGlot finds another type."""
+    value = value.unnest()
+    if value.is_type(*exp.DataType.FLOAT_TYPES) or isinstance(value, RETURNS_DOUBLE):
+        return True
+    # For a decimal and a double, SQLGlot finds a decimal.
+    is_number = isinstance(value, RETURNS_OPERAND) and value.is_type(TYPE.DECIMAL, *INTEGERS)
+    return is_number and any(map(_is_double, value.iter_expressions()))
+
+
+def _can_be_too_large(number: exp.Expr, target: exp.Expr) -> bool:
+    """Whether a whole number can be too large for the type of a cast."""
+    number = number.unnest()
+    if not number.type or number.is_int or isinstance(number, COUNTS):
+        return False
+    return INTEGER_SIZES.get(number.type.this, 0) > INTEGER_SIZES.get(target.this, 8)
+
+
 def _is_whole(value: t.Optional[exp.Expr]) -> bool:
     """Whether a function returns a number without a fraction, or its text."""
-    if isinstance(value, (exp.Ceil, exp.Floor, exp.Round)):
+    if isinstance(value, (exp.Ceil, exp.Floor, exp.Round, exp.Sign)):
         return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
     return isinstance(value, exp.TimeToStr) and "." not in value.args["format"].sql()
 
@@ -544,7 +591,7 @@ def _get_minimum(number: exp.Expr) -> float:
     number = number.unnest()
     if number.is_int:
         return number.to_py()
-    if isinstance(number, (exp.ArraySize, exp.Length, exp.StrPosition)):
+    if isinstance(number, COUNTS):
         return 0
     if isinstance(number, exp.Cast) and number.is_type(*INTEGERS):
         return _get_minimum(number.this)
