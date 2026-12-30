@@ -71,11 +71,14 @@ def test_index_of_json(session):
 def test_index_of_variant(session):
     if duckdb.__version__ < "1.5":
         pytest.skip("Tables with VARIANT need DuckDB 1.5")
-    session._conn.execute("CREATE TABLE t AS SELECT 10 AS x, [3, 4]::VARIANT AS v")
+    session._conn.execute(
+        "CREATE TABLE t AS SELECT 10 AS x, [3, 4]::VARIANT AS v, {'f': [5, 6]}::VARIANT AS s"
+    )
     df = session.table("t")
 
     assert_rows(session, df.select(F.col("v")[1].cast("int")), [(4,)])
-    df.update({"x": df.v[1].cast("int") + 0}).execute()
+    condition = (df.v[1].cast("int") == 4) & (df.s["f"][1].cast("string") == "6")
+    df.update({"x": df.v[1].cast("int") + 0}, where=condition).execute()
 
     assert session._conn.execute("SELECT x FROM t").fetchall() == [(4,)]
 
