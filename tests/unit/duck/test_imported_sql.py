@@ -962,6 +962,189 @@ def test_column_that_only_an_outer_table_with_the_name_of_a_view_has(session, qu
 
 
 @pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT src.s.x AS y FROM src WHERE EXISTS (SELECT 1 FROM b WHERE src.s.z = b.k)", 8),
+        ("SELECT src.s.x AS y FROM src WHERE 7 IN (SELECT src.s.z FROM b)", 8),
+        ("SELECT (SELECT MAX(src.s.z) FROM b) AS y FROM src", 7),
+        ("SELECT (SELECT MAX((SELECT MAX(src.s.z) FROM b)) FROM b) AS y FROM src", 7),
+        ("SELECT (SELECT MAX((SELECT MAX(src.w) FROM b)) FROM b) AS y FROM src", 9),
+        ("SELECT (SELECT MAX(n.r) FROM (SELECT src.w AS r FROM b) AS n) AS y FROM src", 9),
+        ("SELECT src.w AS y FROM src WHERE 9 IN (SELECT b.k FROM b UNION SELECT src.w FROM b)", 9),
+        ("SELECT src.w AS y FROM src WHERE 7 IN (SELECT src.s.z FROM main.b, d.b LIMIT 1)", 9),
+    ],
+)
+def test_outer_cte_next_to_a_table_with_unknown_columns(session, query, expected, qualify):
+    if qualify and "src.s" in query and Version("30.10") <= SQLGLOT_VERSION < Version("30.22"):
+        pytest.skip("SQLGlot takes this for a field of the other table when it reads the query")
+    session._conn.execute("CREATE TABLE b AS SELECT 7 AS k")
+    session._conn.execute("CREATE SCHEMA d")
+    session._conn.execute("CREATE TABLE d.b AS SELECT 7 AS k")
+    query = f"WITH src AS (SELECT {{'x': 8, 'z': 7}} AS s, 9 AS w) {query}"
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    assert df.collect() == [(expected,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(expected,)]
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT (SELECT MAX(o.o.x) FROM b) AS y FROM o", 7),
+        ("SELECT o.x AS y FROM o WHERE 7 IN (SELECT n.x FROM (SELECT o.x FROM c) AS n)", 9),
+        ("SELECT o.x AS y FROM o WHERE 7 IN (SELECT n.x FROM (SELECT o.x FROM c, b) AS n)", 9),
+        ("SELECT o.x AS y FROM o WHERE EXISTS (SELECT 1 FROM b WHERE 7 IN (SELECT o.x FROM c))", 9),
+    ],
+)
+def test_structure_with_the_name_of_a_cte(session, query, expected):
+    session._conn.execute("CREATE TABLE b AS SELECT 1 AS k")
+    ctes = "o AS (SELECT {'x': 7} AS o, 9 AS x), c AS (SELECT {'x': 7} AS o)"
+
+    df = session.sql(f"WITH {ctes} {query}", dialect="duckdb", qualify=False)
+
+    assert df.collect() == [(expected,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(expected,)]
+
+
+@pytest.mark.parametrize(
+    "query, version",
+    [
+        (
+            "WITH o AS (SELECT 9 AS x) "
+            "SELECT n.x + o.x AS y FROM (SELECT o.x FROM b WHERE o.x > 1) AS n CROSS JOIN o",
+            "30.22",
+        ),
+        (
+            "WITH c AS (SELECT 16 AS x) SELECT o.x FROM c AS o WHERE EXISTS "
+            "(SELECT 1 FROM b WHERE o.x = 7 UNION ALL SELECT 1 FROM b WHERE o.x = 7)",
+            "30.22",
+        ),
+        (
+            "WITH o AS (SELECT 9 AS w) "
+            "SELECT o.w + (SELECT MAX(n.x) FROM (SELECT o.x FROM b) AS n) AS x FROM o",
+            "30.22",
+        ),
+        (
+            "WITH c AS (SELECT * FROM b) "
+            "SELECT c.o.x + 9 AS x FROM c WHERE EXISTS (SELECT 1 FROM b WHERE c.o.x = b.o.x)",
+            "30.21",
+        ),
+        (
+            "WITH o AS (SELECT 16 AS x) SELECT o.x FROM o WHERE EXISTS "
+            "(SELECT 1 FROM b WHERE EXISTS (SELECT 1 FROM b WHERE o IS NOT NULL))",
+            "30.10",
+        ),
+    ],
+)
+def test_unknown_column_with_the_name_of_another_table(session, query, version):
+    session._conn.execute("CREATE TABLE b AS SELECT {'x': 7} AS o")
+
+    df = session.sql(query, qualify=False)
+
+    assert df.collect() == [(16,)]
+    # From this version on, SQLGlot takes it for a column of the other table or raises an error
+    for optimize in {False, SQLGLOT_VERSION < Version(version)}:
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(16,)]
+
+
+@pytest.mark.parametrize("is_nested", [False, True])
+@pytest.mark.parametrize(
+    "query, qualify",
+    [
+        ("SELECT c.x FROM c WHERE EXISTS (SELECT 1 FROM d WHERE d.c + 6 = c.s.z)", False),
+        ("SELECT m[1] AS x FROM c WHERE EXISTS (SELECT 1 FROM d WHERE d.c + 6 = c.s.z)", False),
+        *(
+            (
+                "SELECT c.x FROM c WHERE EXISTS "
+                "(SELECT 1 FROM d WHERE EXISTS (SELECT 1 FROM d AS e WHERE e.c + 15 = c.x))",
+                qualify,
+            )
+            for qualify in (True, False)
+        ),
+    ],
+)
+def test_outer_cte_next_to_a_column_with_its_name(session, query, qualify, is_nested):
+    if query.count("EXISTS") == 2 and Version(duckdb.__version__) < Version("2"):
+        pytest.skip("DuckDB can only find a field of the column")
+    ctes = "c AS (SELECT 16 AS x, STRUCT(7 AS z) AS s, MAP(1, 16) AS m), d AS (SELECT 1 AS c)"
+    query = f"WITH {ctes} {query}"
+    if is_nested:
+        query = f"SELECT n.x FROM ({query}) AS n"
+
+    df = session.sql(query, qualify=qualify)
+
+    assert df.collect() == [(16,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(16,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT c.x FROM c WHERE 7 IN (SELECT c.s.z FROM b)",
+        "SELECT (SELECT MAX((SELECT MAX(c.x) FROM b)) FROM b) AS x FROM c",
+        "SELECT c.x FROM c WHERE 7 IN (SELECT c.s.z FROM main.b, a.b LIMIT 1)",
+        "SELECT c.x FROM c WHERE EXISTS (SELECT 1 FROM d WHERE d.c + 6 = c.s.z)",
+    ],
+)
+def test_outer_cte_of_a_nested_query_in_duckdb_sql(session, query, qualify):
+    session._conn.execute("CREATE TABLE b AS SELECT 7 AS k")
+    session._conn.execute("CREATE SCHEMA a")
+    session._conn.execute("CREATE TABLE a.b AS SELECT 7 AS k")
+    ctes = "c AS (SELECT 16 AS x, {'z': 7} AS s), d AS (SELECT 1 AS c)"
+
+    df = session.sql(
+        f"SELECT n.x FROM (WITH {ctes} {query}) AS n", dialect="duckdb", qualify=qualify
+    )
+
+    assert df.collect() == [(16,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(16,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("is_nested", [True, False])
+def test_structure_with_the_name_of_an_outer_cte(session, is_nested, qualify):
+    query = (
+        "WITH o AS (SELECT 5 AS x), c AS (SELECT {'x': {'z': 7}} AS o) "
+        "SELECT (SELECT MAX(o.x.z) FROM c) AS y FROM o"
+    )
+    if is_nested:
+        query = f"SELECT n.y FROM ({query}) AS n"
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    assert df.collect() == [(7,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(7,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+def test_optimize_a_filter_on_a_column_with_the_name_of_an_outer_cte(session, qualify):
+    df = session.sql(
+        "WITH c AS (SELECT 7 AS id), o AS (SELECT 7 AS c) "
+        "SELECT c.id FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.c = c.id)",
+        qualify=qualify,
+    )
+
+    assert df.collect() == [(7,)]
+    assert "EXISTS" in df.sql(dialect="duckdb", optimize=False)
+    assert "EXISTS" not in df.sql(dialect="duckdb")
+    assert session._conn.execute(df.sql(dialect="duckdb")).fetchall() == [(7,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
 @pytest.mark.parametrize("dialect", ["spark", "duckdb"])
 @pytest.mark.parametrize(
     "query, expected",

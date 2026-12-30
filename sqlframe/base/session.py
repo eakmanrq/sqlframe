@@ -37,13 +37,17 @@ from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parame
 from sqlframe.base.table import _BaseTable
 from sqlframe.base.transforms import (
     alias_pivoted_ctes,
+    find_columns_of_outer_ctes,
     has_unknown_columns,
+    hide_columns_of_outer_ctes,
     mark_stars_next_to_pivots,
     name_pivots,
     parse_preserving_bracket_offsets,
     pushdown_unambiguous_predicates,
     remove_temporary_limits,
     rename_lambda_parameters,
+    show_columns_of_outer_ctes,
+    sqlglot_version,
     unnest_subqueries_without_pivots,
     use_spark_nulls_in_pivots,
     wrap_table_aliases,
@@ -591,13 +595,18 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         if qualify:
             if own_names:
                 alias_pivoted_ctes(expression)
+            schema = self._get_schema(expression)
+            if own_names:
+                hide_columns_of_outer_ctes(expression, schema)
             expression = qualify_func(
                 expression,
                 dialect=dialect,
                 quote_identifiers=False,
                 identify=False,
-                schema=self._get_schema(expression),
+                schema=schema,
             )
+            if own_names:
+                show_columns_of_outer_ctes(expression)
         if self._is_duckdb:
             expression = self._resolve_ctes_and_temp_views(expression)
         elif self.temp_views:
@@ -861,6 +870,10 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             position = rules.index(merge_subqueries)
             rules.insert(position + 1, remove_temporary_limits)
             rules.insert(position, wrap_table_aliases)
+            if sqlglot_version() < (30, 22):
+                position = rules.index(qualify_func)
+                rules.insert(position + 1, show_columns_of_outer_ctes)
+                rules.insert(position, hide_columns_of_outer_ctes)
             if expression.find(exp.Pivot):
                 alias_pivoted_ctes(expression)
                 rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
@@ -868,10 +881,15 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             quote_identifiers_func(expression, dialect=dialect)
         else:
             rules = [rule for rule in rules if rule is not quote_identifiers_func]
+        schema = self._get_schema(expression)
+        if self._is_duckdb and any(
+            is_unclear for _, is_unclear in find_columns_of_outer_ctes(expression, schema)
+        ):
+            return expression
         optimized = optimize(
             expression,
             dialect=dialect,
-            schema=self._get_schema(expression),
+            schema=schema,
             infer_schema=True,
             quote_identifiers=quote_identifiers,
             rules=rules,

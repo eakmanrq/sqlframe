@@ -940,11 +940,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 replace_id_value, replacement_mapping
             ).assert_is(exp.Select)
             self._set_display_names(select_expression)
+            is_optimized = False
             if optimize:
-                select_expression = t.cast(
-                    exp.Select,
-                    self.session._optimize(select_expression, quote_identifiers=quote_identifiers),
+                optimized = self.session._optimize(
+                    select_expression, quote_identifiers=quote_identifiers
                 )
+                # Some queries only work without the optimizer
+                is_optimized = optimized is not select_expression
+                select_expression = t.cast(exp.Select, optimized)
             elif openai_config:
                 qualify(
                     select_expression,
@@ -979,7 +982,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         typed_expression.find_all(exp.DPipe),
                     )
                 )
-                if not optimize:
+                if not is_optimized:
                     qualify(
                         typed_expression,
                         dialect=self.session.input_dialect,

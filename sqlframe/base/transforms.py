@@ -9,6 +9,7 @@ from sqlglot import expressions as exp
 from sqlglot.dialects.dialect import DialectType, pivot_column_names
 from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
+from sqlglot.schema import Schema
 
 
 def parse_preserving_bracket_offsets(
@@ -570,6 +571,76 @@ def has_unknown_columns(expression: exp.Expr) -> bool:
                 if column.name not in columns and "*" not in columns:
                     return True
     return False
+
+
+def find_columns_of_outer_ctes(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Column, bool]]:
+    """
+    Find columns of outer CTEs that SQLGlot can take for a field of a column in their own query.
+
+    This looks for CTEs with an alias that is their own name. The second value is whether the query
+    has a column with that name, too. Only DuckDB can tell then which one is meant.
+    """
+    from sqlglot.optimizer.resolver import Resolver
+    from sqlglot.optimizer.scope import traverse_scope
+
+    ctes = {cte.alias: cte for cte in expression.find_all(exp.CTE)}
+    for scope in traverse_scope(expression):
+        resolver = Resolver(scope, schema)
+        tables = [name for name, _ in scope.references if name in scope.sources]
+        has_unique_names = len(tables) == len(set(tables))
+        next_sources = scope.parent.sources if scope.parent else {}
+        for column in scope.external_columns:
+            name = column.parts[0].name
+            outer_table = _find_outer_table(scope, name)
+            cte = ctes.get(outer_table.name) if outer_table else None
+            has_fields = bool(column.db) or isinstance(column.parent, exp.Dot)
+            if (
+                not column.table
+                or not cte
+                or cte.args.get("own_name") != name
+                # SQLGlot always looks for `t.x` in the next outer query
+                or (not has_fields and name in next_sources)
+            ):
+                continue
+            yield (
+                column,
+                has_unique_names
+                and any(name in resolver.get_source_columns(table) for table in tables),
+            )
+
+
+def hide_columns_of_outer_ctes(expression: exp.Expr, schema: Schema) -> exp.Expr:
+    """
+    Rule that has to run before `qualify`, and `show_columns_of_outer_ctes` after it.
+
+    Before 30.22, SQLGlot only finds a CTE from all nested queries by its own name. With an alias, it
+    can take `t.x` for a field of a column `t` if a table there has unknown columns.
+    """
+    for column, _ in list(find_columns_of_outer_ctes(expression, schema)):
+        hidden = exp.Dot.build(column.parts)
+        hidden.meta["is_column"] = True
+        column.replace(hidden)
+    return expression
+
+
+def show_columns_of_outer_ctes(expression: exp.Expr) -> exp.Expr:
+    for hidden in list(expression.find_all(exp.Dot)):
+        if hidden.meta.get("is_column"):
+            table, column, *fields = t.cast(t.Iterator[exp.Identifier], hidden.flatten())
+            hidden.replace(exp.column(column, table=table, fields=fields))
+    return expression
+
+
+def _find_outer_table(scope: t.Any, name: str) -> t.Optional[exp.Expr]:
+    while scope.parent:
+        tables = dict(scope.parent.references)
+        # A CTE or a derived table can't read the other tables of its query
+        if scope.is_subquery and name in tables:
+            return tables[name]
+        scope = scope.parent
+    return None
 
 
 def wrap_table_aliases(expression: exp.Expr) -> exp.Expr:
