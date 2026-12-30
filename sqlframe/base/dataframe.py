@@ -1579,6 +1579,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             return df.copy()
         # Like in Spark, this replaces an earlier order
         expression = df.expression.order_by(*order_by_columns, append=False)
+        # After DISTINCT, every name in it means a column of the projection. In the user's SQL, it may not.
+        expression.args["order"].meta["is_resolved"] = True
         if df is not self:
             # The changed sort can read the same column as the projection
             expression.meta["repeats_columns"] = True

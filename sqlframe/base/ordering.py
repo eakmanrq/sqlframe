@@ -170,8 +170,7 @@ class OrderResolver(t.Generic[DF]):
             isinstance(key, exp.Alias) or has_no_effect(key, is_changed=False)
             for key in keys.expressions
         )
-        if not (is_plain and self._has_distinct_query()):
-            self._replace_earlier_columns(keys)
+        self._replace_earlier_columns(keys)
         columns = [Column(key.copy()) for key in keys.expressions]
         needs_change = not is_plain
         operands = []
@@ -184,14 +183,9 @@ class OrderResolver(t.Generic[DF]):
             # PostgreSQL can only sort by the columns themselves after DISTINCT
             needs_change |= self.is_distinct and isinstance(self.engine, Postgres)
             operands.extend(self._find_operands(key))
-        if self.is_distinct and not all(operand.output for operand in operands):
-            if not is_plain:
-                raise UnsupportedOperationError(
-                    "Cannot sort distinct rows by a column that they don't have. Sort by one of their columns."
-                )
-            # This leaves the error to the engine
-            return self.df, self.df._ensure_and_normalize_cols(columns)
-        needs_change |= any(operand.is_misread for operand in operands)
+        needs_change |= any(
+            operand.is_misread or (self.is_distinct and not operand.output) for operand in operands
+        )
         if not needs_change:
             return self.df, self.df._ensure_and_normalize_cols(columns)
 
@@ -213,16 +207,6 @@ class OrderResolver(t.Generic[DF]):
                 source = build_column(df.latest_cte_name, name, *fields)
             operand.node.replace(source)
         return df, [Column(key.copy()) for key in keys.expressions]
-
-    def _has_distinct_query(self) -> bool:
-        """
-        Whether a query of the DataFrame uses DISTINCT, which can't return another column.
-
-        A plain sort uses the name of an earlier column then, even if it isn't the same column.
-        """
-        expression = self.df.expression
-        queries = [expression, *(cte.this.unnest() for cte in expression.ctes)]
-        return any(isinstance(x, exp.Select) and x.args.get("distinct") for x in queries)
 
     def _replace_earlier_columns(self, keys: exp.Expr) -> None:
         """
