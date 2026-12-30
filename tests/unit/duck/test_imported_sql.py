@@ -3218,7 +3218,12 @@ def test_select_alias_does_not_shadow_physical_input_column_71346(
             False,
         ),
         ("SELECT x + 1 AS b, b + 1 AS a FROM t WHERE b = 11", [(11, 12)], True),
-        ("SELECT b + 1 AS b, b AS a FROM s WHERE b = 9", [(10, 9)], True),
+        ("SELECT b + 1 AS b, b AS a FROM s WHERE b = 9", [(10, 9)], False),
+        (
+            "SELECT b + 1 AS b, COUNT(*) AS a FROM s GROUP BY b + 1 HAVING b + 1 > 0",
+            [(10, 1)],
+            False,
+        ),
     ],
 )
 def test_select_alias_vs_input_column_controls(
