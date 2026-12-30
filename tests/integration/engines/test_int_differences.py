@@ -491,6 +491,12 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("postgres",),
         "`tinyint`",
     ),
+    "int as smallint in SQL": (
+        lambda F: only(F, "duckdb").expr("CAST(id * 40000 AS SMALLINT)"),
+        -25536,
+        ("duckdb",),
+        "too large",
+    ),
     "double as decimal": (
         lambda F: F.col("d").cast("decimal").cast("string"),
         "3",
@@ -536,6 +542,57 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
     "double in || in SQL": (
         lambda F: F.expr("(d * 1e7) || '%'"),
         "2.7E7%",
+        BOTH,
+        "as text",
+    ),
+    "doubles in array_join": (
+        lambda F: only(F, "postgres").array_join(F.array(F.col("d") * 1e7), ","),
+        "2.7E7",
+        ("postgres",),
+        "as text",
+    ),
+    "signums in array_join": (
+        lambda F: only(F, "postgres").array_join(F.array(F.signum("d")), ","),
+        "1.0",
+        ("postgres",),
+        "as text",
+    ),
+    "decimal and double as text": (
+        lambda F: F.greatest("k", F.col("d") * 1e7).cast("string"),
+        "2.7E7",
+        BOTH,
+        "as text",
+    ),
+    "decimal and constant as text": (
+        lambda F: (F.col("k") + 1.5).cast("string"),
+        "7.2",
+        BOTH,
+        "as text",
+    ),
+    "decimal in texts": (lambda F: F.col("k").isin("5.7"), False, BOTH, "as text"),
+    "double in texts": (lambda F: F.round("d").isin("3"), False, BOTH, "as text"),
+    "ceil as text": (
+        lambda F: only(F, "duckdb").ceil("d").cast("string"),
+        "3",
+        ("duckdb",),
+        "as text",
+    ),
+    "floor in concat": (
+        lambda F: only(F, "duckdb").concat(F.floor("id"), F.lit("%")),
+        "1%",
+        ("duckdb",),
+        "as text",
+    ),
+    "signum as text": (lambda F: F.signum("d").cast("string"), "1.0", BOTH, "as text"),
+    "boolean in concat_ws": (
+        lambda F: only(F, "postgres").concat_ws("-", F.col("id") == 1, F.lit("%")),
+        "true-%",
+        ("postgres",),
+        "`t` instead of `true`",
+    ),
+    "timestamp as text": (
+        lambda F: F.lit("2024-01-05 01:02:03").cast("timestamp").cast("string"),
+        "2024-01-05 01:02:03",
         BOTH,
         "as text",
     ),
@@ -655,6 +712,18 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "division by 0",
     ),
+    "remainder of ceil and 0": (
+        lambda F: only(F, "duckdb").ceil("d") % ZERO(F),
+        None,
+        ("duckdb",),
+        "division by 0",
+    ),
+    "remainder of a decimal or double and 0": (
+        lambda F: only(F, "duckdb").greatest("k", "d") % ZERO(F),
+        None,
+        ("duckdb",),
+        "division by 0",
+    ),
     "remainder of 0 in SQL": (
         lambda F: only(F, "duckdb").expr("d % (id - 1)"),
         None,
@@ -735,6 +804,23 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         "5.7",
     ),
     "decimal as text": (lambda F: F.col("k").cast("string"), "5.70"),
+    "decimal and int as text": (lambda F: (F.col("k") + 1).cast("string"), "6.70"),
+    "boolean as text": (lambda F: (F.col("id") == 1).cast("string"), "true"),
+    "boolean in concat": (
+        lambda F: F.concat(F.coalesce(F.col("id") == 1, F.lit(False)), F.lit("%")),
+        "true%",
+    ),
+    "boolean in concat_ws on DuckDB": (
+        lambda F: only(F, "duckdb").concat_ws("-", F.col("id") == 1, F.lit("%")),
+        "true-%",
+    ),
+    "ints in array_join": (
+        lambda F: only(F, "postgres").array_join(F.array("id", "id"), ","),
+        "1,1",
+    ),
+    "int in texts": (lambda F: F.col("id").isin("1", "3"), True),
+    "int as bigint in SQL": (lambda F: F.expr("CAST(id AS BIGINT)"), 1),
+    "length as int in SQL": (lambda F: F.expr("CAST(length(s) AS INT)"), 3),
     "text as double": (lambda F: F.col("s").cast("double"), 2.7),
     "text as decimal(10, 2)": (
         lambda F: F.col("s").cast("decimal(10, 2)").cast("string"),
@@ -759,7 +845,9 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "text of an int as int": (lambda F: F.col("id").cast("string").cast("int"), 1),
     "floor as int": (lambda F: F.floor("d").cast("int"), 2),
     "ceil as int": (lambda F: F.ceil("d").cast("int"), 3),
+    "floor as decimal": (lambda F: F.floor("d").cast("decimal(10, 2)").cast("string"), "2.00"),
     "round as int": (lambda F: F.round("d").cast("int"), 3),
+    "signum as int": (lambda F: F.signum("d").cast("int"), 1),
     "round": (lambda F: F.round("d", 1).cast("double"), 2.7),
     "constant as date": (
         lambda F: F.lit("2024-01-05").cast("date"),
@@ -852,6 +940,12 @@ CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
         lambda F: F.regexp_extract_all(F.lit("a"), F.lit("(a)(b)?"), 2)[0] == "b",
         False,
         (),
+    ),
+    "ints in array_join": (lambda F: F.array_join("a", ",") == "30,10,20", True, ()),
+    "doubles in array_join": (
+        lambda F: F.array_join(F.array(F.col("d") * 1e7), ",") == "2.7E7",
+        True,
+        BOTH,
     ),
     "position above 0": (lambda F: F.array_position("e", 5) > 0, False, ()),
     "position of 0": (lambda F: F.array_position("e", 5) == 0, False, BOTH),
@@ -1115,6 +1209,29 @@ def test_collect_list_of_no_rows(session):
     F = Functions(session)
     df = session.createDataFrame([(1,)], "id int").where(F.col("id") > 1)
     check_query(session, df.agg(F.collect_list(F.lit(1)).alias("r")), [([],)], BOTH)
+
+
+@pytest.mark.parametrize(
+    "value, expected, engines",
+    [
+        ("substring(s, -5, 3)", "2", DUCKDB_BEFORE_2),
+        ("substring(s, id - 6, 3)", "2", DUCKDB_BEFORE_2),
+        ("substring(s, -5, 5)", "2.7", ()),
+        ("substring(s, -5)", "2.7", ()),
+        ("substring(s, 2, 1)", ".", ()),
+    ],
+)
+def test_substring_that_starts_before_the_text(session, value, expected, engines):
+    if isinstance(session, PostgresSession):
+        pytest.skip("Every start below 1 is different on Postgres")
+    df = session.createDataFrame([(1, "2.7")], "id int, s string")
+    if isinstance(session, DuckDBSession):
+        # Before 2.0, DuckDB is only wrong for the columns of a table.
+        session._execute("CREATE TABLE texts AS SELECT 1 AS id, '2.7' AS s")
+        df = session.table("texts")
+    check_query(
+        session, df.select(Functions(session).expr(value).alias("r")), [(expected,)], engines
+    )
 
 
 def test_rows_in_subquery(session):
