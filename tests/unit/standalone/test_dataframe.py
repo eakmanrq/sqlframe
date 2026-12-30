@@ -965,6 +965,34 @@ def test_order_by_adds_an_original_column_to_the_ctes(standalone_session: Standa
     assert _cte_texts(filtered) == ctes
 
 
+def test_order_by_adds_an_original_column_to_distinct_rows(standalone_session: StandaloneSession):
+    source = _id_value_dataframe(standalone_session)
+    distinct = source.select("id", F.col("id").alias("value")).distinct()
+    limited = distinct.orderBy(F.col("id").desc()).limit(5)
+
+    for df, limit in (
+        (distinct, ""),
+        (distinct.where("id > 0"), ""),
+        (limited, " ORDER BY id DESC LIMIT 5"),
+    ):
+        ordered = df.orderBy(source.value)
+
+        # A limit is for the distinct rows, so it has to come after the filter
+        source_name, rows, numbers, name = (cte.alias for cte in ordered.expression.ctes[-4:])
+        assert _cte_texts(ordered)[-3:] == [
+            f"{rows} AS (SELECT id, value, {source_name}.__hidden__ AS __hidden__ FROM {source_name})",
+            f"{numbers} AS (SELECT {rows}.id, {rows}.value, {rows}.__hidden__, ROW_NUMBER() OVER"
+            f" (PARTITION BY {rows}.id, {rows}.value ORDER BY {rows}.id, {rows}.value) AS __row_number__"
+            f" FROM {rows})",
+            f"{name} AS (SELECT {numbers}.id, {numbers}.value, {numbers}.__hidden__ FROM {numbers}"
+            f" WHERE {numbers}.__row_number__ = 1{limit})",
+        ]
+        assert _order_text(ordered) == f"ORDER BY {name}.__hidden__"
+        assert ordered.columns == ["id", "value"]
+        # The optimized SQL shows the names of the CTEs, so they can't be random
+        assert ordered.sql() == df.orderBy(source.value).sql()
+
+
 @pytest.mark.parametrize(
     "function",
     [
@@ -982,10 +1010,18 @@ def test_order_by_repeats_no_function(standalone_session: StandaloneSession, fun
     source = standalone_session.createDataFrame([(1, 2)], "id int, value int")
     computed = source.select("id", F.expr(function).alias("value"))
     replaced = computed.select("id", F.struct("value").alias("value"))
+    renamed = computed.select("value", F.col("value").alias("other"))
     name = function.split("(")[0]
     cases = [
+        (computed.distinct(), source.value),
+        (computed.distinct().where("id > 0"), source.value),
+        (computed.where("id > 0").distinct(), source.value),
+        (computed.withColumnRenamed("value", "other").distinct(), source.value),
+        (replaced.distinct(), computed.value),
         (replaced.where("id > 0"), computed.value),
         (replaced.where("id > 0").withColumn("id", F.lit(1)), computed.value),
+        (renamed.distinct(), source.id),
+        (renamed.distinct().where("other > 0").orderBy(source.id), computed.id),
         (computed, F.abs("value")),
         (computed, F.abs(computed.value)),
         (computed.where("id > 0"), F.abs("value")),
@@ -1001,6 +1037,7 @@ def test_order_by_repeats_no_function(standalone_session: StandaloneSession, fun
         for sql in (ordered.sql().upper(), ordered.sql(optimize=False).upper()):
             # An engine can return another value for each time that the SQL calls the function
             assert sql.count(f"{name}(") == 1
+            assert "DISTINCT" not in sql
 
 
 def test_order_by_sorts_spark_unions_by_name(standalone_session: StandaloneSession):
@@ -1009,12 +1046,17 @@ def test_order_by_sorts_spark_unions_by_name(standalone_session: StandaloneSessi
     unioned = distinct.union(distinct)
 
     # Spark 4.3 rejects `SELECT u.id AS id FROM u ORDER BY u.id` when both union branches read a CTE
+    hidden = source.select("id").where("id > 0").orderBy(source.b)
+    hidden_union = hidden.union(hidden)
     for ordered in (
         unioned.orderBy("id").orderBy("id"),
         unioned.orderBy("id").orderBy(F.col("id").desc()),
         unioned.orderBy(F.abs("id")),
         unioned.orderBy("id").orderBy(F.abs("id").desc()),
         unioned.orderBy("id").orderBy("id").limit(1),
+        hidden_union.orderBy("id"),
+        hidden_union.orderBy(F.abs("id")),
+        hidden_union.orderBy(F.col("id").desc()),
     ):
         query = sqlglot.parse_one(ordered.sql(), read="spark").assert_is(exp.Select)
         order_columns = list(query.args["order"].find_all(exp.Column))
@@ -1037,10 +1079,15 @@ def test_order_by_sorts_spark_unions_by_name(standalone_session: StandaloneSessi
 
 def test_order_by_keeps_the_optimized_sql_of_other_steps(standalone_session: StandaloneSession):
     source = _id_value_dataframe(standalone_session)
+
     computed = source.withColumn("other", F.upper("id")).where("value > 0")
     filtered_ctes = 2 if _sqlglot_version() < (30, 36) else 1
 
     for df, column, cte_count in (
+        # The numbers of the rows need a query, and the function another one if they read its result
+        (source.select("id").distinct(), source.value, 1),
+        (source.select(F.upper("id").alias("id")).distinct(), source.value, 2),
+        (computed.select("id").distinct(), source.value, 1),
         # The sort reads the result again
         (computed, F.abs("other"), 1),
         (
@@ -1077,19 +1124,32 @@ def test_order_by_keeps_sql_that_sorts_distinct_rows(
     dialect: str, finds_table: bool, finds_expression: bool
 ):
     session = StandaloneSession.builder.config("sqlframe.output.dialect", dialect).getOrCreate()
-    df = _id_value_dataframe(session).distinct()
+    source = _id_value_dataframe(session)
+    df = source.distinct()
 
     for column, is_kept in (
         ("value", True),
         (F.col("value").desc(), True),
         (df.value, finds_table),
+        (source.value, finds_table),
         (F.col("value") + 1, finds_expression),
-        (df.value + 1, finds_table and finds_expression),
+        (source.value + 1, finds_table and finds_expression),
     ):
         ordered = df.orderBy(column)
 
         assert bool(ordered.expression.args.get("distinct")) == is_kept
         assert (_cte_texts(ordered) == _cte_texts(df)) == is_kept
+
+
+def test_order_by_keeps_the_name_of_a_column_that_distinct_rows_have_twice():
+    session = StandaloneSession.builder.config("sqlframe.output.dialect", "duckdb").getOrCreate()
+    source = _id_value_dataframe(session).select("id", F.col("id").alias("value"))
+    df = source.distinct()
+
+    ordered = df.orderBy(source.value)
+
+    assert _order_text(ordered) == f"ORDER BY {df.expression.args['from_'].this.name}.value"
+    assert _cte_texts(ordered) == _cte_texts(df)
 
 
 def test_order_by_finds_an_original_column_of_an_unknown_source(
@@ -1124,9 +1184,12 @@ def test_order_by_rejects_an_original_column_that_is_gone(standalone_session: St
     source.createOrReplaceTempView("rejects_a_column")
     replaced = source.select("id", (source.value * 2).alias("value"))
     other = source.select("id", (source.value * 3).alias("value"))
+    twice = source.join(other, source.id == other.id).select(source.id, other.id)
     queries = (
         "SELECT id, COUNT(value) AS value FROM rejects_a_column GROUP BY id",
         "SELECT COUNT(id) AS id, MAX(value) AS value FROM rejects_a_column",
+        # Engines disagree about which `value` this sorts by, so another query can't do the same
+        "SELECT DISTINCT id, -value AS value FROM rejects_a_column ORDER BY -value LIMIT 5",
     )
 
     for df, column in (
@@ -1138,6 +1201,8 @@ def test_order_by_rejects_an_original_column_that_is_gone(standalone_session: St
         (source.join(replaced, "id", "left_semi"), replaced.value),
         (replaced, other.value),
         (replaced.where("id > 0"), other.value),
+        # Another query can't read a column if a second one has its name
+        (twice.distinct().limit(5), source.value),
         *((standalone_session.sql(query).where("id > 0"), source.value) for query in queries),
     ):
         for key in (column, column.desc(), F.abs(column), [column]):
@@ -1145,30 +1210,6 @@ def test_order_by_rejects_an_original_column_that_is_gone(standalone_session: St
                 UnsupportedOperationError, match="Cannot sort by `value` of another"
             ):
                 df.orderBy(key)
-
-
-def test_order_by_rejects_a_column_that_distinct_rows_left_out(
-    standalone_session: StandaloneSession,
-):
-    source = _id_value_dataframe(standalone_session)
-    replaced = source.select("id", (source.value * 2).alias("value"))
-
-    for df, column in (
-        (replaced.distinct(), source.value),
-        (replaced.distinct().where("id > 0"), source.value),
-        (replaced.where("id > 0").distinct(), source.value),
-        (source.select("id").distinct(), source.value),
-        (source.select("id").distinct(), F.col("value")),
-    ):
-        for keys in (
-            [F.abs(column)],
-            [column.alias("value")],
-            [[column]],
-            [[F.abs(column).desc()]],
-            [F.lit(1).alias("value").desc(), column],
-        ):
-            with pytest.raises(UnsupportedOperationError, match="Cannot sort"):
-                df.orderBy(*keys)
 
 
 def test_order_by_keeps_sql_if_only_the_case_of_a_name_changed():
