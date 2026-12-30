@@ -172,8 +172,6 @@ def _get_struct_difference(
     node: exp.Expr, condition: t.Optional[exp.Expr], is_duckdb: bool
 ) -> t.Optional[str]:
     """Get the reason if structs, or rows such as `(a, b)`, aren't compared as in Spark."""
-    if _sorts(node, TYPE.STRUCT) and (is_duckdb or not isinstance(node, COMPARES_VALUES)):
-        return "structs are in another order if a field is NULL"
     values = _get_compared_values(node)
     if is_duckdb:
         fields = {
@@ -181,9 +179,12 @@ def _get_struct_difference(
             for value in values
             if value.type and not isinstance(value, (exp.Null, exp.Tuple))
         }
-        return "structs are compared by the names of their fields" if len(fields) > 1 else None
+        if len(fields) > 1:
+            return "structs are compared by the names of their fields"
+    if _sorts(node, TYPE.STRUCT) and (is_duckdb or not isinstance(node, COMPARES_VALUES)):
+        return "structs are in another order if a field is NULL"
 
-    if not any(map(_is_struct, values)) or isinstance(node, exp.NullSafeEQ):
+    if is_duckdb or not any(map(_is_struct, values)) or isinstance(node, exp.NullSafeEQ):
         return None
     if isinstance(node, exp.In) and node.args.get("query"):
         return None  # Spark returns NULL for these too.

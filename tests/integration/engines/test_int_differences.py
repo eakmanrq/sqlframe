@@ -341,6 +341,12 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "in another order",
     ),
+    "order of structs with other fields": (
+        lambda F: only(F, "duckdb").struct("n") < F.struct("id"),
+        True,
+        ("duckdb",),
+        "the names of their fields",
+    ),
     "greatest struct": (
         lambda F: (
             only(F, "duckdb")
