@@ -661,6 +661,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                         elif (
                                             col_part.name in view_columns[vname]
                                             and not (
+                                                not fields
+                                                and (vname, col_part.name) in cur_schema_tables
+                                                and not (
+                                                    isinstance(cur.parent, exp.Dot)
+                                                    and cur.arg_key == "this"
+                                                )
+                                            )
+                                            and not (
                                                 fields
                                                 and _is_physical_table_column(
                                                     cur_schema_tables,

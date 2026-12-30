@@ -342,6 +342,8 @@ def mark_spark_pivots(expression: exp.Expr) -> None:
                 if not aggregation.alias:
                     if name := _count_name(aggregation):
                         aggregation.set("spark_count_name", name)
+                    elif agg_name := _simple_agg_name(aggregation):
+                        aggregation.meta["spark_agg_name"] = agg_name
         for column in pivot.args.get("columns") or []:
             # Spark's name for COUNT(*)
             column.set("this", column.name.replace("_count(*)", "_count(1)"))
@@ -452,13 +454,12 @@ def _pivot_value_prefixes(pivot: exp.Pivot) -> t.Optional[t.List[str]]:
     return prefixes
 
 
-def _unknown_sibling_suffix(aggregation: exp.Expr) -> t.Optional[str]:
-    if aggregation.alias:
-        return aggregation.alias
+def _simple_agg_name(aggregation: exp.Expr) -> t.Optional[str]:
     if (
         isinstance(aggregation, _SIMPLE_DUCKDB_AGG_COLUMN_TYPES)
         and isinstance(aggregation.this, exp.Column)
-        and not aggregation.this.table
+        and not aggregation.this.db
+        and not aggregation.this.catalog
         and not aggregation.expressions
         and isinstance(aggregation.this.this, exp.Identifier)
     ):
@@ -466,6 +467,14 @@ def _unknown_sibling_suffix(aggregation: exp.Expr) -> t.Optional[str]:
         if not aggregation.this.this.quoted or (col_name.islower() and col_name.isidentifier()):
             return f"{aggregation.key}({col_name})"
     return None
+
+
+def _unknown_sibling_suffix(aggregation: exp.Expr) -> t.Optional[str]:
+    if aggregation.alias:
+        return aggregation.alias
+    if saved := aggregation.meta.get("spark_agg_name"):
+        return saved
+    return _simple_agg_name(aggregation)
 
 
 def _count_if_name(count_if: exp.CountIf) -> str:
@@ -535,6 +544,7 @@ def _rewrite_conditional_agg_pivot(pivot: exp.Pivot) -> None:
 
 
 def _wrap_unresolved_pivot_with_typeof(
+    expression: exp.Expr,
     pivot: exp.Pivot,
     types: t.Optional[t.List[t.Optional[exp.DataType]]],
     rewritable_counts: t.List[t.Tuple[exp.Expr, exp.Expr, exp.Expr, t.Optional[str]]],
@@ -548,65 +558,88 @@ def _wrap_unresolved_pivot_with_typeof(
     if pivot not in pivots:
         return False
     prefixes = _pivot_value_prefixes(pivot)
-    if not prefixes:
+    if not prefixes or len(pivot.expressions) <= 1:
         return False
 
-    multi = len(pivot.expressions) > 1
-    unknown_suffixes: t.List[str] = []
-    if types and len(types) == len(pivot.expressions):
-        for aggregation, dt in zip(pivot.expressions, types):
-            if dt is None or dt.is_type(exp.DataType.Type.UNKNOWN):
-                suffix = _unknown_sibling_suffix(aggregation) if multi else ""
-                if suffix is None:
-                    return False
-                unknown_suffixes.append(suffix)
-    else:
-        for aggregation in pivot.expressions:
-            suffix = _unknown_sibling_suffix(aggregation) if multi else ""
-            if suffix is None:
+    counts_by_id = {
+        id(agg): (agg, node, count_expr, name) for agg, node, count_expr, name in rewritable_counts
+    }
+    has_types = bool(types and len(types) == len(pivot.expressions))
+    agg_specs: t.List[t.Tuple[exp.Expr, str, t.Optional[exp.Expr], bool]] = []
+    for i, aggregation in enumerate(pivot.expressions):
+        is_unknown = (
+            not has_types or types[i] is None or types[i].is_type(exp.DataType.Type.UNKNOWN)  # type: ignore[index]
+        )
+        if id(aggregation) in counts_by_id:
+            _, aggregate, _, name = counts_by_id[id(aggregation)]
+            suffix = aggregation.alias or name
+            if not suffix:
                 return False
-            unknown_suffixes.append(suffix)
+            fallback = _zero_fallback_for_count(aggregation, aggregate)
+            if fallback is None:
+                return False
+            agg_specs.append((aggregation, suffix, fallback, is_unknown))
+        else:
+            suffix = _unknown_sibling_suffix(aggregation)
+            if not suffix:
+                return False
+            agg_specs.append((aggregation, suffix, None, is_unknown))
 
-    if not unknown_suffixes:
+    if not any(is_unknown for _, _, _, is_unknown in agg_specs):
         return False
-
-    count_specs: t.List[t.Tuple[t.Optional[str], exp.Expr]] = []
-    for aggregation, aggregate, _, name in rewritable_counts:
-        suffix = (aggregation.alias or name) if multi else ""
-        if suffix is None:
-            return False
-        fallback = _zero_fallback_for_count(aggregation, aggregate)
-        if fallback is None:
-            return False
-        count_specs.append((suffix, fallback))
 
     if not rewrite:
         return True
 
-    for aggregation, aggregate, count_expr, name in rewritable_counts:
-        aggregate.replace(exp.alias_(count_expr, name, quoted=True) if name else count_expr)
+    taken = {ident.name for ident in expression.find_all(exp.Identifier)}
+    internal_aliases: t.List[str] = []
+    for i in range(len(agg_specs)):
+        alias_name = find_new_name(taken, f"_sqlframe_p{i}")
+        taken.add(alias_name)
+        internal_aliases.append(alias_name)
+
+    for (aggregation, _, _, _), internal_alias in zip(agg_specs, internal_aliases):
+        if id(aggregation) in counts_by_id:
+            _, aggregate, count_expr, _ = counts_by_id[id(aggregation)]
+            if aggregate is aggregation:
+                new_body: exp.Expr = count_expr
+            else:
+                aggregate.replace(count_expr)
+                new_body = aggregation.unalias()
+        else:
+            new_body = aggregation.unalias()
+        aggregation.replace(exp.alias_(new_body, internal_alias, quoted=True))
 
     first_prefix = prefixes[0]
     typeof_conds = [
-        _is_duckdb_pivot_first_type(f"{first_prefix}_{suffix}" if suffix else first_prefix)
-        for suffix in unknown_suffixes
+        _is_duckdb_pivot_first_type(f"{first_prefix}_{internal_alias}")
+        for (_, _, _, is_unknown), internal_alias in zip(agg_specs, internal_aliases)
+        if is_unknown
     ]
     pivot_first_cond = typeof_conds[0]
     for cond in typeof_conds[1:]:
         pivot_first_cond = exp.and_(pivot_first_cond, cond)
 
-    replacements: t.List[exp.Expr] = []
+    internal_cols = [
+        exp.column(f"{prefix}_{internal_alias}", quoted=True)
+        for prefix in prefixes
+        for internal_alias in internal_aliases
+    ]
+    projections: t.List[exp.Expr] = [exp.Star(except_=internal_cols)]
     for prefix in prefixes:
-        for suffix, fallback in count_specs:
-            col_name = f"{prefix}_{suffix}" if suffix else prefix
-            col = exp.column(col_name, quoted=True)
-            replaced_expr = (
-                exp.case()
-                .when(col.is_(exp.null()).not_(), col.copy())
-                .when(pivot_first_cond.copy(), exp.null())
-                .else_(fallback.copy())
-            )
-            replacements.append(exp.alias_(replaced_expr, exp.to_identifier(col_name, quoted=True)))
+        for (_, public_suffix, fallback, _), internal_alias in zip(agg_specs, internal_aliases):
+            internal_col = exp.column(f"{prefix}_{internal_alias}", quoted=True)
+            public_id = exp.to_identifier(f"{prefix}_{public_suffix}", quoted=True)
+            if fallback is not None:
+                expr: exp.Expr = (
+                    exp.case()
+                    .when(internal_col.is_(exp.null()).not_(), internal_col.copy())
+                    .when(pivot_first_cond.copy(), exp.null())
+                    .else_(fallback.copy())
+                )
+            else:
+                expr = internal_col
+            projections.append(exp.alias_(expr, public_id))
 
     idx = pivots.index(pivot)
     before_pivots = pivots[: idx + 1]
@@ -623,7 +656,7 @@ def _wrap_unresolved_pivot_with_typeof(
 
     inner_parent = parent.copy()
     inner_parent.set("pivots", before_pivots)
-    wrapper_select = exp.select(exp.Star(replace=replacements)).from_(inner_parent)
+    wrapper_select = exp.select(*projections).from_(inner_parent)
     wrapper = exp.Subquery(this=wrapper_select, alias=outer_alias, pivots=after_pivots or None)
     parent.replace(wrapper)
     return True
@@ -693,14 +726,16 @@ def use_spark_nulls_in_pivots(
                 elif not is_null:
                     pivot.set("has_other_values", True)
             if rewritable_counts and not _wrap_unresolved_pivot_with_typeof(
-                pivot, types, rewritable_counts, rewrite=rewrite
+                expression, pivot, types, rewritable_counts, rewrite=rewrite
             ):
                 pivot.set("has_other_values", True)
                 if rewrite:
                     raise UnsupportedOperationError(
                         "Cannot determine Spark PIVOT missing-group COUNT semantics for unresolved "
-                        "sibling aggregate types. Alias the sibling aggregate expressions or "
-                        "register the source table schema in the catalog."
+                        "sibling aggregate types. Alias the sibling aggregate expression, or "
+                        "register the source table schema in the catalog when SQLGlot can infer "
+                        "the aggregate type (schema registration alone cannot resolve opaque "
+                        "functions or macros)."
                     )
             elif not all_counts_rewritable:
                 pivot.set("has_other_values", True)
@@ -1014,6 +1049,7 @@ def has_unclear_names(expression: exp.Expr, schema: Schema) -> bool:
         or any(True for _ in find_local_struct_shadowing_outer(expression, schema))
         or any(True for _ in find_columns_of_unclear_tables(expression, schema))
         or any(True for _ in find_whole_row_columns(expression, schema))
+        or any(True for _ in find_ambiguous_select_aliases(expression, schema))
     )
 
 
@@ -1111,12 +1147,15 @@ def _is_lambda_parameter(column: exp.Column) -> bool:
     return False
 
 
-def find_whole_row_columns(expression: exp.Expr, schema: Schema) -> t.Iterator[exp.Column]:
+def find_whole_row_columns(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Column, t.List[exp.Table]]]:
     """
-    Find bare columns matching a local table name that is not a known local column.
+    Find bare or schema-qualified columns matching a local table as a whole-row reference.
 
-    In DuckDB, `MAX(s)` over `FROM d.s` reads the whole row of `d.s` as a struct, whereas SQLGlot
-    would rebind bare `s` to an outer scalar column `d.s` or raise an unresolved-column error.
+    In DuckDB, `MAX(s)` over `FROM d.s` and `MAX(b.a)` over unaliased `FROM b.a` read the whole
+    row as a struct, whereas SQLGlot would rebind them to an outer scalar column or raise an
+    unresolved-column error.
     """
     from sqlglot.optimizer.scope import traverse_scope
 
@@ -1134,6 +1173,15 @@ def find_whole_row_columns(expression: exp.Expr, schema: Schema) -> t.Iterator[e
             for col in _source_columns(scope, tname, schema)
             if col != "*"
         }
+        own_schema_tables: t.Dict[t.Tuple[str, ...], t.List[exp.Table]] = {}
+        for table in scope.tables:
+            if not table.alias and table.db:
+                key = (
+                    (table.catalog, table.db, table.name)
+                    if table.catalog
+                    else (table.db, table.name)
+                )
+                own_schema_tables.setdefault(key, []).append(table)
         select_aliases = (
             set(scope.expression.named_selects)
             if isinstance(scope.expression, exp.Select)
@@ -1141,22 +1189,103 @@ def find_whole_row_columns(expression: exp.Expr, schema: Schema) -> t.Iterator[e
         )
         for column in columns:
             if (
-                column.table
-                or column.db
-                or column.catalog
-                or not isinstance(column.this, exp.Identifier)
+                not isinstance(column.this, exp.Identifier)
                 or column.find_ancestor(exp.Pivot)
                 or _is_lambda_parameter(column)
                 or (isinstance(column.parent, exp.Dot) and column.arg_key == "this")
             ):
                 continue
-            name = column.name
-            if name not in own_table_set or name in own_cols:
-                continue
-            if name in select_aliases and column.find_ancestor(
-                exp.Order, exp.Group, exp.Having, exp.Qualify
+            if not column.table and not column.db and not column.catalog:
+                name = column.name
+                if name not in own_table_set or name in own_cols:
+                    continue
+                if name in select_aliases and column.find_ancestor(
+                    exp.Order, exp.Group, exp.Having, exp.Qualify
+                ):
+                    continue
+                yield column, []
+            elif own_schema_tables:
+                parts = [part.name for part in column.parts if isinstance(part, exp.Identifier)]
+                if len(parts) != len(column.parts) or len(parts) < 2:
+                    continue
+                matched = own_schema_tables.get(tuple(parts))
+                if matched and not any(
+                    ref_name == parts[0] and ref_table not in matched
+                    for ref_name, ref_table in scope.references
+                ):
+                    yield column, matched
+
+
+def find_ambiguous_select_aliases(expression: exp.Expr, schema: Schema) -> t.Iterator[exp.Column]:
+    """
+    Find unqualified columns matching a non-trivial SELECT alias in the same SELECT when a local
+    source has unknown columns (or on older SQLGlot, a known column with that name).
+
+    In DuckDB, input columns take precedence over SELECT aliases in SELECT/WHERE/GROUP BY/HAVING,
+    whereas SQLGlot < 30.33 expands the alias unconditionally and SQLGlot >= 30.33 raises
+    OptimizeError when source schemas are missing.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    older_sqlglot = sqlglot_version() < (30, 33)
+    for scope in traverse_scope(expression):
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        select = scope.expression
+        if not isinstance(select, exp.Select) or not scope.sources:
+            continue
+        alias_projections: t.Dict[str, t.List[exp.Expr]] = {}
+        for proj in select.selects:
+            if isinstance(proj, exp.Alias) and proj.alias:
+                if (
+                    isinstance(proj.this, exp.Column)
+                    and not proj.this.table
+                    and not proj.this.db
+                    and not proj.this.catalog
+                    and proj.this.name.lower() == proj.alias.lower()
+                ):
+                    continue
+                alias_projections.setdefault(proj.alias.lower(), []).append(proj)
+        if not alias_projections:
+            continue
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        has_unknown_source = len(own_tables) != len(set(own_tables)) or not own_tables
+        own_cols: t.Set[str] = set()
+        if not has_unknown_source:
+            for tname in own_tables:
+                cols = _source_columns(scope, tname, schema)
+                if not cols or "*" in cols:
+                    has_unknown_source = True
+                own_cols.update(c.lower() for c in cols if c != "*")
+        for column in columns:
+            if (
+                column.parent_select is not select
+                or column.table
+                or column.db
+                or column.catalog
+                or not isinstance(column.this, exp.Identifier)
+                or column.find_ancestor(exp.Pivot, exp.Order)
+                or _is_lambda_parameter(column)
+                or (isinstance(column.parent, exp.Dot) and column.arg_key == "this")
             ):
                 continue
+            lname = column.name.lower()
+            projs = alias_projections.get(lname)
+            if not projs:
+                continue
+            if not (has_unknown_source or (older_sqlglot and lname in own_cols)):
+                continue
+            if len(projs) == 1:
+                in_own_def = False
+                parent = column.parent
+                while parent is not None and parent is not select:
+                    if parent is projs[0]:
+                        in_own_def = True
+                        break
+                    parent = parent.parent
+                if in_own_def:
+                    continue
             yield column
 
 
@@ -1458,7 +1587,13 @@ def hide_columns_of_outer_tables(
         if hide_shadowed_outer
         else {}
     )
-    for column in find_whole_row_columns(expression, schema):
+    for column, full_tables in find_whole_row_columns(expression, schema):
+        parts = [part for part in column.parts if isinstance(part, exp.Identifier)]
+        if parts:
+            for table in full_tables:
+                table.meta["keep_full_name"] = True
+            verbatim.setdefault(id(column), (column, parts))
+    for column in find_ambiguous_select_aliases(expression, schema):
         verbatim.setdefault(id(column), (column, [t.cast(exp.Identifier, column.this)]))
 
     hidden_ids: t.Set[int] = set()

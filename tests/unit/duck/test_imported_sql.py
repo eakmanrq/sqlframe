@@ -13,6 +13,7 @@ from sqlglot import exp, parse_one
 from sqlglot.errors import OptimizeError
 
 from sqlframe.base.exceptions import UnsupportedOperationError
+from sqlframe.base.types import Row
 from sqlframe.duckdb import DuckDBSession
 
 SQLGLOT_VERSION = Version(sqlglot.__version__)  # type: ignore
@@ -2916,3 +2917,332 @@ def test_physical_inner_table_struct_column_does_not_force_outer_view_alias(duck
             # raising a binder error instead of silently returning a spurious [(None,)] row.
             with pytest.raises(duckdb.BinderException):
                 conn.execute(sql)
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("where_clause", ["WHERE a_n = 0", ""])
+@pytest.mark.parametrize(
+    "setup_select, expected_filt, expected_nofilt",
+    [
+        ("SELECT 'red' AS x, 9 AS y, 51 AS a_m", [(0, 1, "red")], [(0, 1, "red")]),
+        ("SELECT 42 AS x, 9 AS y, 'outer' AS a_m", [], [(None, 1, 42)]),
+    ],
+)
+def test_pivot_typeof_avoids_grouping_column_collision(
+    duckdb_output_session, registered, where_clause, setup_select, expected_filt, expected_nofilt
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(f"CREATE TABLE physical8 AS {setup_select}")
+    if registered:
+        session.catalog.add_table("physical8", session.catalog.get_columns("physical8"))
+    expected = expected_filt if where_clause else expected_nofilt
+    query = (
+        "SELECT a_n, b_n, b_m FROM physical8 "
+        f"PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b)) {where_clause}"
+    )
+
+    df = session.sql(query, qualify=False)
+    rows = [tuple(r) for r in df.collect()]
+    assert rows == expected
+    if rows:
+        assert df.collect()[0].__fields__ == ["a_n", "b_n", "b_m"]
+
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if registered or SQLGLOT_VERSION < Version("30.24"):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        result = conn.execute(sql)
+        assert result.fetchall() == expected
+        assert [column[0] for column in result.description] == ["a_n", "b_n", "b_m"]
+
+    if SQLGLOT_VERSION < Version("30.24") and not registered:
+        df_q = session.sql(query, qualify=True)
+        assert [tuple(r) for r in df_q.collect()] == expected
+        res_raw = conn.execute(df_q.sql(dialect="duckdb", optimize=False))
+        assert res_raw.fetchall() == expected
+        assert [column[0] for column in res_raw.description] == ["a_n", "b_n", "b_m"]
+
+
+def test_pivot_typeof_late_binding_and_count_column_collision_no_eval(duckdb_output_session):
+    session = duckdb_output_session
+    conn = session._conn
+
+    # Render before late_tbl exists; execute against colliding a_m (both type directions) and a_n
+    q_am = (
+        "SELECT a_n, b_n, b_m FROM late_tbl "
+        "PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b)) WHERE a_n = 0"
+    )
+    df_am = session.sql(q_am, qualify=False)
+    rendered_am = [df_am.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24"):
+        rendered_am.extend([df_am.sql(), df_am.sql(dialect="duckdb", optimize=True)])
+
+    q_star = "SELECT * FROM late_tbl PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b))"
+    df_star = session.sql(q_star, qualify=False)
+    rendered_star = [df_star.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24"):
+        rendered_star.extend([df_star.sql(), df_star.sql(dialect="duckdb", optimize=True)])
+
+    conn.execute("CREATE OR REPLACE TABLE late_tbl AS SELECT 'red' AS x, 9 AS y, 51 AS a_m")
+    for sql in rendered_am:
+        res = conn.execute(sql)
+        assert res.fetchall() == [(0, 1, "red")]
+        assert [c[0] for c in res.description] == ["a_n", "b_n", "b_m"]
+    for sql in rendered_star:
+        res = conn.execute(sql)
+        assert res.fetchall() == [(51, 0, None, 1, "red")]
+        assert [c[0] for c in res.description] == ["a_m", "a_n", "a_m_1", "b_n", "b_m"]
+
+    conn.execute("CREATE OR REPLACE TABLE late_tbl AS SELECT 42 AS x, 9 AS y, 'outer' AS a_m")
+    for sql in rendered_am:
+        res = conn.execute(sql)
+        assert res.fetchall() == []
+        assert [c[0] for c in res.description] == ["a_n", "b_n", "b_m"]
+
+    # Grouping key colliding with count output column a_n
+    for create_sql, expected_star in (
+        ("SELECT 'red' AS x, 9 AS y, 51 AS a_n", [(51, 0, None, 1, "red")]),
+        ("SELECT 42 AS x, 9 AS y, 51 AS a_n", [(51, None, None, 1, 42)]),
+    ):
+        conn.execute(f"CREATE OR REPLACE TABLE late_tbl AS {create_sql}")
+        for sql in rendered_star:
+            res = conn.execute(sql)
+            assert res.fetchall() == expected_star
+            assert [c[0] for c in res.description] == ["a_n", "a_n_1", "a_m", "b_n", "b_m"]
+
+    # Colliding a_m with NEXTVAL still never evaluates during rendering
+    conn.execute("CREATE SEQUENCE sq_col START 1")
+    df_seq = session.sql(
+        "WITH src AS (SELECT NEXTVAL('sq_col') AS x, 9 AS y, 'outer' AS a_m) "
+        "SELECT a_n, b_n, b_m FROM src PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b))",
+        qualify=False,
+    )
+    for _ in range(2):
+        _ = df_seq.sql()
+        _ = df_seq.sql(dialect="spark", optimize=True)
+        _ = df_seq.sql(dialect="duckdb", optimize=False)
+        lv = conn.execute(
+            "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'sq_col'"
+        ).fetchone()[0]
+        assert lv is None
+    res = conn.execute(df_seq.sql())
+    assert res.fetchall() == [(None, 1, 1)]
+    lv = conn.execute(
+        "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'sq_col'"
+    ).fetchone()[0]
+    assert lv == 1
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "setup_select, expected",
+    [
+        ("SELECT 'red' AS x, 9 AS y", [(0, None, 1, "red")]),
+        ("SELECT 42 AS x, 9 AS y", [(None, None, 1, 42)]),
+    ],
+)
+def test_pivot_unaliased_simple_max_survives_qualification(
+    duckdb_output_session, qualify, setup_select, expected
+):
+    if qualify and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(f"CREATE TABLE physical8 AS {setup_select}")
+    query = "SELECT * FROM physical8 PIVOT (COUNT(x) AS n, MAX(x) FOR y IN (7 AS a, 9 AS b))"
+
+    df = session.sql(query, qualify=qualify)
+    expected_cols = ["a_n", "a_max(x)", "b_n", "b_max(x)"]
+
+    rows = df.collect()
+    assert rows == expected
+    assert rows[0].__fields__ == expected_cols
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24"):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        result = conn.execute(sql)
+        assert result.fetchall() == expected
+        assert [column[0] for column in result.description] == expected_cols
+    spark_sql = parse_one(df.sql(dialect="spark", optimize=False), read="spark")
+    assert spark_sql.find(exp.Count) is not None
+    assert spark_sql.find(exp.Max) is not None
+    assert "TYPEOF" not in spark_sql.sql("spark").upper()
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "query, expected_sql, expected_collect",
+    [
+        (
+            "SELECT (SELECT MAX(b.a) FROM b.a) AS x FROM b WHERE FALSE",
+            [],
+            [],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a) FROM b.a) AS x FROM b WHERE TRUE",
+            [({"a": 15, "x": 16},)],
+            [(Row(a=15, x=16),)],
+        ),
+        (
+            "SELECT (SELECT MAX(j) FROM b.a AS j) AS x FROM b WHERE FALSE",
+            [],
+            [],
+        ),
+        (
+            "SELECT (SELECT MAX(j) FROM b.a AS j) AS x FROM b WHERE TRUE",
+            [({"a": 15, "x": 16},)],
+            [(Row(a=15, x=16),)],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a.x) FROM b.a) AS x FROM b WHERE FALSE",
+            [],
+            [],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a.x) FROM b.a) AS x FROM b WHERE TRUE",
+            [(16,)],
+            [(16,)],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a) FROM b.a AS j) AS x FROM b WHERE TRUE",
+            [(7,)],
+            [(7,)],
+        ),
+        (
+            "SELECT (SELECT MAX(b.a) FROM b.a AS j) AS x FROM b WHERE FALSE",
+            [(None,)],
+            [(None,)],
+        ),
+    ],
+)
+def test_qualified_local_whole_row_not_captured_by_outer_view(
+    duckdb_output_session, qualify, query, expected_sql, expected_collect
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SCHEMA b")
+    conn.execute("CREATE TABLE b.a AS SELECT 15 AS a, 16 AS x")
+    session.sql("SELECT 7 AS a", dialect="duckdb").createOrReplaceTempView("b")
+
+    # Verify against native DuckDB with a matching temp view
+    conn.execute("CREATE TEMP VIEW b AS SELECT 7 AS a")
+    assert conn.execute(query).fetchall() == expected_sql
+    conn.execute("DROP VIEW b")
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+    rows = df.collect()
+    assert [tuple(r) for r in rows] == expected_collect
+    if rows:
+        assert rows[0].__fields__ == ["x"]
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_sql
+        assert [c[0] for c in res.description] == ["x"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+def test_qualified_local_whole_row_full_100264_join(duckdb_output_session, qualify):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SCHEMA b")
+    conn.execute("CREATE TABLE b.a AS SELECT 15 AS a, 16 AS x")
+    session.sql("SELECT 7 AS a", dialect="duckdb").createOrReplaceTempView("b")
+    session.sql("SELECT 10 AS a", dialect="duckdb").createOrReplaceTempView("s")
+    query = "SELECT (SELECT MAX(b.a) FROM b.a) AS x FROM b JOIN s ON s.a > 17"
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+    assert df.collect() == []
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        res = conn.execute(sql)
+        assert res.fetchall() == []
+        assert [c[0] for c in res.description] == ["x"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "where_clause, expected",
+    [
+        ("WHERE b <> 19", [(11, 9)]),
+        ("WHERE b = 9", [(11, 9)]),
+        ("WHERE b = 11", []),
+    ],
+)
+def test_select_alias_does_not_shadow_physical_input_column_71346(
+    duckdb_output_session, qualify, where_clause, expected
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE TABLE s AS SELECT 8 AS z, 9 AS b")
+    conn.execute("CREATE SCHEMA s")
+    conn.execute(
+        "CREATE TABLE s.s AS SELECT {'z': 10, 's': 11} AS x, 12 AS b, "
+        "{'a': {'a': 13, 's': 14}, 'z': 15} AS s"
+    )
+    query = f"SELECT (SELECT MAX(s.s.x.s) FROM s.s) AS b, b AS a FROM s {where_clause}"
+    assert conn.execute(query).fetchall() == expected
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+    rows = df.collect()
+    assert [tuple(r) for r in rows] == expected
+    if rows:
+        assert rows[0].__fields__ == ["b", "a"]
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        res = conn.execute(sql)
+        assert res.fetchall() == expected
+        assert [c[0] for c in res.description] == ["b", "a"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "query, expected, requires_unregistered_col",
+    [
+        ("SELECT 100 AS b, b AS a FROM (SELECT 9 AS b) AS s WHERE b = 9", [(100, 9)], False),
+        ("SELECT 100 AS b, b AS a FROM (SELECT 9 AS b) AS s WHERE b = 100", [], False),
+        (
+            "SELECT x + 1 AS b, b + 1 AS a FROM (SELECT 10 AS x) AS t WHERE b = 11",
+            [(11, 12)],
+            False,
+        ),
+        ("SELECT x + 1 AS b, b + 1 AS a FROM t WHERE b = 11", [(11, 12)], True),
+        ("SELECT b + 1 AS b, b AS a FROM s WHERE b = 9", [(10, 9)], True),
+    ],
+)
+def test_select_alias_vs_input_column_controls(
+    duckdb_output_session, qualify, query, expected, requires_unregistered_col
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE TABLE s AS SELECT 8 AS z, 9 AS b")
+    conn.execute("CREATE TABLE t AS SELECT 10 AS x")
+    assert conn.execute(query).fetchall() == expected
+
+    if qualify and requires_unregistered_col and SQLGLOT_VERSION >= Version("30.24"):
+        with pytest.raises(OptimizeError):
+            session.sql(query, dialect="duckdb", qualify=True)
+        return
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+    rows = df.collect()
+    assert [tuple(r) for r in rows] == expected
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        res = conn.execute(sql)
+        assert res.fetchall() == expected
+        assert [c[0] for c in res.description] == ["b", "a"]
