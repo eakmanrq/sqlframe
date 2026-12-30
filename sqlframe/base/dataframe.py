@@ -449,9 +449,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             node: exp.Expr,
             visible_ctes: t.Dict[str, exp.Identifier],
             qualifiers: t.Dict[str, t.Optional[exp.Identifier]],
+            known_columns: t.Dict[str, t.Set[str]],
         ) -> None:
             if isinstance(node, (exp.Query, exp.DDL)):
                 visible_ctes = visible_ctes.copy()
+                known_columns = known_columns.copy()
                 with_expression = node.args.get("with_")
                 if with_expression:
                     seen_hashes: t.Dict[str, exp.Identifier] = {}
@@ -459,7 +461,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     for cte in with_expression.expressions:
                         old_name = cte.alias_or_name
                         if not with_expression.args.get("recursive"):
-                            rename(cte.this, visible_ctes, qualifiers)
+                            rename(cte.this, visible_ctes, qualifiers, known_columns)
                         if views is None:
                             cte_hash = hash_cte(cte)
                         else:
@@ -481,8 +483,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                             cte.args["alias"].set("this", hashed_name.copy())
                             unique_ctes.append(cte)
                         visible_ctes[old_name] = hashed_name
+                        if isinstance(cte.this, exp.Query):
+                            known_columns[old_name] = set(
+                                cte.alias_column_names or cte.this.named_selects
+                            )
                         if with_expression.args.get("recursive"):
-                            rename(cte.this, visible_ctes, qualifiers)
+                            rename(cte.this, visible_ctes, qualifiers, known_columns)
                     with_expression.set("expressions", unique_ctes)
 
                 if isinstance(node, exp.Select):
@@ -517,7 +523,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                     hashed_name = None
                                 elif pivots and pivots[-1].alias == old_name:
                                     for pivot in pivots:
-                                        rename(pivot, visible_ctes, {old_name: hashed_name})
+                                        rename(
+                                            pivot,
+                                            visible_ctes,
+                                            {old_name: hashed_name},
+                                            known_columns,
+                                        )
                                     hashed_name = None
                                 elif is_view and not pivots:
                                     pending_views[old_name] = (table, hashed_name)
@@ -529,29 +540,111 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
                     if pending_views:
                         has_pivot = node.find(exp.Pivot) is not None
+                        schema_tables = {
+                            (table.db, table.name)
+                            for source in sources
+                            if source is not None
+                            and isinstance(table := source.this, exp.Table)
+                            and not table.alias
+                            and table.db
+                        }
                         needs_alias: t.Set[str] = set()
 
-                        def scan_retained_views(cur: exp.Expr, active: t.Set[str]) -> None:
-                            if not active or (isinstance(cur, exp.Select) and cur is not node):
+                        def _select_shadowed_names(select: exp.Select) -> t.Set[str]:
+                            shadowed: t.Set[str] = set()
+                            sub_with = select.args.get("with_")
+                            sub_known = known_columns.copy()
+                            if isinstance(sub_with, exp.With):
+                                for cte in sub_with.expressions:
+                                    cname = cte.alias_or_name
+                                    if isinstance(cte.this, exp.Query):
+                                        sub_known[cname] = set(
+                                            cte.alias_column_names or cte.this.named_selects
+                                        )
+                            sub_sources = [
+                                select.args.get("from_"),
+                                *(select.args.get("joins") or []),
+                            ]
+                            for src in sub_sources:
+                                if src is None:
+                                    continue
+                                tbl = src.this
+                                if isinstance(tbl, exp.Table):
+                                    shadowed.add(tbl.alias_or_name)
+                                    if tbl.alias_column_names:
+                                        shadowed.update(tbl.alias_column_names)
+                                    elif not tbl.db and not tbl.catalog and tbl.name in sub_known:
+                                        shadowed.update(sub_known[tbl.name])
+                                elif isinstance(tbl, exp.Subquery):
+                                    if tbl.alias:
+                                        shadowed.add(tbl.alias)
+                                    if tbl.alias_column_names:
+                                        shadowed.update(tbl.alias_column_names)
+                                    elif isinstance(tbl.this, exp.Query):
+                                        shadowed.update(tbl.this.named_selects)
+                            return shadowed
+
+                        def scan_retained_views(
+                            cur: exp.Expr,
+                            active: t.Set[str],
+                            in_subquery: bool = False,
+                            cur_schema_tables: t.Set[t.Tuple[str, str]] = schema_tables,
+                        ) -> None:
+                            if not active:
                                 return
+                            if isinstance(cur, exp.Select) and cur is not node:
+                                if (
+                                    isinstance(cur.parent, exp.Subquery)
+                                    and isinstance(cur.parent.parent, (exp.From, exp.Join))
+                                    and not isinstance(cur.parent.parent, exp.Lateral)
+                                ):
+                                    return
+                                active = active - _select_shadowed_names(cur)
+                                if not active:
+                                    return
+                                in_subquery = True
+                                cur_sources = [
+                                    cur.args.get("from_"),
+                                    *(cur.args.get("joins") or []),
+                                ]
+                                cur_schema_tables = cur_schema_tables | {
+                                    (t_.db, t_.name)
+                                    for s_ in cur_sources
+                                    if s_ is not None
+                                    and isinstance(t_ := s_.this, exp.Table)
+                                    and not t_.alias
+                                    and t_.db
+                                }
                             if isinstance(cur, exp.Column):
                                 if cur.table:
                                     view_part, col_part, *fields = cur.parts
                                     vname = view_part.name
                                     if vname in active:
                                         if col_part.is_star:
-                                            if has_pivot:
+                                            if has_pivot and not in_subquery:
                                                 needs_alias.add(vname)
                                         elif (
                                             col_part.name in view_columns[vname]
-                                            and fields
-                                            and not qualifiers.get(
-                                                col_part.name, pending_views[vname][1]
+                                            and (
+                                                in_subquery
+                                                or (
+                                                    fields
+                                                    and (vname, col_part.name)
+                                                    not in cur_schema_tables
+                                                    and not qualifiers.get(
+                                                        col_part.name, pending_views[vname][1]
+                                                    )
+                                                )
+                                            )
+                                            and not (
+                                                fields
+                                                and (vname, col_part.name) in cur_schema_tables
                                             )
                                         ):
                                             needs_alias.add(vname)
                                 elif (
-                                    isinstance(cur.this, exp.Identifier)
+                                    not in_subquery
+                                    and isinstance(cur.this, exp.Identifier)
                                     and cur.name in active
                                     and cur.name not in view_columns[cur.name]
                                     and not (
@@ -569,7 +662,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                     next_active = active - {p.name for p in cur.expressions}
                                 for item in child if isinstance(child, list) else [child]:
                                     if isinstance(item, exp.Expression):
-                                        scan_retained_views(item, next_active)
+                                        scan_retained_views(
+                                            item, next_active, in_subquery, cur_schema_tables
+                                        )
 
                         scan_retained_views(node, set(pending_views))
                         for vname in needs_alias:
@@ -582,7 +677,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     if key != "with_" and not (key == "this" and isinstance(node, exp.DDL)):
                         for item in child if isinstance(child, list) else [child]:
                             if isinstance(item, exp.Expression):
-                                rename(item, visible_ctes, qualifiers)
+                                rename(item, visible_ctes, qualifiers, known_columns)
                 return
 
             if isinstance(node, exp.Table) and not node.db and not node.catalog:
@@ -613,9 +708,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     node.set("table", hashed_name.copy())
 
             for child in node.iter_expressions():
-                rename(child, visible_ctes, qualifiers)
+                rename(child, visible_ctes, qualifiers, known_columns)
 
-        rename(expression, view_names, {})
+        rename(expression, view_names, {}, {k: set(v) for k, v in view_columns.items()})
 
         return expression
 
@@ -868,6 +963,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         if any(bracket_offsets):
             sql = f"{sql}\0{bracket_offsets!r}"
+        spark_pivots = tuple(
+            bool(pivot.args.get("spark_pivot")) for pivot in expression.find_all(exp.Pivot)
+        )
+        if any(spark_pivots):
+            sql = f"{sql}\0spark_pivots={spark_pivots!r}"
         value = sql.encode("utf-8")
         hash = f"t{zlib.crc32(value)}"[:9]
         return self.session._normalize_string(hash)
