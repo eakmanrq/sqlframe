@@ -1,5 +1,5 @@
 """
-Sorts by the results of functions and by constants, checked by the rows.
+Sorts by the results of functions, constants and replaced columns, checked by the rows.
 
 CI runs these with the oldest supported SQLGlot, too, whose optimizer has bugs that a sort must not run into.
 More engines and cases are in `test_engine_function_columns.py`.
@@ -92,16 +92,18 @@ def test_order_by_keeps_columns_that_swap_their_names():
 def test_order_by_original_column_behind_swapped_names():
     source = DuckDBSession().createDataFrame([(2, 10), (1, 20)], "a int, b int")
     first = source.select((source.b + 0).alias("id"), F.col("a").alias("b"), F.col("b").alias("a"))
-    # `first.a` is still there as `k`, and it has the same values as the new `a`
-    last = first.select("id", F.col("a").alias("k"), F.col("id").alias("a")).select("a")
+    # `first.a` is kept as `k` in `with_k`, and dropped in `without_k`; both have the same values as `a`
+    with_k = first.select("id", F.col("a").alias("k"), F.col("id").alias("a")).select("a")
+    without_k = first.select("id", F.col("id").alias("a")).select("a")
     both = first.select(F.col("a").alias("k"), F.col("b").alias("a")).select("a")
 
-    for column in ("a", last.a, first.a, F.abs(first.a), [first.a], first.a + 1, F.abs("a")):
-        assert_ordered_rows(last.orderBy(column), [(10,), (20,)])
-        assert_ordered_rows(last.orderBy(column).limit(1), [(10,)])
-    for column in (first.a.desc(), F.abs(first.a).desc()):
-        assert_ordered_rows(last.orderBy(column), [(20,), (10,)])
-        assert_ordered_rows(last.orderBy(column).limit(1), [(20,)])
+    for last in (with_k, without_k):
+        for column in ("a", last.a, first.a, F.abs(first.a), [first.a], first.a + 1, F.abs("a")):
+            assert_ordered_rows(last.orderBy(column), [(10,), (20,)])
+            assert_ordered_rows(last.orderBy(column).limit(1), [(10,)])
+        for column in (first.a.desc(), F.abs(first.a).desc()):
+            assert_ordered_rows(last.orderBy(column), [(20,), (10,)])
+            assert_ordered_rows(last.orderBy(column).limit(1), [(20,)])
     for column in (first.a, F.abs(first.a), [first.a]):
         assert_ordered_rows(both.orderBy(column), [(2,), (1,)])
         assert_ordered_rows(both.orderBy(column).limit(1), [(2,)])
@@ -139,6 +141,22 @@ def test_order_by_keeps_a_filter_after_a_join():
     joined = joined.join(other, right.id == other.id, "left").select(right.id, "n")
     assert_new_sorts(joined.where("n is null"), "id", [(1, None)])
     assert_new_sorts(joined.where("id > 1"), "id", [(2, 5), (3, 6)])
+
+    # Hidden left key on a filtered right join: excluded ID 1 must not reappear
+    left2 = session.createDataFrame([(1, 9), (2, 1)], "id int, a int")
+    right2 = session.createDataFrame([(1, 2), (2, 4), (4, 5)], "id int, a int")
+    filtered = (
+        left2.join(right2, left2.id == right2.id, "right")
+        .select(right2.id, right2.a)
+        .where("a > 2")
+    )
+    for column in (left2.a, F.abs(left2.a), [left2.a]):
+        ordered = filtered.orderBy(column)
+        assert_ordered_rows(ordered, [(4, 5), (2, 4)])
+        assert_ordered_rows(ordered.limit(1), [(4, 5)])
+        assert ordered.count() == 2
+    for column in (left2.a.desc(), F.abs(left2.a).desc()):
+        assert_ordered_rows(filtered.orderBy(column), [(2, 4), (4, 5)])
 
 
 def test_order_by_keeps_computed_values():
@@ -261,6 +279,18 @@ def test_order_by_after_a_filter_of_random_values(function):
             assert rows and all(value > 0.5 for _, value in rows)
 
 
+def test_order_by_original_function_results():
+    # The numbers of the first four calls have another order than the ones of the next calls
+    source, calls = get_source_and_calls([3, 1, 2, 0, 0, 2, 3, 1])
+    taken = source.select("id", F.expr("take(id)").alias("value"))
+    replaced = taken.select("id", F.floor(taken.value / 2).alias("value"))
+    by_value = [(3, 0), (1, 0), (2, 1), (0, 1)]
+
+    for df in (replaced.where("id >= 0"), replaced.limit(4)):
+        assert_called_once(df.orderBy(taken.value), calls, by_value)
+        assert_called_once(df.orderBy(taken.value).limit(1), calls, by_value[:1])
+
+
 @pytest.mark.parametrize("name", ["id", "value"])
 def test_order_by_function_of_function_results(name):
     source, calls = get_source_and_calls([3, 1, 2, 0, 0, 2, 3, 1])
@@ -315,9 +345,10 @@ def test_order_by_replaces_an_earlier_order():
                 assert_ordered_rows(ordered.orderBy(column).limit(1), expected[:1])
             for column in (F.col("a").desc(), F.abs("a").desc(), (F.col("a") * 1).desc()):
                 assert_ordered_rows(ordered.orderBy(column), expected[::-1])
-    for column in (source.a, F.abs(source.a), source.a * 1):
-        assert_ordered_rows(replaced.orderBy(F.abs("id")).orderBy(column), [(2, 3), (3, 1), (1, 2)])
-        assert_ordered_rows(replaced.orderBy(column).orderBy(["a"]), expected)
+    for df in (replaced, replaced.where("id > 0")):
+        for column in (source.a, F.abs(source.a), source.a * 1):
+            assert_ordered_rows(df.orderBy(F.abs("id")).orderBy(column), [(2, 3), (3, 1), (1, 2)])
+            assert_ordered_rows(df.orderBy(column).orderBy(["a"]), expected)
 
 
 @pytest.mark.parametrize("how", ["inner", "left"])
@@ -353,11 +384,12 @@ def test_order_by_after_a_limited_order():
             limited = df.orderBy(first).limit(2)
             for column in ("a", limited.a, df.a, source.b, F.abs("a"), F.col("a") * 1):
                 assert_ordered_rows(limited.orderBy(column), [(1, 2), (2, 3)])
-    for first in (source.a, F.abs(source.a)):
-        ordered = replaced.orderBy(first)
-        for limited in (ordered.limit(2), ordered.select("id", "a").limit(2)):
-            assert_ordered_rows(limited.orderBy(F.abs("id")), [(2, 3), (3, 1)])
-            assert_ordered_rows(limited.orderBy(["a"]), [(3, 1), (2, 3)])
+    for df in (replaced, replaced.where("id > 0")):
+        for first in (source.a, F.abs(source.a)):
+            ordered = df.orderBy(first)
+            for limited in (ordered.limit(2), ordered.select("id", "a").limit(2)):
+                assert_ordered_rows(limited.orderBy(F.abs("id")), [(2, 3), (3, 1)])
+                assert_ordered_rows(limited.orderBy(["a"]), [(3, 1), (2, 3)])
 
 
 def test_order_by_rejects_an_original_column_after_an_earlier_order():
@@ -366,9 +398,9 @@ def test_order_by_rejects_an_original_column_after_an_earlier_order():
     )
     replaced = source.select("id", F.col("b").alias("a"))
 
-    for df in (replaced.where("id > 0"), replaced.distinct()):
+    for df in (replaced.distinct(), replaced.distinct().where("id > 0")):
         by_id, by_name = df.orderBy(F.abs("id")), df.orderBy(source.a)
-        # The rows don't have the old `a` anymore, and the new one must not take its place
+        # DISTINCT left the old `a` out, and the new one must not take its place
         for ordered in (df.orderBy("id"), by_id, by_id.limit(2), by_id.select("id", "a").limit(2)):
             for column in (source.a, source.a.desc(), F.abs(source.a), [source.a]):
                 with pytest.raises(UnsupportedOperationError, match="Cannot sort"):
