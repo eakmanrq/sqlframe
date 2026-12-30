@@ -665,7 +665,7 @@ def _get_minimum(number: exp.Expr) -> float:
 
 def _can_be_zero(divisor: exp.Expr) -> bool:
     """Whether a divisor can be 0, and no check as in `y != 0 AND x / y > 1` prevents it."""
-    child, value = divisor.parent, divisor.unnest()
+    child, value = divisor.parent, _get_number(divisor)
     if value.is_number:
         return value.to_py() == 0
     if _get_minimum(value) > 0:
@@ -701,11 +701,19 @@ def _is_true_for_zero(condition: exp.Expr, value: exp.Expr) -> t.Optional[bool]:
         results = [_is_true_for_zero(x, value) for x in (condition.this, condition.expression)]
         return decides if decides in results else None if None in results else not decides
     if type(condition) in COMPARISONS:
-        sides = [side.unnest() for side in (condition.this, condition.expression)]
-        numbers = [0 if side == value else _get_constant(side) for side in sides]
-        if value in sides and None not in numbers:
+        sides = [_get_number(side) for side in (condition.this, condition.expression)]
+        if value in sides and all(side == value or side.is_number for side in sides):
+            numbers = [0 if side == value else side.to_py() for side in sides]
             return COMPARISONS[type(condition)](*numbers)
     return None
+
+
+def _get_number(value: exp.Expr) -> exp.Expr:
+    """Get a number without a cast to a double, which is 0 for the same numbers."""
+    value = value.unnest()
+    while isinstance(value, exp.Cast) and value.is_type(TYPE.DOUBLE):
+        value = value.this.unnest()
+    return value
 
 
 def _can_be_null(value: exp.Expr, never_null: t.Collection[str] = ()) -> bool:
