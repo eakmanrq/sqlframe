@@ -735,7 +735,29 @@ def has_unclear_names(expression: exp.Expr, schema: Schema) -> bool:
         or has_repeated_aliases(expression)
         or any(is_unclear for _, _, is_unclear in find_columns_of_outer_ctes(expression, schema))
         or any(True for _ in find_columns_of_unclear_tables(expression, schema))
+        or any(True for _ in find_whole_row_columns(expression, schema))
     )
+
+
+def has_outer_cte_shadowing(expression: exp.Expr, schema: Schema) -> bool:
+    """Whether any outer table reference in a subquery is shadowed by an inner column."""
+    from sqlglot.optimizer.scope import traverse_scope
+
+    for scope in traverse_scope(expression):
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        if len(own_tables) != len(set(own_tables)):
+            continue
+        for column in scope.external_columns:
+            _, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            table_scope, count, _ = next(_find_tables(scope, names), (scope, 0, []))
+            if table_scope is scope or count != 1:
+                continue
+            if any(names[0] in _source_columns(scope, table, schema) for table in own_tables):
+                return True
+    return False
 
 
 def has_repeated_aliases(expression: exp.Expr) -> bool:
@@ -767,6 +789,157 @@ def _column_root_and_parts(column: exp.Column) -> t.Tuple[exp.Expr, t.List[exp.I
     return node, parts
 
 
+def _source_columns(
+    scope: t.Any, table_name: str, schema: Schema, seen: t.Optional[t.Set[int]] = None
+) -> t.Sequence[str]:
+    """Get columns of a source, following SELECT * through derived tables and CTEs."""
+    from sqlglot.optimizer.resolver import Resolver
+    from sqlglot.optimizer.scope import Scope
+
+    ref_names = [name for name, _ in scope.references]
+    if table_name not in scope.sources or len(ref_names) > len(set(ref_names)):
+        return []
+    columns = list(Resolver(scope, schema).get_source_columns(table_name))
+    if "*" not in columns:
+        return columns
+    source = scope.sources.get(table_name)
+    if not isinstance(source, Scope):
+        return columns
+    seen = seen if seen is not None else set()
+    if id(source) in seen:
+        return columns
+    seen.add(id(source))
+    sub_names = [name for name, _ in source.references]
+    if len(sub_names) > len(set(sub_names)):
+        return columns
+    resolved: t.List[str] = [col for col in columns if col != "*"]
+    for sub_name in source.selected_sources:
+        for col in _source_columns(source, sub_name, schema, seen):
+            if col != "*" and col not in resolved:
+                resolved.append(col)
+    return resolved or columns
+
+
+def _is_lambda_parameter(column: exp.Column) -> bool:
+    """Whether a column's leading identifier is bound by an enclosing lambda parameter."""
+    if not column.parts or not isinstance(column.parts[0], exp.Identifier):
+        return False
+    lead = column.parts[0].name
+    node: t.Optional[exp.Expr] = column.parent
+    while node is not None:
+        if isinstance(node, exp.Lambda) and any(p.name == lead for p in node.expressions):
+            return True
+        node = node.parent
+    return False
+
+
+def find_whole_row_columns(expression: exp.Expr, schema: Schema) -> t.Iterator[exp.Column]:
+    """
+    Find bare columns matching a local table name that is not a known local column.
+
+    In DuckDB, `MAX(s)` over `FROM d.s` reads the whole row of `d.s` as a struct, whereas SQLGlot
+    would rebind bare `s` to an outer scalar column `d.s` or raise an unresolved-column error.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    for scope in traverse_scope(expression):
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        if not own_tables:
+            continue
+        own_table_set = set(own_tables)
+        own_cols = {
+            col
+            for tname in own_tables
+            for col in _source_columns(scope, tname, schema)
+            if col != "*"
+        }
+        select_aliases = (
+            set(scope.expression.named_selects)
+            if isinstance(scope.expression, exp.Select)
+            else set()
+        )
+        for column in columns:
+            if (
+                column.table
+                or column.db
+                or column.catalog
+                or not isinstance(column.this, exp.Identifier)
+                or column.find_ancestor(exp.Pivot)
+                or _is_lambda_parameter(column)
+                or (isinstance(column.parent, exp.Dot) and column.arg_key == "this")
+            ):
+                continue
+            name = column.name
+            if name not in own_table_set or name in own_cols:
+                continue
+            if name in select_aliases and column.find_ancestor(
+                exp.Order, exp.Group, exp.Having, exp.Qualify
+            ):
+                continue
+            yield column
+
+
+def find_shadowed_outer_columns(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier]]]:
+    """
+    Find unqualified outer references that `qualify` would prefix with an outer table name
+    colliding with a column of the inner query (for example `z.x` turned into `s.z.x` next to
+    an inner column `s`).
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    for scope in traverse_scope(expression):
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        if not scope.is_subquery:
+            continue
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        own_cols = {
+            col
+            for tname in own_tables
+            for col in _source_columns(scope, tname, schema)
+            if col != "*"
+        }
+        if not own_cols:
+            continue
+        for column in columns:
+            if column.find_ancestor(exp.Pivot) or _is_lambda_parameter(column):
+                continue
+            node, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            if len(parts) > 1 and next(_find_tables(scope, names), None) is not None:
+                continue
+            col_name = names[0]
+            if col_name in own_cols or (len(parts) == 1 and col_name in scope.sources):
+                continue
+            outer = scope.parent
+            can_read = scope.is_subquery
+            while outer is not None and can_read:
+                outer_refs = [name for name, _ in outer.references]
+                outer_matches = (
+                    [
+                        tname
+                        for tname in outer.selected_sources
+                        if col_name in _source_columns(outer, tname, schema)
+                    ]
+                    if len(outer_refs) == len(set(outer_refs))
+                    else []
+                )
+                if outer_matches:
+                    if any(tname in own_cols for tname in outer_matches):
+                        yield node, parts
+                    break
+                can_read = outer.is_subquery
+                outer = outer.parent
+
+
 def find_columns_of_outer_ctes(
     expression: exp.Expr, schema: Schema
 ) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier], bool]]:
@@ -777,12 +950,10 @@ def find_columns_of_outer_ctes(
     outer table. The third value is whether the query has a column with that name, too. Only DuckDB
     can tell then which one is meant.
     """
-    from sqlglot.optimizer.resolver import Resolver
     from sqlglot.optimizer.scope import traverse_scope
 
     ctes = {cte.alias: cte for cte in expression.find_all(exp.CTE)}
     for scope in traverse_scope(expression):
-        resolver = Resolver(scope, schema)
         own_tables = [name for name, _ in scope.references if name in scope.sources]
         has_unique_names = len(own_tables) == len(set(own_tables))
         next_sources = scope.parent.sources if scope.parent else {}
@@ -807,7 +978,7 @@ def find_columns_of_outer_ctes(
                 node,
                 parts,
                 has_unique_names
-                and any(names[0] in resolver.get_source_columns(table) for table in own_tables),
+                and any(names[0] in _source_columns(scope, table, schema) for table in own_tables),
             )
 
 
@@ -856,7 +1027,9 @@ def find_columns_of_unclear_tables(
                     yield node, parts, count, full_tables
 
 
-def hide_columns_of_outer_tables(expression: exp.Expr, schema: Schema) -> exp.Expr:
+def hide_columns_of_outer_tables(
+    expression: exp.Expr, schema: Schema, *, hide_shadowed_outer: bool = True
+) -> exp.Expr:
     """
     Rule that has to run before `qualify`, and `show_columns_of_outer_tables` after it.
 
@@ -868,14 +1041,36 @@ def hide_columns_of_outer_tables(expression: exp.Expr, schema: Schema) -> exp.Ex
         (node, parts, 1, []) for node, parts, _ in find_columns_of_outer_ctes(expression, schema)
     ]
     columns.extend(find_columns_of_unclear_tables(expression, schema))
+    verbatim: t.Dict[int, t.Tuple[exp.Expr, t.List[exp.Identifier]]] = (
+        {id(node): (node, parts) for node, parts in find_shadowed_outer_columns(expression, schema)}
+        if hide_shadowed_outer
+        else {}
+    )
+    for column in find_whole_row_columns(expression, schema):
+        verbatim.setdefault(id(column), (column, [t.cast(exp.Identifier, column.this)]))
+
+    hidden_ids: t.Set[int] = set()
     for node, parts, count, full_tables in {
         id(node): (node, parts, count, full_tables) for node, parts, count, full_tables in columns
     }.values():
+        hidden_ids.add(id(node))
         for table in full_tables:
             table.meta["keep_full_name"] = True
         hidden = exp.Dot.build(parts)
         hidden.meta["table_names"] = count
         node.replace(hidden)
+
+    for node_id, (node, parts) in verbatim.items():
+        if node_id in hidden_ids:
+            continue
+        if len(parts) > 1:
+            hidden_node: exp.Expr = exp.Dot.build([p.copy() for p in parts])
+            hidden_node.meta["hidden_column"] = node.copy()
+            node.replace(hidden_node)
+        else:
+            var = exp.Var(this=parts[0].name)
+            var.meta["hidden_column"] = node.copy()
+            node.replace(var)
     return expression
 
 
@@ -884,14 +1079,19 @@ def show_columns_of_outer_tables(expression: exp.Expr) -> exp.Expr:
         # The alias is from `qualify`
         if table.meta.pop("keep_full_name", False) and table.alias == table.name:
             table.set("alias", None)
-    for hidden in list(expression.find_all(exp.Dot)):
-        count = hidden.meta.get("table_names")
-        if not count:
+    for hidden in list(expression.find_all(exp.Var, exp.Dot)):
+        original = hidden.meta.get("hidden_column")
+        if original is not None:
+            hidden.replace(original)
             continue
-        parts = t.cast(t.List[exp.Identifier], list(hidden.flatten()))
-        hidden.replace(
-            exp.column(parts[count], *reversed(parts[:count]), fields=parts[count + 1 :])
-        )
+        if isinstance(hidden, exp.Dot):
+            count = hidden.meta.get("table_names")
+            if not count:
+                continue
+            parts = t.cast(t.List[exp.Identifier], list(hidden.flatten()))
+            hidden.replace(
+                exp.column(parts[count], *reversed(parts[:count]), fields=parts[count + 1 :])
+            )
     return expression
 
 

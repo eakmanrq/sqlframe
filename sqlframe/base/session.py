@@ -37,6 +37,8 @@ from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parame
 from sqlframe.base.table import _BaseTable
 from sqlframe.base.transforms import (
     alias_pivoted_ctes,
+    find_shadowed_outer_columns,
+    has_outer_cte_shadowing,
     has_unclear_names,
     has_unknown_columns,
     hide_columns_of_outer_tables,
@@ -880,7 +882,12 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             if sqlglot_version() < (30, 22):
                 position = rules.index(qualify_func)
                 rules.insert(position + 1, show_columns_of_outer_tables)
-                rules.insert(position, hide_columns_of_outer_tables)
+                rules.insert(
+                    position,
+                    lambda expr, schema: hide_columns_of_outer_tables(
+                        expr, schema, hide_shadowed_outer=False
+                    ),
+                )
             if expression.find(exp.Pivot):
                 use_spark_nulls_in_pivots(
                     expression, self._get_pivot_aggregate_types, rewrite=False
@@ -894,6 +901,9 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         schema = self._get_schema(expression)
         if self._is_duckdb and has_unclear_names(expression, schema):
             return expression
+        has_shadowed_outer = self._is_duckdb and any(
+            True for _ in find_shadowed_outer_columns(expression, schema)
+        )
         optimized = optimize(
             expression,
             dialect=dialect,
@@ -902,7 +912,16 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             quote_identifiers=quote_identifiers,
             rules=rules,
         )
-        if self._is_duckdb and has_unknown_columns(optimized):
+        if self._is_duckdb and (
+            has_unknown_columns(optimized)
+            or (
+                has_shadowed_outer
+                and (
+                    has_outer_cte_shadowing(optimized, schema)
+                    or has_unclear_names(optimized, schema)
+                )
+            )
+        ):
             # This query only works without the optimizer
             return expression
         return optimized
