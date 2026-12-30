@@ -351,6 +351,11 @@ DIFFERENT = {
         "`array_position`",
         [1, 4, 9],
     ),
+    "array_position is 0 as text": (
+        lambda t: F.array_position(t["a"], 5) == "0",
+        "`array_position`",
+        [1, 4, 9],
+    ),
     "not arrays_overlap": (
         lambda t: ~F.arrays_overlap(t["b"], F.array(F.lit(5))),
         "`arrays_overlap`",
