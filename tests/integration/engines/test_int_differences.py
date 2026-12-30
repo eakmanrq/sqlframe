@@ -1291,6 +1291,8 @@ NOT_ON_DUCKDB = re.compile(r"\(\?<?[=!]|\\Z")
         (r"\.|\$", "a.b$c", ["a", "b", "c"], ()),
         (r"\\B", r"a\Bb", ["a", "b"], ()),
         (r"\\b", r"a\bb", ["a", "b"], ()),
+        (r"\\s", r"a\sb", ["a", "b"], ()),
+        (r"[a\\s]", "b\x0b\\sb", ["b\x0b", "", "b"], ()),
         ("[(?i)]", "a?b", ["a", "b"], ()),
         (r"\(\?i", "a(?ib", ["a", "b"], ()),
         ("(?=[A-Z])", "aBcD", ["a", "Bc", "D"], ()),
@@ -1306,9 +1308,12 @@ NOT_ON_DUCKDB = re.compile(r"\(\?<?[=!]|\\Z")
         (",|(?=b)", "a,b", ["a", "", "b"], ("postgres",)),
         (r"\b", "a", ["a", ""], BOTH),
         (r"\B", ",", [",", ""], BOTH),
-        (r"\Bb", "ébb", ["é", "", ""], BOTH),
-        (r"\bb", "b éb", ["", " éb"], BOTH),
         ("^,", ",,a", ["", ",a"], DUCKDB_BEFORE_2),
+        # DuckDB's `\s` doesn't include vertical tab `\x0b`, unlike Java and Postgres.
+        (r"\s+", "a\x0bb", ["a", "b"], ("duckdb",)),
+        (r"\S+", "a\x0bb", ["", "\x0b", ""], ("duckdb",)),
+        (r"[\s,]+", "a\x0bb", ["a", "b"], ("duckdb",)),
+        (r"[^\s]+", "a\x0bb", ["", "\x0b", ""], ("duckdb",)),
         # What is a line break?
         ("-.*", "a-b\rc", ["a", "\rc"], BOTH),
         (",$", "a,\n", ["a", "\n"], BOTH),
@@ -1389,19 +1394,71 @@ def test_case_insensitive_pattern_of_split(session, pattern, text, expected):
 
 
 @pytest.mark.parametrize(
+    "pattern, text, expected",
+    [
+        (r"\bb", "a b", ["a ", ""]),
+        (r"\Bb", "ab", ["a", ""]),
+    ],
+)
+def test_word_edge_in_pattern(session, pattern, text, expected):
+    F = Functions(session)
+    value = F.split(F.lit(text), pattern)
+    if isinstance(session, PySparkSession):
+        assert get_result(session, value) == [expected]
+    elif isinstance(session, PostgresSession):
+        # In Postgres, `\b` is backspace and `\B` is a literal backslash.
+        assert get_result(session, value) != [expected]
+        assert "the edge of a word" in " ".join(get_differences(session, value))
+    else:
+        # On DuckDB, `\b`/`\B` are ASCII-only (differing from Java 17 Spark on letters like `é`),
+        # and `\B` crashes DuckDB 1.5 in regexp_extract_all().
+        assert "the edge of a word" in " ".join(get_differences(session, value))
+        extract = F.regexp_extract_all(F.lit("a b"), F.lit(pattern), 0)
+        assert "the edge of a word" in " ".join(get_differences(session, extract))
+
+
+@pytest.mark.parametrize(
+    "pattern, text, expected",
+    [
+        (r"\s+", "a\u00a0b", ["a\u00a0b"]),
+        (r"\S+", "a\u00a0b", ["", ""]),
+        (r"[\s,]+", "a\u00a0b", ["a\u00a0b"]),
+        (r"[^\s]+", "a\u00a0b", ["", ""]),
+    ],
+)
+def test_whitespace_in_pattern_of_split(session, pattern, text, expected):
+    F = Functions(session)
+    literal_value = F.split(F.lit(text), pattern)
+    if isinstance(session, PySparkSession):
+        assert get_result(session, literal_value) == [expected]
+        return
+    if isinstance(session, DuckDBSession):
+        assert get_result(session, literal_value) == [expected]
+        assert get_differences(session, literal_value) == []
+    else:
+        # On Postgres, whether `\s` matches Unicode whitespace depends on the locale of the database.
+        assert "whitespace characters" in " ".join(get_differences(session, literal_value))
+    # On a column, either vertical tab (DuckDB) or Unicode whitespace (Postgres) can occur.
+    column_value = F.split(F.col("s"), pattern)
+    assert "whitespace characters" in " ".join(get_differences(session, column_value))
+
+
+@pytest.mark.parametrize(
     "pattern, text, expected, is_different",
     [
         ("-.*", "a-b\r", ["-b"], True),
         ("-$", "a-\r", ["-"], True),
         (r"\v", "a-b\r", ["\r"], True),
         ("[a-c&&[^b]]", "a-b\r", ["a"], True),
-        (r"\ba", "a éa", ["a"], True),
-        (r"\Ba", "éa", ["a"], True),
+        (r"\s+", "a\x0bb", ["\x0b"], True),
+        (r"\S+", "a\x0bb", ["a", "b"], True),
+        (r"[\s]+", "a\x0bb", ["\x0b"], True),
         ("(?i)é", "É,é", ["é"], True),
         (r"\z", "a,b", [""], DUCKDB_VERSION < (2,)),
         ("[a-c]", "a-b\r", ["a", "b"], False),
         (r"\w-|[.$]", "a-b\r", ["a-"], False),
         (r"\\b", r"a\bb", [r"\b"], False),
+        (r"\\s", r"a\sb", [r"\s"], False),
         ("(?-i)a", "aA", ["a"], False),
     ],
 )
