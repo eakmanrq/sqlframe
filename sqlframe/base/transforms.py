@@ -6,6 +6,7 @@ import typing as t
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
+from sqlglot.dialects.dialect import pivot_column_names
 from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 
@@ -76,20 +77,24 @@ def mark_stars_next_to_pivots(expression: exp.Expr) -> None:
 
 
 def name_pivots(
-    expression: exp.Expr, views: t.Mapping[str, t.Sequence[str]], qualify: bool
+    expression: exp.Expr,
+    views: t.Mapping[str, t.Sequence[str]],
+    find_columns: t.Callable[[exp.Table], t.Iterable[str]],
+    qualify: bool,
 ) -> None:
     """
     Name the pivots whose columns a Spark SQL query finds by the name of the pivoted table.
 
     DuckDB doesn't know this name after the pivot, or takes it for an outer table with the same
-    name. `views` has the columns of the temporary views that the query pivots.
+    name. `views` has the columns of the temporary views that the query reads, and `find_columns`
+    looks up those of a physical table.
     """
     from sqlglot.optimizer.scope import traverse_scope
 
     if not expression.find(exp.Pivot):
         return
     tables = list(expression.find_all(exp.Table, exp.Subquery, exp.UDTF))
-    names = {node.alias_or_name for node in (*tables, *expression.find_all(exp.CTE))}
+    names = {identifier.name for identifier in expression.find_all(exp.Identifier)}
     for scope in traverse_scope(expression):
         # A pivot after a join can't get a name: in Spark, it also has the columns of other tables
         table = getattr(scope.expression.args.get("from_"), "this", None)
@@ -101,17 +106,18 @@ def name_pivots(
         if qualify and pivots[-1].unpivot:
             # SQLGlot gives it the name of the table
             continue
-        if table.name in scope.cte_sources:
-            cte = scope.cte_sources[table.name]
-            table_columns = cte.outer_columns or cte.expression.named_selects  # type: ignore
+        others = [t for t in tables if t.alias_or_name == name and t.name != table.name]
+        # Only with an alias, which `qualify` adds, a column can also belong to these tables
+        is_ambiguous = others and (qualify or table.alias)
+        cte = t.cast(t.Any, scope.cte_sources.get(table.name))
+        if cte:
+            table_columns = _column_names(cte, find_columns if is_ambiguous else None)
         elif table.name in views:
             table_columns = views[table.name]
         else:
             continue
         table_columns = table.alias_column_names or table_columns
-        others = [t for t in tables if t.alias_or_name == name and t.name != table.name]
-        if "*" in table_columns and others and (qualify or table.alias):
-            # Only with an alias, which `qualify` adds, the columns can also belong to these tables
+        if is_ambiguous and "*" in table_columns:
             continue
         # Only an outer table still has the columns that a PIVOT uses
         used = [c for pivot in pivots if not pivot.unpivot for c in pivot.find_all(exp.Column)]
@@ -129,9 +135,273 @@ def name_pivots(
         if columns:
             alias = exp.to_identifier(find_new_name(names, name))
             names.add(alias.name)
-            pivots[-1].set("alias", exp.TableAlias(this=alias))
+            if cte and cte.parent.parent:
+                # SQLGlot moves this CTE to the top of the query, without the pivots of its tables
+                source = exp.select("*").from_(exp.Table(this=table.this.copy()))
+                table_alias = table.args.get("alias") or exp.TableAlias(this=table.this.copy())
+                table = table.replace(exp.Subquery(this=source, alias=table_alias, pivots=pivots))
+            if scope.can_be_correlated:
+                _move_pivot_to_cte(scope, table, cte, alias, columns)
+                _alias_outer_table(scope, name)
+            else:
+                pivots[-1].set("alias", exp.TableAlias(this=alias))
             for column in columns:
                 column.parts[0].replace(alias.copy())
+
+
+def _column_names(
+    scope: t.Any, find_columns: t.Optional[t.Callable[[exp.Table], t.Iterable[str]]]
+) -> t.List[str]:
+    """The names of the columns of a query, with a `*` for those that SQLFrame doesn't know."""
+    query = scope.expression
+    if scope.outer_columns or not isinstance(query, exp.Select):
+        return scope.outer_columns or query.named_selects
+    names: t.List[str] = []
+    for select in query.selects:
+        star = select.this if isinstance(select, exp.Column) else select
+        if not isinstance(star, exp.Star):
+            names.append(select.alias_or_name)
+            continue
+        for name, (table, source) in scope.selected_sources.items():
+            if isinstance(select, exp.Column) and select.table != name:
+                continue
+            if any(star.args.values()) or table.args.get("pivots"):
+                names.append("*")
+            elif table.alias_column_names:
+                names += table.alias_column_names
+            elif isinstance(source.expression, exp.Query):
+                names += _column_names(source, find_columns)
+            elif isinstance(source, exp.Table) and find_columns:
+                names += find_columns(source) or ["*"]
+            else:
+                names.append("*")
+    return names
+
+
+def _alias_outer_table(scope: t.Any, name: str) -> None:
+    """
+    Make sure that a subquery can still read a table of an outer query by its name.
+
+    SQLFrame replaces the name of a temporary view, but not its alias.
+    """
+    while scope := scope.parent:
+        table = dict(scope.references).get(name)
+        if table:
+            if isinstance(table, exp.Table) and not table.alias and not table.args.get("pivots"):
+                table.set("alias", exp.TableAlias(this=table.this.copy()))
+            return
+
+
+def _move_pivot_to_cte(
+    scope: t.Any,
+    table: t.Union[exp.Table, exp.Subquery],
+    source: t.Any,
+    name: exp.Identifier,
+    columns: t.Sequence[exp.Column],
+) -> None:
+    """
+    Read the pivot of a subquery from a CTE with this name. `source` is the CTE that it pivots.
+
+    SQLGlot takes the columns of a pivot with a name for columns of an outer query. A CTE for the
+    pivot also keeps them apart from the columns that belong to an outer query.
+    """
+    select = scope.expression
+    needs_all_columns = any(
+        star.parent_select is select and not isinstance(star.parent, exp.Count)
+        for star in select.find_all(exp.Star)
+    ) or any(
+        not column.table and not column.find_ancestor(exp.Pivot)
+        for column in select.find_all(exp.Column)
+    )
+    # Without the name, DuckDB 1.2 would look for a missing column in the outer query
+    selects = {
+        column.parts[1].name: exp.column(column.parts[1].copy(), table=name.copy())
+        for column in columns
+    }
+
+    alias = exp.TableAlias(this=name)
+    pivoted = table.copy()
+    pivoted.args["pivots"][-1].set("alias", alias.copy())
+    if isinstance(pivoted, exp.Table) and not pivoted.alias_column_names:
+        # SQLGlot before 30.24 can't find the columns of a pivoted table with another name
+        pivoted.set("alias", None)
+    cte = exp.CTE(
+        this=exp.select(*([exp.Star()] if needs_all_columns else selects.values())).from_(pivoted),
+        alias=alias.copy(),
+    )
+
+    if source:
+        source_cte = source.expression.find_ancestor(exp.CTE)
+        ctes, position = source_cte.parent, source_cte.index + 1
+    else:
+        while scope.parent and isinstance(scope.parent.expression, exp.Query):
+            scope = scope.parent
+        ctes, position = scope.expression.args.get("with_") or exp.With(), 0
+        scope.expression.set("with_", ctes)
+    ctes.set("expressions", [*ctes.expressions[:position], cte, *ctes.expressions[position:]])
+    table.replace(exp.Table(this=name.copy(), alias=alias.copy()))
+    select.set("reads_moved_pivot", True)
+
+
+def unnest_subqueries_without_pivots(expression: exp.Expr) -> exp.Expr:
+    """
+    Turn subqueries into joins, except for correlated ones that read a pivot.
+
+    For their conditions on an outer table, such as `src.x = 7`, SQLGlot would write `GROUP BY 7`.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+    from sqlglot.optimizer.unnest_subqueries import unnest_subqueries
+
+    correlated = [
+        scope.expression
+        for scope in traverse_scope(expression)
+        if scope.external_columns
+        and not scope.expression.args.get("limit")
+        and (
+            scope.pivots
+            or any(s.args.get("reads_moved_pivot") for s in scope.expression.find_all(exp.Select))
+        )
+    ]
+    for query in correlated:
+        # SQLGlot before 30.34 returns duplicates for an IN with such a subquery in its SELECT list
+        clause = query.find_ancestor(exp.Select, exp.From, exp.Join, exp.Where, exp.Having)
+        for node in (query, clause):
+            if isinstance(node, exp.Query) and not node.args.get("limit"):
+                # SQLGlot doesn't change a subquery with a limit
+                limit = exp.Limit(expression=exp.Literal.number(1), temporary=True)
+                node.set("limit", limit)
+    expression = unnest_subqueries(expression)
+    # It can copy the queries around these subqueries
+    for limit in list(expression.find_all(exp.Limit)):
+        if limit.args.get("temporary"):
+            limit.pop()
+    return expression
+
+
+# These are NULL if the aggregation in them is NULL
+_NULL_WITH_AGGREGATION = (
+    exp.Add,
+    exp.Alias,
+    exp.Cast,
+    exp.Div,
+    exp.Mul,
+    exp.Neg,
+    exp.Paren,
+    exp.Round,
+    exp.Sub,
+)
+
+
+def use_spark_nulls_in_pivots(expression: exp.Expr) -> None:
+    """
+    Make the counts of a PIVOT return NULL if a group has no rows for a value.
+
+    Spark leaves out these aggregations. DuckDB evaluates them without any rows, and COUNT returns 0.
+    Pivots with another aggregation that doesn't return NULL then get a mark.
+    """
+    for pivot in expression.find_all(exp.Pivot):
+        if pivot.unpivot:
+            continue
+        for aggregation in list(pivot.expressions):
+            aggregate = aggregation.find(exp.AggFunc, exp.Anonymous)
+            parent = aggregate and aggregate.parent
+            while isinstance(parent, _NULL_WITH_AGGREGATION):
+                parent = parent.parent
+            is_null = parent is pivot and not isinstance(aggregate, exp.ApproxDistinct)
+            if isinstance(aggregate, (exp.Count, exp.CountIf)):
+                count = _count_or_null(aggregate)
+                name = None
+                if len(pivot.expressions) > 1 and not aggregation.alias:
+                    name = _count_name(aggregation)
+                    count = count if name else None
+                if count:
+                    aggregate.replace(exp.alias_(count, name, quoted=True) if name else count)
+                is_null = is_null and count is not None
+            elif isinstance(aggregate, exp.Anonymous) and aggregate.find(exp.AggFunc):
+                is_null = False
+            if not is_null:
+                pivot.set("has_other_values", True)
+        for column in pivot.args.get("columns") or []:
+            # Spark's name for COUNT(*)
+            column.set("this", column.name.replace("_count(*)", "_count(1)"))
+
+
+def _count_or_null(count: exp.Expr) -> t.Optional[exp.Expr]:
+    """The same as a COUNT or COUNT_IF, except that it is NULL if there are no rows."""
+    value = count.this
+    if count.expressions or (value.is_star and not isinstance(value, exp.Star)):
+        return None
+    if isinstance(value, exp.Distinct):
+        if len(value.expressions) > 1:
+            return None
+        values = exp.ArrayAgg(this=value.expressions[0].copy())
+        return exp.ArraySize(this=exp.ArrayDistinct(this=values))
+    if isinstance(count, exp.CountIf):
+        number: exp.Expr = exp.case().when(value.copy(), "1").else_("0")
+    elif isinstance(value, (exp.Literal, exp.Star)):
+        number = exp.Literal.number(1)
+    else:
+        number = exp.case().when(value.copy().is_(exp.null()), "0").else_("1")
+    return exp.cast(exp.Sum(this=number), exp.DataType.Type.BIGINT)
+
+
+def _count_name(aggregation: exp.Expr) -> t.Optional[str]:
+    """The name that Spark gives a COUNT next to another aggregation, if it is a simple one."""
+    value = aggregation.this
+    if isinstance(value, exp.Distinct):
+        value = value.expressions[0]
+    if not isinstance(aggregation, exp.Count) or not isinstance(
+        value, (exp.Column, exp.Literal, exp.Star)
+    ):
+        return None
+    return pivot_column_names([aggregation], dialect="spark")[0].replace("(*)", "(1)")
+
+
+def rename_lambda_parameters(expression: exp.Expr, view_columns: t.Iterable[str]) -> None:
+    """
+    Rename the parameters of lambdas that DuckDB can take for a table or column.
+
+    In Spark, `a.b` reads a field of the parameter `a`. DuckDB first looks for a table or column with
+    this name. `view_columns` has those of the temporary views that the query reads.
+    """
+    if not expression.find(exp.Lambda):
+        return
+    names = {
+        identifier.name
+        for identifier in expression.find_all(exp.Identifier)
+        if isinstance(identifier.parent, exp.Column) or not identifier.find_ancestor(exp.Lambda)
+    }.union(view_columns)
+    taken = names.union(identifier.name for identifier in expression.find_all(exp.Identifier))
+    new_names = set()
+    # The columns next to a pivot aren't always known
+    has_pivot = expression.find(exp.Pivot) is not None
+    for function in expression.find_all(exp.Lambda):
+        for name in [parameter.name for parameter in function.expressions]:
+            # This includes the parameters of inner lambdas that hide this one
+            uses = [
+                identifier
+                for identifier in function.find_all(exp.Identifier)
+                if identifier.name == name and not _is_field_name(identifier)
+            ]
+            if name in new_names or not (has_pivot or name in names):
+                continue
+            if any(isinstance(use.parent, exp.Dot) for use in uses):
+                new_name = find_new_name(taken, name)
+                taken.add(new_name)
+                new_names.add(new_name)
+                for use in uses:
+                    use.set("this", new_name)
+
+
+def _is_field_name(identifier: exp.Identifier) -> bool:
+    """Whether an identifier in a lambda is the name of a column or field, and not a parameter."""
+    parent, key = identifier.parent, identifier.arg_key
+    return (
+        isinstance(parent, (exp.Column, exp.ColumnDef))
+        or (isinstance(parent, exp.Dot) and key == "expression")
+        or (isinstance(parent, exp.PropertyEQ) and key == "this")
+        or key == "alias"
+    )
 
 
 def alias_pivoted_ctes(expression: exp.Expr) -> None:
@@ -154,6 +424,9 @@ def alias_pivoted_ctes(expression: exp.Expr) -> None:
             if not pivots or pivots[0].unpivot or not alias:
                 continue
             if table.db or table.name not in scope.cte_sources:
+                continue
+            if pivots[0].args.get("has_other_values"):
+                # SQLGlot's error is better than a wrong result
                 continue
             is_next_to_star = pivots[0].args.get("next_to_star")
             cte = scope.cte_sources[table.name].expression.find_ancestor(exp.CTE)
