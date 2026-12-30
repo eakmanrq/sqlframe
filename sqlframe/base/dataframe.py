@@ -865,6 +865,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         if any(bracket_offsets):
             sql = f"{sql}\0{bracket_offsets!r}"
+        spark_pivots = tuple(
+            bool(pivot.args.get("spark_pivot")) for pivot in expression.find_all(exp.Pivot)
+        )
+        if any(spark_pivots):
+            sql = f"{sql}\0spark_pivots={spark_pivots!r}"
         value = sql.encode("utf-8")
         hash = f"t{zlib.crc32(value)}"[:9]
         return self.session._normalize_string(hash)

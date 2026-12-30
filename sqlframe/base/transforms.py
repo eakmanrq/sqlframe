@@ -11,6 +11,8 @@ from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 from sqlglot.schema import Schema
 
+from sqlframe.base.exceptions import UnsupportedOperationError
+
 
 def parse_preserving_bracket_offsets(
     query: t.Union[str, exp.Expr], dialect: Dialect, *, copy_expr: bool = False
@@ -388,6 +390,240 @@ def pivot_aggregates_query(pivot: exp.Pivot) -> t.Optional[exp.Select]:
     return probe
 
 
+_DUCKDB_PIVOT_FIRST_TYPEOF_NAMES = (
+    "BOOLEAN",
+    "TINYINT",
+    "SMALLINT",
+    "INTEGER",
+    "BIGINT",
+    "HUGEINT",
+    "UTINYINT",
+    "USMALLINT",
+    "UINTEGER",
+    "UBIGINT",
+    "UHUGEINT",
+    "FLOAT",
+    "DOUBLE",
+)
+
+_SIMPLE_DUCKDB_AGG_COLUMN_TYPES = (
+    exp.Max,
+    exp.Min,
+    exp.Sum,
+    exp.Avg,
+    exp.AnyValue,
+)
+
+
+def _aggregate_is_null_preserving(
+    pivot: exp.Pivot, aggregation: exp.Expr
+) -> t.Tuple[t.Optional[exp.Expr], bool]:
+    aggregate = aggregation.find(exp.AggFunc, exp.Anonymous)
+    parent = aggregate and aggregate.parent
+    while isinstance(parent, _NULL_WITH_AGGREGATION):
+        parent = parent.parent
+    is_null = parent is pivot and not isinstance(aggregate, exp.ApproxDistinct)
+    if isinstance(aggregate, exp.Anonymous) and aggregate.find(exp.AggFunc):
+        is_null = False
+    return aggregate, is_null
+
+
+def _pivot_value_prefixes(pivot: exp.Pivot) -> t.Optional[t.List[str]]:
+    if len(pivot.fields) != 1:
+        return None
+    field = pivot.fields[0]
+    if not isinstance(field, exp.In) or not field.expressions:
+        return None
+    prefixes: t.List[str] = []
+    for val in field.expressions:
+        if isinstance(val, exp.PivotAlias) and val.alias:
+            prefixes.append(val.alias)
+        elif isinstance(val, exp.Literal):
+            prefixes.append(val.name)
+        elif isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal):
+            prefixes.append(f"-{val.this.name}")
+        else:
+            return None
+    return prefixes
+
+
+def _unknown_sibling_suffix(aggregation: exp.Expr) -> t.Optional[str]:
+    if aggregation.alias:
+        return aggregation.alias
+    if (
+        isinstance(aggregation, _SIMPLE_DUCKDB_AGG_COLUMN_TYPES)
+        and isinstance(aggregation.this, exp.Column)
+        and not aggregation.this.table
+        and not aggregation.expressions
+        and isinstance(aggregation.this.this, exp.Identifier)
+    ):
+        col_name = aggregation.this.name
+        if not aggregation.this.this.quoted or (col_name.islower() and col_name.isidentifier()):
+            return f"{aggregation.key}({col_name})"
+    return None
+
+
+def _count_if_name(count_if: exp.CountIf) -> str:
+    clean = count_if.this.copy()
+    for column in clean.find_all(exp.Column):
+        column.set("table", None)
+        column.set("db", None)
+        column.set("catalog", None)
+        if isinstance(column.this, exp.Identifier):
+            column.this.set("quoted", False)
+    inner = clean.sql(dialect="spark")
+    if isinstance(clean, exp.Binary):
+        inner = f"({inner})"
+    return f"count_if({inner})"
+
+
+def _zero_fallback_for_count(aggregation: exp.Expr, aggregate: exp.Expr) -> t.Optional[exp.Expr]:
+    body = aggregation.unalias()
+    if body is aggregate:
+        return exp.cast(exp.Literal.number(0), exp.DataType.Type.BIGINT)
+    copy_body = body.copy()
+    replaced = False
+    for node in list(copy_body.find_all(type(aggregate))):
+        if node == aggregate:
+            node.replace(exp.cast(exp.Literal.number(0), exp.DataType.Type.BIGINT))
+            replaced = True
+            break
+    if not replaced or copy_body.find(exp.Column, exp.AggFunc):
+        return None
+    return copy_body
+
+
+def _is_duckdb_pivot_first_type(col_name: str) -> exp.Expr:
+    typeof = exp.Anonymous(this="TYPEOF", expressions=[exp.column(col_name, quoted=True)])
+    return exp.or_(
+        exp.In(
+            this=typeof,
+            expressions=[exp.Literal.string(name) for name in _DUCKDB_PIVOT_FIRST_TYPEOF_NAMES],
+        ),
+        exp.Anonymous(
+            this="STARTS_WITH",
+            expressions=[typeof.copy(), exp.Literal.string("DECIMAL(")],
+        ),
+    )
+
+
+def _rewrite_conditional_agg_pivot(pivot: exp.Pivot) -> None:
+    multi = len(pivot.expressions) > 1
+    for aggregation in list(pivot.expressions):
+        if (
+            multi
+            and not aggregation.alias
+            and isinstance(aggregation, exp.Count)
+            and isinstance(aggregation.this, exp.Star)
+        ):
+            aggregation.replace(exp.alias_(aggregation.copy(), "count(1)", quoted=True))
+            continue
+        for count_if in list(aggregation.find_all(exp.CountIf)):
+            if count_if.expressions:
+                continue
+            replacement: exp.Expr = exp.Count(
+                this=exp.case().when(count_if.this.copy(), exp.Literal.number(1))
+            )
+            if multi and count_if is aggregation and not aggregation.alias:
+                replacement = exp.alias_(replacement, _count_if_name(count_if), quoted=True)
+            count_if.replace(replacement)
+
+
+def _wrap_unresolved_pivot_with_typeof(
+    pivot: exp.Pivot,
+    types: t.Optional[t.List[t.Optional[exp.DataType]]],
+    rewritable_counts: t.List[t.Tuple[exp.Expr, exp.Expr, exp.Expr, t.Optional[str]]],
+    *,
+    rewrite: bool,
+) -> bool:
+    parent = pivot.parent
+    if not isinstance(parent, (exp.Table, exp.Subquery)):
+        return False
+    pivots = list(parent.args.get("pivots") or [])
+    if pivot not in pivots:
+        return False
+    prefixes = _pivot_value_prefixes(pivot)
+    if not prefixes:
+        return False
+
+    multi = len(pivot.expressions) > 1
+    unknown_suffixes: t.List[str] = []
+    if types and len(types) == len(pivot.expressions):
+        for aggregation, dt in zip(pivot.expressions, types):
+            if dt is None or dt.is_type(exp.DataType.Type.UNKNOWN):
+                suffix = _unknown_sibling_suffix(aggregation) if multi else ""
+                if suffix is None:
+                    return False
+                unknown_suffixes.append(suffix)
+    else:
+        for aggregation in pivot.expressions:
+            suffix = _unknown_sibling_suffix(aggregation) if multi else ""
+            if suffix is None:
+                return False
+            unknown_suffixes.append(suffix)
+
+    if not unknown_suffixes:
+        return False
+
+    count_specs: t.List[t.Tuple[t.Optional[str], exp.Expr]] = []
+    for aggregation, aggregate, _, name in rewritable_counts:
+        suffix = (aggregation.alias or name) if multi else ""
+        if suffix is None:
+            return False
+        fallback = _zero_fallback_for_count(aggregation, aggregate)
+        if fallback is None:
+            return False
+        count_specs.append((suffix, fallback))
+
+    if not rewrite:
+        return True
+
+    for aggregation, aggregate, count_expr, name in rewritable_counts:
+        aggregate.replace(exp.alias_(count_expr, name, quoted=True) if name else count_expr)
+
+    first_prefix = prefixes[0]
+    typeof_conds = [
+        _is_duckdb_pivot_first_type(f"{first_prefix}_{suffix}" if suffix else first_prefix)
+        for suffix in unknown_suffixes
+    ]
+    pivot_first_cond = typeof_conds[0]
+    for cond in typeof_conds[1:]:
+        pivot_first_cond = exp.and_(pivot_first_cond, cond)
+
+    replacements: t.List[exp.Expr] = []
+    for prefix in prefixes:
+        for suffix, fallback in count_specs:
+            col_name = f"{prefix}_{suffix}" if suffix else prefix
+            col = exp.column(col_name, quoted=True)
+            replaced_expr = (
+                exp.case()
+                .when(col.is_(exp.null()).not_(), col.copy())
+                .when(pivot_first_cond.copy(), exp.null())
+                .else_(fallback.copy())
+            )
+            replacements.append(exp.alias_(replaced_expr, exp.to_identifier(col_name, quoted=True)))
+
+    idx = pivots.index(pivot)
+    before_pivots = pivots[: idx + 1]
+    after_pivots = pivots[idx + 1 :]
+    if pivot.args.get("alias"):
+        outer_alias = pivot.args["alias"].copy()
+        pivot.set("alias", None)
+    elif parent.args.get("alias"):
+        outer_alias = exp.TableAlias(this=parent.args["alias"].this.copy())
+    elif isinstance(parent, exp.Table) and parent.this:
+        outer_alias = exp.TableAlias(this=parent.this.copy())
+    else:
+        outer_alias = exp.TableAlias(this=exp.to_identifier("_pivot_wrapper", quoted=True))
+
+    inner_parent = parent.copy()
+    inner_parent.set("pivots", before_pivots)
+    wrapper_select = exp.select(exp.Star(replace=replacements)).from_(inner_parent)
+    wrapper = exp.Subquery(this=wrapper_select, alias=outer_alias, pivots=after_pivots or None)
+    parent.replace(wrapper)
+    return True
+
+
 def use_spark_nulls_in_pivots(
     expression: exp.Expr,
     get_types: t.Callable[[exp.Expr, exp.Pivot], t.Optional[t.List[t.Optional[exp.DataType]]]],
@@ -398,36 +634,74 @@ def use_spark_nulls_in_pivots(
     Make the counts of a Spark PIVOT return NULL for missing groups only when Spark itself
     selects PivotFirst (all aggregate result types are boolean, integer, float, or decimal).
 
-    Otherwise Spark uses conditional aggregation, where missing COUNTs return 0 as in DuckDB.
+    Otherwise Spark uses conditional aggregation, where missing COUNTs and COUNT_IFs return 0.
     """
     for pivot in reversed(list(expression.find_all(exp.Pivot))):
         if pivot.unpivot or not pivot.args.get("spark_pivot"):
             continue
+        agg_info = [_aggregate_is_null_preserving(pivot, agg) for agg in pivot.expressions]
+        has_count = any(isinstance(agg, (exp.Count, exp.CountIf)) for agg, _ in agg_info)
+        has_non_null = any(not is_null for _, is_null in agg_info)
+        if not has_count and not has_non_null:
+            continue
+
         types = get_types(expression, pivot)
-        if (
-            not types
-            or len(types) != len(pivot.expressions)
-            or any(dt is None or dt.is_type(exp.DataType.Type.UNKNOWN) for dt in types)
-        ):
-            pivot.set("has_other_values", True)
+        has_known_non_pivot_first = bool(
+            types
+            and len(types) == len(pivot.expressions)
+            and any(
+                dt is not None
+                and not dt.is_type(exp.DataType.Type.UNKNOWN)
+                and not dt.is_type(*_SPARK_PIVOT_FIRST_TYPES)
+                for dt in types
+            )
+        )
+        if has_known_non_pivot_first:
+            if rewrite:
+                _rewrite_conditional_agg_pivot(pivot)
             continue
-        if not all(dt is not None and dt.is_type(*_SPARK_PIVOT_FIRST_TYPES) for dt in types):
-            # Spark conditional-aggregate path: DuckDB's 0 matches Spark, only align COUNT(*) name.
-            if rewrite and len(pivot.expressions) > 1:
-                for aggregation in list(pivot.expressions):
-                    if (
-                        not aggregation.alias
-                        and isinstance(aggregation, exp.Count)
-                        and isinstance(aggregation.this, exp.Star)
-                    ):
-                        aggregation.replace(exp.alias_(aggregation.copy(), "count(1)", quoted=True))
+
+        all_known_pivot_first = bool(
+            types
+            and len(types) == len(pivot.expressions)
+            and all(dt is not None and dt.is_type(*_SPARK_PIVOT_FIRST_TYPES) for dt in types)
+        )
+        if not all_known_pivot_first:
+            if not has_count:
+                if has_non_null:
+                    pivot.set("has_other_values", True)
+                continue
+            rewritable_counts: t.List[t.Tuple[exp.Expr, exp.Expr, exp.Expr, t.Optional[str]]] = []
+            all_counts_rewritable = True
+            for aggregation, (aggregate, is_null) in zip(list(pivot.expressions), agg_info):
+                if isinstance(aggregate, (exp.Count, exp.CountIf)):
+                    count = _count_or_null(aggregate) if is_null else None
+                    name = None
+                    if len(pivot.expressions) > 1 and not aggregation.alias:
+                        name = aggregation.args.get("spark_count_name") or _count_name(aggregation)
+                        count = count if name else None
+                    if count is not None:
+                        rewritable_counts.append((aggregation, aggregate, count, name))
+                    else:
+                        all_counts_rewritable = False
+                        pivot.set("has_other_values", True)
+                elif not is_null:
+                    pivot.set("has_other_values", True)
+            if rewritable_counts and not _wrap_unresolved_pivot_with_typeof(
+                pivot, types, rewritable_counts, rewrite=rewrite
+            ):
+                pivot.set("has_other_values", True)
+                if rewrite:
+                    raise UnsupportedOperationError(
+                        "Cannot determine Spark PIVOT missing-group COUNT semantics for unresolved "
+                        "sibling aggregate types. Alias the sibling aggregate expressions or "
+                        "register the source table schema in the catalog."
+                    )
+            elif not all_counts_rewritable:
+                pivot.set("has_other_values", True)
             continue
-        for aggregation in list(pivot.expressions):
-            aggregate = aggregation.find(exp.AggFunc, exp.Anonymous)
-            parent = aggregate and aggregate.parent
-            while isinstance(parent, _NULL_WITH_AGGREGATION):
-                parent = parent.parent
-            is_null = parent is pivot and not isinstance(aggregate, exp.ApproxDistinct)
+
+        for aggregation, (aggregate, is_null) in zip(list(pivot.expressions), agg_info):
             if isinstance(aggregate, (exp.Count, exp.CountIf)):
                 count = _count_or_null(aggregate) if is_null else None
                 name = None
@@ -437,8 +711,6 @@ def use_spark_nulls_in_pivots(
                 if count and rewrite:
                     aggregate.replace(exp.alias_(count, name, quoted=True) if name else count)
                 is_null = is_null and count is not None
-            elif isinstance(aggregate, exp.Anonymous) and aggregate.find(exp.AggFunc):
-                is_null = False
             if not is_null:
                 pivot.set("has_other_values", True)
 

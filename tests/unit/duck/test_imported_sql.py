@@ -3,6 +3,7 @@ Queries that a DuckDB session reads into a DataFrame and exports again.
 """
 
 import datetime
+from decimal import Decimal
 
 import duckdb
 import pytest
@@ -11,6 +12,7 @@ from packaging.version import Version
 from sqlglot import exp, parse_one
 from sqlglot.errors import OptimizeError
 
+from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.duckdb import DuckDBSession
 
 SQLGLOT_VERSION = Version(sqlglot.__version__)  # type: ignore
@@ -21,6 +23,11 @@ DUCKDB_DIALECT = f"duckdb, version={duckdb.__version__}"
 @pytest.fixture
 def session():
     return DuckDBSession()
+
+
+@pytest.fixture
+def duckdb_output_session():
+    return DuckDBSession.builder.config("sqlframe.output.dialect", "duckdb").getOrCreate()
 
 
 @pytest.mark.parametrize("source", ["cte", "view"])
@@ -2326,3 +2333,377 @@ def test_view_sibling_column_and_dotted_qualifier_with_outer_cte(session, qualif
     for optimize in (True, False):
         result = session._conn.execute(df.sql(dialect="duckdb", optimize=optimize))
         assert result.fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize(
+    "aggregations, expected_row, expected_cols",
+    [
+        ("MAX(x)", (None, 1), ["a", "b"]),
+        ("COUNT(x) AS n, MAX(x) AS m", (None, None, 1, 1), ["a_n", "a_m", "b_n", "b_m"]),
+    ],
+)
+def test_rendering_pivot_does_not_evaluate_sequence_in_spark_sql(
+    duckdb_output_session, qualify, aggregations, expected_row, expected_cols
+):
+    session = duckdb_output_session
+    query = (
+        "WITH src AS (SELECT NEXTVAL('sq') AS x, 9 AS y) "
+        f"SELECT * FROM src PIVOT ({aggregations} FOR y IN (7 AS a, 9 AS b))"
+    )
+    conn = session._conn
+
+    def reset_sequence():
+        conn.execute("DROP SEQUENCE IF EXISTS sq")
+        conn.execute("CREATE SEQUENCE sq START 1")
+
+    def last_value():
+        return conn.execute(
+            "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'sq'"
+        ).fetchone()[0]
+
+    reset_sequence()
+    df = session.sql(query, qualify=qualify)
+    assert last_value() is None
+
+    # Repeated rendering across dialects and optimization modes must not advance the sequence
+    for _ in range(2):
+        _ = df.sql()
+        spark_opt = df.sql(dialect="spark", optimize=True)
+        spark_unopt = df.sql(dialect="spark", optimize=False)
+        _ = df.sql(dialect="duckdb", optimize=True)
+        _ = df.sql(dialect="duckdb", optimize=False)
+        assert last_value() is None
+        for spark_sql in (spark_opt, spark_unopt):
+            parsed = parse_one(spark_sql, read="spark")
+            assert "TYPEOF" not in spark_sql.upper()
+            if "COUNT" in aggregations:
+                assert parsed.find(exp.Count) is not None
+                assert parsed.find(exp.Sum) is None
+
+    reset_sequence()
+    rows = df.collect()
+    assert rows == [expected_row]
+    assert rows[0].__fields__ == expected_cols
+    assert last_value() == 1
+
+    for render in (
+        lambda: df.sql(),
+        lambda: df.sql(dialect="duckdb", optimize=True),
+        lambda: df.sql(dialect="duckdb", optimize=False),
+    ):
+        reset_sequence()
+        sql = render()
+        assert last_value() is None
+        result = conn.execute(sql)
+        assert result.fetchall() == [expected_row]
+        assert [column[0] for column in result.description] == expected_cols
+        assert last_value() == 1
+
+
+def test_rendering_range_nextval_pivot_matches_direct_duckdb_calls(duckdb_output_session):
+    session = duckdb_output_session
+    query = (
+        "WITH src AS (SELECT i AS x, 9 AS y FROM range(NEXTVAL('sq')) AS t(i)) "
+        "SELECT * FROM src PIVOT (COUNT(x) FOR y IN (7 AS a, 9 AS b))"
+    )
+    conn = session._conn
+
+    def reset_sequence():
+        conn.execute("DROP SEQUENCE IF EXISTS sq")
+        conn.execute("CREATE SEQUENCE sq START 1")
+
+    def last_value():
+        return conn.execute(
+            "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'sq'"
+        ).fetchone()[0]
+
+    reset_sequence()
+    direct_rows = conn.execute(query).fetchall()
+    baseline_calls = last_value()
+    assert direct_rows == [(0, baseline_calls)]
+
+    reset_sequence()
+    df = session.sql(query, qualify=False)
+    for _ in range(2):
+        _ = df.sql()
+        _ = df.sql(dialect="spark", optimize=True)
+        _ = df.sql(dialect="spark", optimize=False)
+        _ = df.sql(dialect="duckdb", optimize=True)
+        _ = df.sql(dialect="duckdb", optimize=False)
+        assert last_value() is None
+
+    reset_sequence()
+    rows = df.collect()
+    assert rows == [(None, baseline_calls)]
+    assert rows[0].__fields__ == ["a", "b"]
+    assert last_value() == baseline_calls
+
+    for render in (
+        lambda: df.sql(),
+        lambda: df.sql(dialect="duckdb", optimize=True),
+        lambda: df.sql(dialect="duckdb", optimize=False),
+    ):
+        reset_sequence()
+        sql = render()
+        assert last_value() is None
+        result = conn.execute(sql)
+        assert result.fetchall() == [(None, baseline_calls)]
+        assert [column[0] for column in result.description] == ["a", "b"]
+        assert last_value() == baseline_calls
+
+
+def test_pivot_count_on_unresolved_source_respects_runtime_type(duckdb_output_session):
+    session = duckdb_output_session
+    query = "SELECT * FROM unknown_src PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b))"
+    # Render before unknown_src exists in DuckDB or the catalog schema
+    df_unqual = session.sql(query, qualify=False)
+    pre_rendered = [("unqual_unopt", df_unqual.sql(dialect="duckdb", optimize=False))]
+    if SQLGLOT_VERSION < Version("30.24"):
+        pre_rendered.append(("unqual_default", df_unqual.sql()))
+        pre_rendered.append(("unqual_opt", df_unqual.sql(dialect="duckdb", optimize=True)))
+        df_qual = session.sql(query, qualify=True)
+        pre_rendered.append(("qual_default", df_qual.sql()))
+        pre_rendered.append(("qual_opt", df_qual.sql(dialect="duckdb", optimize=True)))
+        pre_rendered.append(("qual_unopt", df_qual.sql(dialect="duckdb", optimize=False)))
+
+    spark_sql = df_unqual.sql(dialect="spark", optimize=False)
+    assert "TYPEOF" not in spark_sql.upper()
+    assert parse_one(spark_sql, read="spark").find(exp.Count) is not None
+
+    cases = [
+        ("SELECT 42 AS x, 9 AS y", [(None, None, 1, 42)]),
+        ("SELECT DATE '2024-01-01' AS x, 9 AS y", [(0, None, 1, datetime.date(2024, 1, 1))]),
+        ("SELECT 'red' AS x, 9 AS y", [(0, None, 1, "red")]),
+        ("SELECT CAST(1.25 AS DECIMAL(10, 2)) AS x, 9 AS y", [(None, None, 1, Decimal("1.25"))]),
+        ("SELECT CAST(NULL AS INT) AS x, 9 AS y", [(None, None, 0, None)]),
+        ("SELECT CAST(NULL AS VARCHAR) AS x, 9 AS y", [(0, None, 0, None)]),
+    ]
+    for create_select, expected in cases:
+        session._conn.execute(f"CREATE OR REPLACE TABLE unknown_src AS {create_select}")
+        for _, sql in pre_rendered:
+            result = session._conn.execute(sql)
+            assert result.fetchall() == expected
+            assert [column[0] for column in result.description] == ["a_n", "a_m", "b_n", "b_m"]
+        rows = df_unqual.collect()
+        assert rows == expected
+        assert rows[0].__fields__ == ["a_n", "a_m", "b_n", "b_m"]
+
+
+def test_pivot_count_on_unresolved_source_with_unresolvable_sibling_raises(session):
+    query = (
+        "SELECT * FROM unknown_src "
+        "PIVOT (COUNT(x) AS n, MAX(unknown_udf(x)) FOR y IN (7 AS a, 9 AS b))"
+    )
+    df = session.sql(query, qualify=False)
+    with pytest.raises(UnsupportedOperationError):
+        df.sql(dialect="duckdb", optimize=False)
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize(
+    "aggregations, cols, native_row, spark_row",
+    [
+        ("COUNT(x)", ["a", "b"], (0, 1), (None, 1)),
+        (
+            "COUNT(x) AS n, MAX(x) AS m",
+            ["a_n", "a_m", "b_n", "b_m"],
+            (0, None, 1, 42),
+            (None, None, 1, 42),
+        ),
+    ],
+)
+def test_mixed_native_duckdb_and_spark_pivots_do_not_share_cte(
+    duckdb_output_session, qualify, aggregations, cols, native_row, spark_row
+):
+    session = duckdb_output_session
+    query = (
+        "WITH src AS (SELECT 42 AS x, 9 AS y) "
+        f"SELECT * FROM src PIVOT ({aggregations} FOR y IN (7 AS a, 9 AS b))"
+    )
+    native_df = session.sql(query, dialect="duckdb", qualify=qualify)
+    spark_df = session.sql(query, dialect="spark", qualify=qualify)
+
+    for combined, expected in (
+        (native_df.union(spark_df), [native_row, spark_row]),
+        (spark_df.union(native_df), [spark_row, native_row]),
+    ):
+        rows = combined.collect()
+        assert rows == expected
+        assert rows[0].__fields__ == cols
+        for sql in (
+            combined.sql(),
+            combined.sql(dialect="duckdb", optimize=True),
+            combined.sql(dialect="duckdb", optimize=False),
+        ):
+            result = session._conn.execute(sql)
+            assert result.fetchall() == expected
+            assert [column[0] for column in result.description] == cols
+
+    # Identical same-dialect plans still reuse the same CTE
+    native_df_2 = session.sql(query, dialect="duckdb", qualify=qualify)
+    spark_df_2 = session.sql(query, dialect="spark", qualify=qualify)
+    assert native_df.expression.ctes[-1].alias == native_df_2.expression.ctes[-1].alias
+    assert spark_df.expression.ctes[-1].alias == spark_df_2.expression.ctes[-1].alias
+    assert native_df.expression.ctes[-1].alias != spark_df.expression.ctes[-1].alias
+    for pair in (native_df.union(native_df_2), spark_df.union(spark_df_2)):
+        parsed = parse_one(pair.sql(dialect="duckdb", optimize=False), read="duckdb").assert_is(
+            exp.Query
+        )
+        union_tables = [t.name for t in parsed.ctes[-1].this.find_all(exp.Table)]
+        assert len(union_tables) == 2 and union_tables[0] == union_tables[1]
+    mixed_parsed = parse_one(
+        native_df.union(spark_df).sql(dialect="duckdb", optimize=False), read="duckdb"
+    ).assert_is(exp.Query)
+    mixed_tables = [t.name for t in mixed_parsed.ctes[-1].this.find_all(exp.Table)]
+    assert len(mixed_tables) == 2 and mixed_tables[0] != mixed_tables[1]
+
+
+@pytest.mark.parametrize(
+    "aggregations, select_cols",
+    [
+        ("COUNT(x)", ("a", "a")),
+        ("COUNT(x) AS n, MAX(x) AS m", ("a_n", "a_n")),
+    ],
+)
+def test_mixed_native_duckdb_and_spark_pivot_temp_views_cross_join(
+    duckdb_output_session, aggregations, select_cols
+):
+    session = duckdb_output_session
+    query = (
+        "WITH src AS (SELECT 42 AS x, 9 AS y) "
+        f"SELECT * FROM src PIVOT ({aggregations} FOR y IN (7 AS a, 9 AS b))"
+    )
+    session.sql(query, dialect="duckdb").createOrReplaceTempView("nativeq")
+    session.sql(query, dialect="spark").createOrReplaceTempView("sparkq")
+
+    native_col, spark_col = select_cols
+    for join_sql, expected, cols in (
+        (
+            f"SELECT nativeq.{native_col} AS d, sparkq.{spark_col} AS s FROM nativeq CROSS JOIN sparkq",
+            [(0, None)],
+            ["d", "s"],
+        ),
+        (
+            f"SELECT sparkq.{spark_col} AS s, nativeq.{native_col} AS d FROM sparkq CROSS JOIN nativeq",
+            [(None, 0)],
+            ["s", "d"],
+        ),
+    ):
+        df = session.sql(join_sql, qualify=True)
+        rows = df.collect()
+        assert rows == expected
+        assert rows[0].__fields__ == cols
+        for sql in (
+            df.sql(),
+            df.sql(dialect="duckdb", optimize=True),
+            df.sql(dialect="duckdb", optimize=False),
+        ):
+            result = session._conn.execute(sql)
+            assert result.fetchall() == expected
+            assert [column[0] for column in result.description] == cols
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize("where_clause", ["", "WHERE a_n = 0"])
+@pytest.mark.parametrize(
+    "rows_sql, columns, expected",
+    [
+        ("SELECT 42 AS x, 9 AS y", "a_n a_m b_n b_m", {(0, None, 1, "42")}),
+        ("SELECT -5 AS x, 9 AS y", "a_n a_m b_n b_m", {(0, None, 0, "-5")}),
+        ("SELECT CAST(NULL AS INT) AS x, 9 AS y", "a_n a_m b_n b_m", {(0, None, 0, None)}),
+        (
+            "SELECT g, CAST(x AS INT) AS x, y FROM (VALUES (1, NULL, 9), (2, -5, 9), (3, 42, 9)) AS t(g, x, y)",
+            "g a_n a_m b_n b_m",
+            {(1, 0, None, 0, None), (2, 0, None, 0, "-5"), (3, 0, None, 1, "42")},
+        ),
+    ],
+)
+def test_mixed_count_if_pivot_with_text_max_and_filter_in_spark_sql(
+    duckdb_output_session, qualify, source, where_clause, rows_sql, columns, expected
+):
+    session = duckdb_output_session
+    if source == "cte" and qualify and SQLGLOT_VERSION < Version("30.24"):
+        pytest.skip("SQLGlot can't qualify a pivoted CTE with another name")
+    query = (
+        "SELECT * FROM pv AS p PIVOT ("
+        "COUNT_IF(x > 0) AS n, MAX(CAST(x AS STRING)) AS m "
+        f"FOR y IN (7 AS a, 9 AS b)) {where_clause}"
+    )
+    if source == "view":
+        session.sql(rows_sql).createOrReplaceTempView("pv")
+    else:
+        query = f"WITH pv AS ({rows_sql}) {query}"
+
+    df = session.sql(query, qualify=qualify)
+
+    rows = df.collect()
+    assert set(rows) == expected
+    assert rows[0].__fields__ == columns.split()
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        result = session._conn.execute(sql)
+        assert set(result.fetchall()) == expected
+        assert [column[0] for column in result.description] == columns.split()
+    for optimize in (True, False):
+        spark_sql = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert spark_sql.find(exp.CountIf) is not None
+        assert spark_sql.find(exp.Case) is None
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+def test_count_if_pivot_cast_string_numeric_and_native_duckdb(session, qualify):
+    rows_sql = (
+        "SELECT g, CAST(x AS INT) AS x, y "
+        "FROM (VALUES (1, NULL, 9), (2, -5, 9), (3, 42, 9)) AS t(g, x, y)"
+    )
+    # CAST(COUNT_IF(...) AS STRING) uses Spark conditional-aggregation ('0' for missing)
+    df_str = session.sql(
+        f"WITH pv AS ({rows_sql}) "
+        "SELECT * FROM pv PIVOT (CAST(COUNT_IF(x > 0) AS STRING) FOR y IN (7 AS a, 9 AS b))",
+        qualify=qualify,
+    )
+    expected_str = {(1, "0", "0"), (2, "0", "0"), (3, "0", "1")}
+    assert set(df_str.collect()) == expected_str
+    for optimize in (True, False):
+        res = session._conn.execute(df_str.sql(dialect="duckdb", optimize=optimize))
+        assert set(res.fetchall()) == expected_str
+        assert parse_one(df_str.sql(dialect="spark", optimize=optimize), read="spark").find(
+            exp.CountIf
+        )
+
+    # Numeric-only COUNT_IF + MAX(x) stays PivotFirst (NULL for missing)
+    df_num = session.sql(
+        f"WITH pv AS ({rows_sql}) "
+        "SELECT * FROM pv PIVOT (COUNT_IF(x > 0) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b))",
+        qualify=qualify,
+    )
+    expected_num = {
+        (1, None, None, 0, None),
+        (2, None, None, 0, -5),
+        (3, None, None, 1, 42),
+    }
+    assert set(df_num.collect()) == expected_num
+    for optimize in (True, False):
+        res = session._conn.execute(df_num.sql(dialect="duckdb", optimize=optimize))
+        assert set(res.fetchall()) == expected_num
+
+    # Native DuckDB preserves NULL for missing COUNT_IF so WHERE a_n = 0 returns no rows
+    native_q = (
+        "WITH pv AS (SELECT 42 AS x, 9 AS y) "
+        "SELECT * FROM pv PIVOT ("
+        "COUNT_IF(x > 0) AS n, MAX(CAST(x AS VARCHAR)) AS m FOR y IN (7 AS a, 9 AS b)) "
+        "WHERE a_n = 0"
+    )
+    assert session._conn.execute(native_q).fetchall() == []
+    df_native = session.sql(native_q, dialect="duckdb", qualify=qualify)
+    assert df_native.collect() == []
+    for optimize in (True, False):
+        assert (
+            session._conn.execute(df_native.sql(dialect="duckdb", optimize=optimize)).fetchall()
+            == []
+        )

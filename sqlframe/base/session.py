@@ -889,10 +889,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                     ),
                 )
             if expression.find(exp.Pivot):
-                use_spark_nulls_in_pivots(
-                    expression, self._get_pivot_aggregate_types, rewrite=False
-                )
-                alias_pivoted_ctes(expression)
+                if sqlglot_version() < (30, 33):
+                    use_spark_nulls_in_pivots(
+                        expression, self._get_pivot_aggregate_types, rewrite=False
+                    )
+                    alias_pivoted_ctes(expression)
                 rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
         if quote_identifiers:
             quote_identifiers_func(expression, dialect=dialect)

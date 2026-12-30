@@ -5,7 +5,7 @@ from functools import cached_property
 
 from sqlglot import Dialect, exp, parse_one
 from sqlglot.dialects import DuckDB
-from sqlglot.errors import ParseError
+from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify as qualify_func
 
@@ -130,79 +130,44 @@ class DuckDBSession(
     def _get_pivot_aggregate_types(
         self, expression: exp.Expr, pivot: exp.Pivot
     ) -> t.Optional[t.List[t.Optional[exp.DataType]]]:
-        import duckdb
-
         probe = pivot_aggregates_query(pivot)
         if probe is None:
             return None
-        dialect, duckdb_v2 = self._duckdb_dialect()
-        probe_sql = super()._to_sql(probe, dialect=dialect)
-        if duckdb_v2 and " -> " in probe_sql:
-            parsed = parse_one(probe_sql, dialect="duckdb")
-            if parsed.find(exp.Lambda):
-                probe_sql = parsed.sql(dialect=dialect)
-
-        duckdb_types: t.Optional[t.List[t.Optional[exp.DataType]]] = None
-        resource_in_use = getattr(duckdb, "ResourceInUseException", None)
-        raw_types: t.Optional[t.List[str]] = None
         try:
-            raw_types = [str(dtype) for dtype in self._conn.sql(probe_sql).types]
-        except Exception as err:
-            if resource_in_use and isinstance(err, resource_in_use):
-                cursor = self._conn.cursor()
-                try:
-                    raw_types = [str(dtype) for dtype in cursor.sql(probe_sql).types]
-                except duckdb.Error:
-                    raw_types = None
-                finally:
-                    cursor.close()
-            elif not isinstance(err, duckdb.Error):
-                raise
-        if raw_types is not None and len(raw_types) == len(pivot.expressions):
-            duckdb_types = []
-            for raw in raw_types:
-                if raw.strip('"').upper() in ("NULL", "SQLNULL"):
-                    duckdb_types.append(exp.DataType.build("NULL"))
-                else:
-                    try:
-                        duckdb_types.append(exp.DataType.build(raw, dialect="duckdb"))
-                    except ParseError:
-                        duckdb_types.append(exp.DataType.build("UNKNOWN"))
-
-        spark_types: t.Optional[t.List[t.Optional[exp.DataType]]] = None
-        if duckdb_types is None or (
-            not duckdb_v2
-            and any(dt is not None and dt.is_type(exp.DataType.Type.INT) for dt in duckdb_types)
-        ):
+            qualified = qualify_func(
+                probe.copy(),
+                dialect="spark",
+                quote_identifiers=False,
+                identify=False,
+                validate_qualify_columns=False,
+                schema=self.catalog._schema,
+            )
+            annotated = annotate_types(qualified, dialect="spark", schema=self.catalog._schema)
+        except SqlglotError:
             try:
                 annotated = annotate_types(
-                    qualify_func(
-                        probe.copy(),
-                        dialect="spark",
-                        quote_identifiers=False,
-                        identify=False,
-                        schema=self.catalog._schema,
-                    ),
-                    dialect="spark",
+                    probe.copy(), dialect="spark", schema=self.catalog._schema
                 )
-                if len(annotated.selects) == len(pivot.expressions):
-                    spark_types = [sel.type for sel in annotated.selects]
-            except Exception:
-                spark_types = None
-
-        if duckdb_types is not None:
-            if spark_types is not None:
-                return [
-                    spark_dt
-                    if dt is not None
-                    and dt.is_type(exp.DataType.Type.INT)
-                    and spark_dt is not None
-                    and spark_dt.is_type(exp.DataType.Type.NULL)
+            except SqlglotError:
+                return None
+        if len(annotated.selects) != len(pivot.expressions):
+            return None
+        types = [sel.type for sel in annotated.selects]
+        if any(dt is None or dt.is_type(exp.DataType.Type.UNKNOWN) for dt in types):
+            try:
+                without_schema = annotate_types(qualified.copy(), dialect="spark")
+            except SqlglotError:
+                without_schema = None
+            if without_schema is not None and len(without_schema.selects) == len(types):
+                types = [
+                    alt.type
+                    if (dt is None or dt.is_type(exp.DataType.Type.UNKNOWN))
+                    and alt.type is not None
+                    and not alt.type.is_type(exp.DataType.Type.UNKNOWN)
                     else dt
-                    for dt, spark_dt in zip(duckdb_types, spark_types)
+                    for dt, alt in zip(types, without_schema.selects)
                 ]
-            return duckdb_types
-        return spark_types
+        return types
 
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
         dialect, duckdb_v2 = self._duckdb_dialect()
