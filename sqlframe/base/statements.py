@@ -835,9 +835,6 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
     for part, condition in checks:
-        # Other operations, such as casts, only matter if they can now select other rows. An UPDATE
-        # stored the same value with them before.
-        only_lists = not (is_new or (condition and selects_new_rows))
         for node in part.walk():
             if _is_regex_list_function(node):
                 pattern = node.expression or node.expressions[1]
@@ -848,7 +845,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                         if prepared_pattern is not None:
                             pattern_rewrites.append((prepared_pattern, normalized))
                             pattern.meta[IS_RIGHT] = True
-            difference = get_difference(node, session, condition, only_lists)
+            difference = get_difference(node, session, condition)
             if difference:
                 node = node_map.get(id(node), node)
                 raise _refuse(

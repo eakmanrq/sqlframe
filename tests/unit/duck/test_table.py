@@ -1445,24 +1445,327 @@ def test_update_that_could_store_other_values_than_spark(session, sent, values, 
     assert stored(session, "lists", "*") == before
 
 
-# These values decide nothing about the rows, and SQLFrame stored them before too.
+# Risky scalar values in UPDATE (both via a lookup in the value and via a lookup in WHERE) are
+# refused before DML so a corrected lookup cannot silently store wrong values.
+def _create_scalar_values_table(session):
+    session._execute(
+        "CREATE TABLE sv ("
+        "id INT, x INT, d DOUBLE[], a INT[], n INT, s VARCHAR[], num VARCHAR[], "
+        "dec DECIMAL(10, 2), v DOUBLE, txt VARCHAR, neg INT, pos INT, m MAP(INT, INT), "
+        "out_dbl DOUBLE, out_str VARCHAR, out_bool BOOLEAN)"
+    )
+    for row in [
+        (
+            1,
+            0,
+            [2.7, 9.5],
+            [30, 10],
+            0,
+            ["ab", "c"],
+            ["2.7"],
+            2.70,
+            2.7,
+            "abc",
+            -1,
+            2,
+            1,
+            -1.0,
+            "init",
+            False,
+        ),
+        (
+            2,
+            0,
+            [3.0, 2.0],
+            [30, 20],
+            2,
+            ["cd", "e"],
+            ["42"],
+            2.50,
+            3.0,
+            "def",
+            1,
+            2,
+            1,
+            -1.0,
+            "init",
+            False,
+        ),
+        (
+            9,
+            0,
+            [700.2, 1.0],
+            [7, 1],
+            1,
+            ["zz", "a"],
+            ["7"],
+            700.20,
+            700.2,
+            "zz",
+            1,
+            2,
+            2,
+            -1.0,
+            "init",
+            False,
+        ),
+    ]:
+        session._cur.execute(
+            "INSERT INTO sv VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, MAP([1], [?]), ?, ?, ?)",
+            row,
+        )
+
+
+RISKY_SCALAR_VALUES = {
+    # 2.7 rounds to 3 instead of 2 (Spark cuts the fraction off).
+    "cast double in value": (
+        lambda t: {"out_dbl": t["d"][0].cast("int") + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "cast double via where lookup": (
+        lambda t: {"out_dbl": t["v"].cast("int") + 0},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+    "cast text in value": (
+        lambda t: {"out_dbl": t["num"][0].cast("int") + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "cast in when value": (
+        lambda t: {"out_dbl": F.when(t["d"][0].cast("int") == 3, 1.0).otherwise(0.0) + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "cast in unchanged where next to changed value": (
+        lambda t: {"x": t["a"][0] + t["m"][1]},
+        lambda t: t["v"].cast("int") == 3,
+        "rounds a fraction",
+    ),
+    # DuckDB returns infinity instead of NULL for division by 0.
+    "division by zero column in value": (
+        lambda t: {"out_dbl": t["a"][0] / t["n"] + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "division by 0",
+    ),
+    "division by zero column via where lookup": (
+        lambda t: {"out_dbl": t["v"] / t["n"]},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "division by 0",
+    ),
+    "division by zero literal in value": (
+        lambda t: {"out_dbl": t["a"][0] / F.lit(0) + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "division by 0",
+    ),
+    "decimal division scale via where lookup": (
+        lambda t: {"out_dbl": (t["dec"] / 3) + 0},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "the last digits",
+    ),
+    # Substring from 0 or negative length in left().
+    "substring from 0 in value": (
+        lambda t: {"out_dbl": F.length(F.substring(t["s"][0], 0, 2)) + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "a start of 0",
+    ),
+    "substring from 0 via where lookup": (
+        lambda t: {"out_dbl": F.length(F.substring(t["txt"], 0, 2)) + 0},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "a start of 0",
+    ),
+    "left negative length in value": (
+        lambda t: {"out_dbl": F.length(F.left(t["s"][0], t["neg"])) + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "below 0",
+    ),
+    # Struct comparisons with different field names or NULL ordering.
+    "struct comparison in value": (
+        lambda t: {"out_dbl": F.when(F.struct(t["n"]) < F.struct(t["id"]), t["a"][0]) + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "the names of their fields",
+    ),
+    "struct comparison via where lookup": (
+        lambda t: {"out_bool": F.struct(t["n"]) < F.struct(t["id"])},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "the names of their fields",
+    ),
+    # Multiple assignments: one safe, one unsafe — the entire UPDATE must stop before DML.
+    "multiple assignments with one unsafe": (
+        lambda t: {"x": t["a"][0] + t["m"][1], "out_dbl": t["d"][0].cast("int") + t["m"][1]},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "multiple assignments with predicate lookup": (
+        lambda t: {"x": F.lit(5), "out_dbl": t["v"].cast("int") + 0},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+}
+
+
 @pytest.mark.parametrize(
-    "value, expected",
-    [
-        (lambda t: (t["f"][0] * 2).cast("int") + t["m"][1], 12),
-        (lambda t: F.length(F.substring(t["s"][0], 0, 2)) + t["m"][1], 6),
-        (lambda t: t["a"][0] / t["i"] + t["m"][1], 6),
-        (lambda t: F.when(F.struct(t["i"]) != F.struct(t["x"]), t["a"][0]) + t["m"][1], 35),
-    ],
-    ids=["cast", "substring", "division", "structs"],
+    "values, condition, reason", RISKY_SCALAR_VALUES.values(), ids=RISKY_SCALAR_VALUES
 )
-def test_update_with_scalar_value_still_runs(session, value, expected):
-    df = session.table("lists")
+def test_update_with_risky_scalar_value_is_refused(session, sent, values, condition, reason):
+    _create_scalar_values_table(session)
+    df = session.table("sv")
+    before = stored(session, "sv", "*")
+    sent.clear()
 
-    # This cast could select other rows than in Spark, but they would be the same as before.
-    df.update({"x": value(df)}, where=df["i"].cast("double").cast("int") == 30).execute()
+    with pytest.raises(ValueError, match="no rows were changed") as error:
+        df.update(values(df), where=condition(df)).execute()
 
-    assert stored(session, "lists") == [(1, expected), (4, 0), (9, 0)]
+    assert reason in str(error.value)
+    assert "F.element_at" in str(error.value)
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "sv", "*") == before
+
+
+def test_merge_with_risky_scalar_value_is_refused(session, sent):
+    skip_without_merge()
+    _create_scalar_values_table(session)
+    session._execute("CREATE TABLE sv_src AS SELECT * FROM sv")
+    target, source = session.table("sv"), session.table("sv_src")
+    before = stored(session, "sv", "*")
+
+    for clauses, reason in [
+        (
+            [
+                WhenMatched(target["id"] == 2).update({"x": F.lit(5)}),
+                WhenMatched((target["a"][0] == 30) & (target["m"][1] == 1)).update(
+                    {"out_dbl": source["v"].cast("int") + 0}
+                ),
+            ],
+            "rounds a fraction",
+        ),
+        (
+            [
+                WhenMatched(target["id"] == 1).update({"x": F.lit(5)}),
+                WhenNotMatched((source["a"][0] == 30) & (source["m"][1] == 1)).insert(
+                    {"id": source["id"] + 100, "out_dbl": source["v"] / source["n"]}
+                ),
+            ],
+            "division by 0",
+        ),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            target.merge(source, target["id"] == source["id"], clauses).execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "sv", "*") == before
+
+
+@pytest.mark.parametrize(
+    "values, condition, col, expected",
+    [
+        (
+            lambda t: {"out_dbl": F.floor(t["d"][0]).cast("int") + 0},
+            lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_dbl",
+            [(1, 2.0), (2, 3.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": t["a"][0].cast("bigint") + 0},
+            lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_dbl",
+            [(1, 30.0), (2, 30.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": F.length(F.substring(t["s"][0], 1, 2)) + 0},
+            lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_dbl",
+            [(1, 2.0), (2, 2.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": t["a"][0] / 2},
+            lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_dbl",
+            [(1, 15.0), (2, 15.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": t["a"][0] / F.nullif(t["n"], F.lit(0))},
+            lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_dbl",
+            [(1, None), (2, 15.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": F.try_divide(t["a"][0], t["n"]) + 0},
+            lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_dbl",
+            [(1, None), (2, 15.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {
+                "out_dbl": F.when(t["n"] != 0, t["a"][0] / t["n"]).otherwise(F.lit(0.0)) + 0
+            },
+            lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_dbl",
+            [(1, 0.0), (2, 15.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": t["a"][0] / t["n"]},
+            lambda t: (t["n"] != 0) & (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_dbl",
+            [(1, -1.0), (2, 15.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_bool": F.struct(t["a"][0].alias("v")) == F.struct(t["pos"].alias("v"))},
+            lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+            "out_bool",
+            [(1, False), (2, False), (9, False)],
+        ),
+    ],
+    ids=[
+        "floor cast",
+        "int to bigint",
+        "substring from 1",
+        "div by constant",
+        "div by nullif",
+        "try_divide",
+        "when-guarded div",
+        "where-guarded div",
+        "struct eq same fields",
+    ],
+)
+def test_update_with_safe_scalar_alternatives_still_runs(session, values, condition, col, expected):
+    _create_scalar_values_table(session)
+    df = session.table("sv")
+    df.update(values(df), where=condition(df)).execute()
+    assert stored(session, "sv", f"id, {col}") == expected
+
+
+def test_update_unaffected_scalar_controls_still_run(session, sent):
+    # No lookup at all: completely unaffected.
+    _create_scalar_values_table(session)
+    df = session.table("sv")
+    df.update({"out_dbl": df["v"].cast("int") + 0}, where=df["id"] == 1).execute()
+    assert stored(session, "sv", "id, out_dbl") == [(1, 3.0), (2, -1.0), (9, -1.0)]
+
+    # Explicit element_at() way-out: untouched.
+    session._execute("DROP TABLE sv")
+    _create_scalar_values_table(session)
+    df = session.table("sv")
+    df.update({"out_dbl": F.element_at(df["d"], 1).cast("int") + 0}, where=df["id"] == 1).execute()
+    assert stored(session, "sv", "id, out_dbl") == [(1, 3.0), (2, -1.0), (9, -1.0)]
+
+    # Standalone array-only cast in value: refused on SQLGlot >= 30.41 (where d[0] changed),
+    # unchanged on SQLGlot < 30.41 (where d[0] was already d[1]).
+    session._execute("DROP TABLE sv")
+    _create_scalar_values_table(session)
+    df = session.table("sv")
+    before = stored(session, "sv", "*")
+    if UNKNOWN_IS_MAP:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed.*rounds a fraction"):
+            df.update({"out_dbl": df["d"][0].cast("int") + 0}, where=df["id"] == 1).execute()
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "sv", "*") == before
+    else:
+        df.update({"out_dbl": df["d"][0].cast("int") + 0}, where=df["id"] == 1).execute()
+        assert stored(session, "sv", "id, out_dbl") == [(1, 3.0), (2, -1.0), (9, -1.0)]
 
 
 def test_independent_values(session):
@@ -1473,6 +1776,15 @@ def test_independent_values(session):
 
     # Spark stores 1 as `i`, but this value is the same as before.
     assert stored(session, "lists", "id, x, i") == [(1, 35, 2), (4, 0, 0), (9, 0, 0)]
+
+    # An independent unchanged scalar assignment alongside a safe changed assignment also runs.
+    session._execute("DROP TABLE IF EXISTS sv")
+    _create_scalar_values_table(session)
+    sv = session.table("sv")
+    sv.update(
+        {"x": sv["a"][0] + sv["m"][1], "out_dbl": sv["v"].cast("int") + 0}, where=sv["id"] == 1
+    ).execute()
+    assert stored(session, "sv", "id, x, out_dbl") == [(1, 31, 3.0), (2, 0, -1.0), (9, 0, -1.0)]
 
 
 @pytest.mark.parametrize(
