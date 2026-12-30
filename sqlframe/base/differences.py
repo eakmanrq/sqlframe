@@ -119,7 +119,9 @@ def get_difference(
     if not is_duckdb and not session._is_postgres:
         return None
     get_engine_difference = _get_duckdb_difference if is_duckdb else _get_postgres_difference
-    difference = _get_shared_difference(node, condition) or get_engine_difference(node, condition)
+    difference = _get_shared_difference(node, condition, is_duckdb) or get_engine_difference(
+        node, condition
+    )
     if difference or only_lists:
         return difference
     return (
@@ -130,7 +132,9 @@ def get_difference(
     )
 
 
-def _get_shared_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
+def _get_shared_difference(
+    node: exp.Expr, condition: t.Optional[exp.Expr], is_duckdb: bool
+) -> t.Optional[str]:
     name = _get_name(node)
     if _is_wrong_slice(node):
         return "`slice` can return more or fewer elements"
@@ -142,6 +146,7 @@ def _get_shared_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
         ):
             return "SQLFrame ignores the limit of `split`"
     if is_split or isinstance(node, exp.RegexpExtractAll):
+        text = node.expressions[0] if isinstance(node, exp.Anonymous) else node.this
         pattern = node.expression or node.expressions[1]
         parts = PATTERN_PART.findall(pattern.name) if pattern.is_string else ["."]
         if any(part in (".", "$", "\\Z") for part in parts):
@@ -155,6 +160,12 @@ def _get_shared_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
             return "`split` returns one element less if the pattern can match an empty text"
         if any(part in ("\\b", "\\B") for part in parts):
             return "`\\b` and `\\B` in a pattern don't match the edge of a word in the same way"
+        if IS_RIGHT not in pattern.meta and has_whitespace_class(parts):
+            is_safe_text = text.is_string and (
+                "\x0b" not in text.name if is_duckdb else text.name.isascii()
+            )
+            if not is_safe_text:
+                return "`\\s` and `\\S` in a pattern don't match the same whitespace characters"
 
     is_overlap = isinstance(node, exp.ArrayOverlaps) or (
         isinstance(node, exp.GT)
@@ -816,6 +827,18 @@ def _can_count_down(series: exp.Expr) -> bool:
     if start and stop and start.is_int and stop.is_int:
         return start.to_py() > stop.to_py()
     return True
+
+
+def has_whitespace_class(parts: t.List[str]) -> bool:
+    """Whether a pattern uses `\\s` or `\\S`, including inside a character class `[...]`."""
+    for part in parts:
+        if part in ("\\s", "\\S"):
+            return True
+        if part.startswith("["):
+            inner = re.findall(r"\\.|.", part[1:-1], re.DOTALL)
+            if any(token in ("\\s", "\\S") for token in inner):
+                return True
+    return False
 
 
 def _can_match_nothing(pattern: str) -> bool:
