@@ -881,6 +881,7 @@ SAFE = {
     "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
     "split by a pattern": lambda t: F.size(F.split(F.lit("a, b;c"), r"\s*,\s*|;")) == 3,
     "split by escaped backslash and b": lambda t: F.size(F.split(F.lit(r"a\bb"), r"\\b")) == 2,
+    "split by escaped backslash and s": lambda t: F.size(F.split(F.lit(r"a\sb"), r"\\s")) == 2,
     "split by class with flag text": lambda t: F.size(F.split(F.lit("a?b"), "[(?i)]")) == 2,
     "limit of split below 0": lambda t: F.split(F.lit("a,b,c"), ",", -1)[1] == "b",
     "element before the limit of split": lambda t: F.split(F.lit("a,b,c"), ",", 3)[1] == "b",
@@ -1295,3 +1296,57 @@ def test_independent_values(session):
 
     # Spark stores 1 as `i`, but this value is the same as before.
     assert stored(session, "lists", "id, x, i") == [(1, 35, 2), (4, 0, 0), (9, 0, 0)]
+
+
+@pytest.mark.parametrize(
+    "condition, ids",
+    [
+        (lambda t: F.size(F.split(t["txt"], r"\s+")) == 2, [1, 2]),
+        (lambda t: F.size(F.split(t["txt"], r"\S+")) == 3, [1, 2]),
+        (lambda t: F.size(F.split(t["txt"], r"[\s,]+")) == 2, [1, 2, 4]),
+        (lambda t: F.size(F.split(t["txt"], r"[^\s]+")) == 3, [1, 2]),
+        (lambda t: F.size(F.split(t["txt"], r"\s*,\s*")) == 2, [4]),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit(r"\s+"), 0)) == 1, [1, 2]),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit(r"\S+"), 0)) == 2, [1, 2]),
+    ],
+    ids=[
+        "split \\s+",
+        "split \\S+",
+        "split [\\s,]+",
+        "split [^\\s]+",
+        "split \\s*,\\s*",
+        "extract_all \\s+",
+        "extract_all \\S+",
+    ],
+)
+def test_whitespace_patterns_match_spark(session, condition, ids):
+    session._execute("CREATE TABLE ws (id INT, x INT, a INT[], m MAP(INT, INT), txt VARCHAR)")
+    for row in [
+        (1, 0, [30], 5, "a b"),
+        (2, 0, [30], 5, "a\x0bb"),
+        (3, 0, [30], 5, "a\u00a0b"),
+        (4, 0, [30], 5, "a,b"),
+        (9, 0, [7], 9, "a b"),
+    ]:
+        session._cur.execute("INSERT INTO ws VALUES (?, ?, ?, MAP([1], [?]), ?)", row)
+
+    check(session, "ws", lambda t: ((t["a"][0] == 30) & (t["m"][1] == 5)) & condition(t), ids)
+
+
+@pytest.mark.parametrize("pattern", [r"[\S,]+", r"(?x)\s+"])
+def test_unrewritable_whitespace_pattern_is_refused(session, sent, pattern):
+    session._execute("CREATE TABLE ws (id INT, x INT, a INT[], m MAP(INT, INT), txt VARCHAR)")
+    session._cur.execute(
+        "INSERT INTO ws VALUES (?, ?, ?, MAP([1], [?]), ?)", (1, 0, [30], 5, "a\x0bb")
+    )
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 5)
+    check_refused(
+        session,
+        sent,
+        "ws",
+        lambda t: changing(t) & (F.size(F.split(t["txt"], pattern)) == 2),
+        "whitespace characters",
+    )
+    # Without a changed lookup, the statement stays unchanged and still runs.
+    unchanged = lambda t: (F.element_at(t["a"], 1) == 30) & (F.size(F.split(t["txt"], r"\s+")) == 2)
+    check(session, "ws", unchanged, [])

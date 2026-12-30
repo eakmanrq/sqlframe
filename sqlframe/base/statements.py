@@ -14,6 +14,7 @@ type of `x`, and a wrong number makes a statement write other rows. That is why
 
 from __future__ import annotations
 
+import re
 import typing as t
 
 from sqlglot import exp
@@ -29,8 +30,10 @@ from sqlglot.schema import MappingSchema
 from sqlframe.base.differences import (
     DIFFERENCE,
     IS_RIGHT,
+    PATTERN_PART,
     SQLGLOT_VERSION,
     get_difference,
+    has_whitespace_class,
     mark_positions_of_lambdas,
 )
 from sqlframe.base.lambdas import had_ambiguous_parameter, rename_ambiguous_parameters
@@ -46,6 +49,8 @@ if t.TYPE_CHECKING:
 
 ARRAY = exp.DataType.Type.ARRAY
 UNKNOWN = exp.DataType.Type.UNKNOWN
+_SPARK_WHITESPACE = r" \t\n\x0b\f\r"
+_UNSAFE_WHITESPACE_FLAGS = re.compile(r"\(\?[a-zA-Z]*[xU]")
 
 WAY_OUT = (
     " To run it anyway, use `F.element_at(array, position + 1)` or `F.element_at(map, key)` instead of "
@@ -377,6 +382,62 @@ def _count_from_one(lookup: exp.Bracket, session: _BaseSession) -> None:
     lookup.set("offset", offset)
 
 
+def _normalize_whitespace_pattern(pattern: str) -> t.Optional[str]:
+    """
+    Rewrite `\\s` and `\\S` to Spark's exact ASCII whitespace class `[ \\t\\n\\x0b\\f\\r]`, so
+    DuckDB (which omits `\\x0b`) and Postgres (whose `\\s` is locale-dependent) match Spark.
+    Returns None if the pattern uses constructs that can't be safely rewritten.
+    """
+    parts = PATTERN_PART.findall(pattern)
+    if not has_whitespace_class(parts):
+        return None
+    if any(part in ("\\Q", "[]", "[^]") for part in parts):
+        return None
+    unclassed = "".join(part for part in parts if not part.startswith(("[", "\\")))
+    if _UNSAFE_WHITESPACE_FLAGS.search(unclassed):
+        return None
+
+    rewritten: t.List[str] = []
+    for part in parts:
+        if part == "\\s":
+            rewritten.append(f"[{_SPARK_WHITESPACE}]")
+        elif part == "\\S":
+            rewritten.append(f"[^{_SPARK_WHITESPACE}]")
+        elif part.startswith("["):
+            inner = re.findall(r"\\.|.", part[1:-1], re.DOTALL)
+            if "\\S" in inner:
+                if inner == ["\\S"]:
+                    rewritten.append(f"[^{_SPARK_WHITESPACE}]")
+                elif inner == ["^", "\\S"]:
+                    rewritten.append(f"[{_SPARK_WHITESPACE}]")
+                else:
+                    return None
+            elif "\\s" in inner:
+                for idx, token in enumerate(inner):
+                    if token != "\\s":
+                        continue
+                    is_range_end = (
+                        idx >= 2 and inner[idx - 1] == "-" and not (idx == 2 and inner[0] == "^")
+                    )
+                    is_range_start = idx + 2 < len(inner) and inner[idx + 1] == "-"
+                    if is_range_end or is_range_start:
+                        return None
+                rewritten.append(
+                    "[" + "".join(_SPARK_WHITESPACE if tok == "\\s" else tok for tok in inner) + "]"
+                )
+            else:
+                rewritten.append(part)
+        else:
+            rewritten.append(part)
+    return "".join(rewritten)
+
+
+def _is_regex_list_function(node: exp.Expr) -> bool:
+    return isinstance(node, (exp.RegexpSplit, exp.RegexpExtractAll)) or (
+        isinstance(node, exp.Anonymous) and node.name.upper() == "REGEXP_SPLIT_TO_ARRAY"
+    )
+
+
 def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     """
     Get an UPDATE, DELETE or MERGE ready for SQLGlot's generator.
@@ -440,14 +501,25 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     checked_values = [part for part in values if selects_new_rows or is_changed(part)]
     checks = [(part, part) for *_, part in conditions if selects_new_rows or checked_values]
     checks += [(part, None) for *_, part in checked_values]
+    node_map = {id(typed_node): node for typed_node, node in typed_nodes}
+    pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
     for part, condition in checks:
         # Other operations, such as casts, only matter if they can now select other rows. An UPDATE
         # stored the same value with them before.
         only_lists = not (is_new or (condition and selects_new_rows))
         for node in part.walk():
+            if _is_regex_list_function(node):
+                pattern = node.expression or node.expressions[1]
+                if pattern.is_string:
+                    normalized = _normalize_whitespace_pattern(pattern.name)
+                    if normalized is not None:
+                        prepared_pattern = node_map.get(id(pattern))
+                        if prepared_pattern is not None:
+                            pattern_rewrites.append((prepared_pattern, normalized))
+                            pattern.meta[IS_RIGHT] = True
             difference = get_difference(node, session, condition, only_lists)
             if difference:
-                node = next((x for typed_node, x in typed_nodes if typed_node is node), node)
+                node = node_map.get(id(node), node)
                 raise _refuse(
                     f"`{node.sql(session.input_dialect)}` can have another result on "
                     f"{type(engine).__name__} than in Spark: {difference}. The statement could "
@@ -457,7 +529,11 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     problem = next(filter(None, problems), None)
     if problem and is_new:
         raise _refuse(problem)
-    return statement if problem else prepared
+    if problem:
+        return statement
+    for prepared_pattern, normalized in pattern_rewrites:
+        prepared_pattern.set("this", normalized)
+    return prepared
 
 
 def _refuse(reason: str) -> ValueError:
