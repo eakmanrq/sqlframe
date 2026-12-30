@@ -30,6 +30,7 @@ from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
+    find_lambda_names,
     parenthesize_bitwise_not,
     replace_id_value,
 )
@@ -429,6 +430,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         view_columns = {name: cte.this.named_selects for name, cte in (views or {}).items()}
         tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF) if views else []
         aliases = {table.alias_or_name for table in tables if table.alias or table.args.get("db")}
+        if views:
+            aliases.update(find_lambda_names(expression))
 
         def reads_outer_table(select: exp.Select, view: str) -> bool:
             """Whether a query also reads columns of an outer table with the name of its view."""

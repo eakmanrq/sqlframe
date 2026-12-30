@@ -370,8 +370,8 @@ def rename_lambda_parameters(expression: exp.Expr, view_columns: t.Iterable[str]
     """
     Rename the parameters of lambdas that DuckDB can take for a table or column.
 
-    In Spark, `a.b` reads a field of the parameter `a`. DuckDB first looks for a table or column with
-    this name. `view_columns` has those of the temporary views that the query reads.
+    In other databases, `a.b` reads a field of the parameter `a`. DuckDB first looks for a table or
+    column with this name. `view_columns` has those of the temporary views that the query reads.
     """
     if not expression.find(exp.Lambda):
         return
@@ -411,6 +411,20 @@ def _is_field_name(identifier: exp.Identifier) -> bool:
         or (isinstance(parent, exp.PropertyEQ) and key == "this")
         or key == "alias"
     )
+
+
+def find_lambda_names(expression: exp.Expr) -> t.Set[str]:
+    """
+    Find names in front of a field that SQLGlot takes for the parameter of a lambda.
+
+    In SQL for DuckDB, `a.b` can also be a column of a table `a`. DuckDB looks for that first.
+    """
+    return {
+        field.this.name
+        for function in expression.find_all(exp.Lambda)
+        for field in function.find_all(exp.Dot)
+        if isinstance(field.this, exp.Identifier)
+    }
 
 
 def alias_pivoted_ctes(expression: exp.Expr) -> None:
@@ -571,6 +585,17 @@ def has_unknown_columns(expression: exp.Expr) -> bool:
                 if column.name not in columns and "*" not in columns:
                     return True
     return False
+
+
+def has_unclear_names(expression: exp.Expr, schema: Schema) -> bool:
+    """Whether only DuckDB can tell what a name means. SQLGlot would guess it or raise an error."""
+    lambda_names = find_lambda_names(expression)
+    tables = expression.find_all(exp.Table, exp.Subquery)
+    return (
+        any(table.alias_or_name in lambda_names for table in tables)
+        or has_repeated_aliases(expression)
+        or any(is_unclear for _, is_unclear in find_columns_of_outer_ctes(expression, schema))
+    )
 
 
 def has_repeated_aliases(expression: exp.Expr) -> bool:

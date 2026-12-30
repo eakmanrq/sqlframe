@@ -1355,6 +1355,62 @@ def test_lambda_with_the_name_of_a_table(session, query, expected, source, quali
 
 @pytest.mark.parametrize("qualify", [True, False])
 @pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT list_transform(src.items, src -> src.g + 1) AS l FROM src", ([13, 13],)),
+        ("SELECT g, list_transform(items, src -> src.g + 1) AS l FROM src", (12, [13, 13])),
+        ("SELECT list_transform(o.items, o -> o.g + 1) AS l FROM src AS o", ([13, 13],)),
+        (
+            "SELECT list_transform(d.items, d -> d.g + 1) AS l FROM (SELECT * FROM src) AS d",
+            ([13, 13],),
+        ),
+        (
+            "SELECT list_transform([items], z -> list_transform(z, src -> src.g + 1)) AS l FROM src",
+            ([[13, 13]],),
+        ),
+        ("SELECT list_transform(src.items, src -> src.z + 1) AS l FROM src", ([5, 7],)),
+    ],
+)
+def test_lambda_with_the_name_of_a_table_in_duckdb_sql(session, query, expected, source, qualify):
+    # DuckDB looks for a column of the table first
+    table = "SELECT 12 AS g, [{'g': 4, 'z': 4}, {'g': 6, 'z': 6}] AS items"
+    if source == "view":
+        session.sql(table, dialect="duckdb").createOrReplaceTempView("src")
+    else:
+        query = f"WITH src AS ({table}) {query}"
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    assert df.collect() == [expected]
+    for optimize in (True, False):
+        sql = df.sql(dialect=DUCKDB_DIALECT, optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [expected]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT transform(items, src -> src.g + 1) AS l FROM src",
+        "SELECT transform(src.items, src -> src.g + 1) AS l FROM src",
+        "WITH a AS (SELECT g, items FROM src) SELECT transform(items, a -> a.g + 1) AS l FROM a",
+    ],
+)
+def test_lambda_with_the_name_of_a_table_in_trino_sql(session, query, qualify):
+    table = "SELECT 12 AS g, [{'g': 4}, {'g': 6}] AS items"
+    session.sql(table, dialect="duckdb").createOrReplaceTempView("src")
+
+    df = session.sql(query, dialect="trino", qualify=qualify)
+
+    assert df.collect() == [([5, 7],)]
+    for optimize in (True, False):
+        sql = df.sql(dialect=DUCKDB_DIALECT, optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [([5, 7],)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
 def test_lambda_next_to_a_field_of_a_structure(session, source, qualify):
     table = "SELECT STRUCT(7 AS z) AS s"
     items = "array(struct(struct(4 AS z) AS s))"

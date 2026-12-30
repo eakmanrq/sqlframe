@@ -37,8 +37,7 @@ from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parame
 from sqlframe.base.table import _BaseTable
 from sqlframe.base.transforms import (
     alias_pivoted_ctes,
-    find_columns_of_outer_ctes,
-    has_repeated_aliases,
+    has_unclear_names,
     has_unknown_columns,
     hide_columns_of_outer_ctes,
     mark_stars_next_to_pivots,
@@ -591,6 +590,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             if isinstance(dialect, sqlglot.dialects.Hive):
                 name_pivots(expression, views, self.catalog.get_columns, qualify)
                 use_spark_nulls_in_pivots(expression)
+            if not isinstance(dialect, sqlglot.dialects.DuckDB):
                 rename_lambda_parameters(expression, itertools.chain(*views.values()))
             mark_stars_next_to_pivots(expression)
         if qualify:
@@ -883,10 +883,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         else:
             rules = [rule for rule in rules if rule is not quote_identifiers_func]
         schema = self._get_schema(expression)
-        if self._is_duckdb and (
-            has_repeated_aliases(expression)
-            or any(is_unclear for _, is_unclear in find_columns_of_outer_ctes(expression, schema))
-        ):
+        if self._is_duckdb and has_unclear_names(expression, schema):
             return expression
         optimized = optimize(
             expression,
