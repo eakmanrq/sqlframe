@@ -38,12 +38,12 @@ ROWS = " UNION ALL ".join(
     f"""{{'m': MAP {{1: '{first}', 2: '{second}'}}}} AS s, '["{first}", "{second}"]'::JSON AS j"""
     for id, first, second in ((1, "one", "two"), (2, "two", "one"), (3, "three", "four"))
 )
-# DuckDB computes some lists from these differently than Spark.
+# DuckDB computes some lists and numbers from these differently than Spark.
 LISTS = """SELECT * FROM (VALUES
-    (1, 0, [30, 10, 20], [1, 2], [[10], [20]], [5, 10, 5], MAP {1: 5, 2: 6}, 30),
-    (4, 0, NULL, NULL, [NULL, [10]], NULL, NULL, 0),
-    (9, 0, [700, 800, 900], [701, NULL], [[700]], [700], MAP {1: 7}, 0)
-) AS v(id, x, a, b, aa, d, m, i)"""
+    (1, 0, [30, 10, 20], [1, 2], [[10], [20]], [5, 10, 5], MAP {1: 5, 2: 6}, 30, [3.5, 9], ['a']),
+    (4, 0, NULL, NULL, [NULL, [10]], NULL, NULL, 0, [2.7, 9], ['ab']),
+    (9, 0, [700, 800, 900], [701, NULL], [[700]], [700], MAP {1: 7}, 0, [3, 9]::DOUBLE[], ['b'])
+) AS v(id, x, a, b, aa, d, m, i, f, s)"""
 
 
 SAME = lambda column: F.call_function("same", column)  # SQLFrame doesn't know what it returns.
@@ -600,6 +600,56 @@ RISKY = {
     "array_distinct": (lambda t: F.array_distinct(t["d"])[0] == 10, "order", [1]),
     "array_prepend": (lambda t: F.array_prepend(t["a"], 7)[0] == 7, "NULL", [1, 4, 9]),
     "flatten": (lambda t: F.flatten(t["aa"])[0] == 10, "NULL", [1, 4]),
+    # Spark cuts the fractions off and selects 1 and 9.
+    "cast": (
+        lambda t: t["f"][0].cast("int") == 3,
+        "AS INT)` can have another result on DuckDB than in Spark: a cast to a whole number rounds",
+        [4, 9],
+    ),
+    "cast, negated": (lambda t: ~(t["f"][0].cast("bigint") == 4), "rounds a fraction", [4, 9]),
+    "cast in calculation": (
+        lambda t: (t["f"][0].cast("int") + 1) * 2 == 8,
+        "rounds a fraction",
+        [4, 9],
+    ),
+    "cast in subquery": (
+        lambda t: F.expr("id IN (SELECT id FROM lists WHERE int(f[0]) = 3)"),
+        "rounds a fraction",
+        [4, 9],
+    ),
+    # Spark only selects 1, because the first two characters of 'ab' are 'ab'.
+    "substring": (
+        lambda t: F.substring(t["s"][0], 0, 2) == "a",
+        ", 0, 2)` can have another result on DuckDB than in Spark: `substring` takes a start of 0",
+        [1, 4],
+    ),
+    "substring, negated": (
+        lambda t: ~(F.substring(t["s"][0], 0, 2) == "ab"),
+        "a start of 0",
+        [1, 4, 9],
+    ),
+    "substring in when": (
+        lambda t: F.when(F.substring(t["s"][0], 0, 2) == "a", 1).otherwise(0) == 1,
+        "a start of 0",
+        [1, 4],
+    ),
+    # Spark only selects 1, because a division by 0 is NULL.
+    "division": (
+        lambda t: t["a"][0] / t["i"] >= 1,
+        "[0] / lists.i` can have another result on DuckDB than in Spark: a division by 0 returns",
+        [1, 9],
+    ),
+    "division, negated": (lambda t: ~(t["a"][0] / t["i"] < 1), "division by 0", [1, 9]),
+    "division or other condition": (
+        lambda t: (t["id"] == 1) | (t["a"][0] / t["i"] > 1),
+        "division by 0",
+        [1, 9],
+    ),
+    "division with another check": (
+        lambda t: (t["i"] >= 0) & (t["a"][0] / t["i"] >= 1),
+        "division by 0",
+        [1, 9],
+    ),
 }
 
 
@@ -700,6 +750,38 @@ DIFFERENT = {
     "less than": (lambda t: t["b"] < F.array(F.lit(701), F.lit(5)), "another order", [1]),
     "list as text": (lambda t: t["b"].cast("string") == "[701, NULL]", "as text", [9]),
     "map as text": (lambda t: t["m"].cast("string") == "{1=7}", "as text", [9]),
+    "cast": (lambda t: F.element_at(t["f"], 1).cast("int") == 3, "rounds a fraction", [4, 9]),
+    "cast in lambda": (
+        lambda t: F.size(F.filter(t["f"], lambda v: v.cast("int") == 3)) == 1,
+        "rounds a fraction",
+        [4, 9],
+    ),
+    "substring": (
+        lambda t: F.substring(F.element_at(t["s"], 1), 0, 2) == "a",
+        "a start of 0",
+        [1, 4],
+    ),
+    "left": (
+        lambda t: F.left(F.element_at(t["s"], 1), t["id"] - 5) == "a",
+        "below 0",
+        [4],
+    ),
+    "division": (
+        lambda t: F.element_at(t["a"], 1) / t["i"] >= 1,
+        "division by 0",
+        [1, 9],
+    ),
+    "remainder": (
+        lambda t: F.element_at(t["f"], 1) % t["i"] > 1,
+        "division by 0",
+        [1, 4, 9],
+    ),
+    # DuckDB gives both structs the fields `id` and `x`, and fills the missing ones with NULL.
+    "structs": (
+        lambda t: F.struct(t["id"]) < F.struct(t["x"]),
+        "structs are",
+        [1, 4, 9],
+    ),
 }
 
 
@@ -764,6 +846,16 @@ SAFE = {
     "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
     "limit of split below 0": lambda t: F.split(F.lit("a,b,c"), ",", -1)[1] == "b",
     "element before the limit of split": lambda t: F.split(F.lit("a,b,c"), ",", 3)[1] == "b",
+    "cast of a whole number": lambda t: t["a"][0].cast("bigint").cast("string") == "30",
+    "cast after floor": lambda t: F.floor(t["f"][0]).cast("int") == 3,
+    "substring": lambda t: F.substring(t["s"][0], 1, 2) == "a",
+    "substring from the end": lambda t: F.substring(t["s"][0], -1, 1) == "a",
+    "division by a constant": lambda t: t["a"][0] / 2 == 15,
+    "division after a check": lambda t: (t["i"] != 0) & (t["a"][0] / t["i"] == 1),
+    "division in when": lambda t: F.when(t["i"] > 0, t["a"][0] / t["i"]) == 1,
+    "division by nullif": lambda t: t["a"][0] / F.nullif(t["i"], F.lit(0)) == 1,
+    "try_divide": lambda t: F.try_divide(t["a"][0], t["i"]) == 1,
+    "structs": lambda t: F.struct(t["a"][0].alias("v")) == F.struct(t["i"].alias("v")),
 }
 
 
@@ -855,8 +947,9 @@ def test_slice_in_sql(session, sent):
         lambda t: F.aggregate(t["a"], F.lit(0), lambda p, q: p + q) == 60,
         # Spark doesn't select row 1 here, but it was selected before too.
         lambda t: F.size(F.filter(t["a"], lambda v, i: i > 1)) == 2,
+        lambda t: F.element_at(t["f"], 1).cast("int") == 4,
     ],
-    ids=["aggregate", "position"],
+    ids=["aggregate", "position", "cast"],
 )
 def test_risky_condition_with_unchanged_lookups_still_runs(session, condition, ids, risky):
     check(session, "lists", lambda t: condition(t) & risky(t), ids)
@@ -883,16 +976,32 @@ def test_risk_depends_on_the_type_when_the_statement_runs(changing_session, sent
         assert stored(session, "orders") == [(1, 0), (2, 0), (3, 0)]
 
 
-def test_merge_with_condition_in_source_that_could_be_wrong(session, sent):
+def test_query_with_risky_condition_still_runs(session):
+    df = session.table("lists")
+    query = df.where(changed_lookups(df) & (df["f"][0].cast("int") == 4)).select("id")
+    assert [row.id for row in query.collect()] == [1]
+
+
+@pytest.mark.parametrize(
+    "risky, reason",
+    [
+        (lambda t: F.size(F.filter(t["a"], lambda v, i: i == 1)) == 1, "from 1"),
+        (lambda t: F.element_at(t["f"], 1).cast("int") == 4, "rounds a fraction"),
+        (lambda t: F.substring(F.element_at(t["s"], 1), 0, 2) == "", "a start of 0"),
+        (lambda t: F.element_at(t["a"], 1) / t["i"] >= 1, "division by 0"),
+    ],
+    ids=["position", "cast", "substring", "division"],
+)
+def test_merge_with_condition_in_source_that_could_be_wrong(session, sent, risky, reason):
     skip_without_merge()
     target, lists = session.table("orders2"), session.table("lists")
-    source = lists.where(F.size(F.filter(lists["a"], lambda v, i: i == 1)) == 1)
+    source = lists.where(risky(lists))
     before = stored(session, "orders2")
     on = (target["id"] == source["id"]) & (target["a"][0] == "one") & (target["m"][1] == "one")
     merge = target.merge(source, on, [WhenMatched().update({"x": F.lit(6)})])
     sent.clear()
 
-    with pytest.raises(ValueError, match="from 1"):
+    with pytest.raises(ValueError, match=reason):
         merge.execute()
 
     assert all(sql.startswith(READS_TYPES) for sql in sent)
@@ -1093,8 +1202,14 @@ def test_merge_with_known_and_unknown_type(session, unknown):
             lambda t: t["id"] == 1,
             "slice",
         ),
+        # Before, both `i` were the parameter, so there is no earlier result to keep.
+        (
+            lambda t: {"x": F.element_at(t["f"], 1).cast("int") + 0},
+            lambda t: F.size(F.filter(t["a"], lambda i: i == F.col("i"))) == 1,
+            "rounds a fraction",
+        ),
     ],
-    ids=["rows", "value", "lookup in value"],
+    ids=["rows", "value", "lookup in value", "statement that failed before"],
 )
 def test_update_that_could_store_other_values_than_spark(session, sent, values, condition, reason):
     df = session.table("lists")
@@ -1107,6 +1222,26 @@ def test_update_that_could_store_other_values_than_spark(session, sent, values, 
     assert reason in str(error.value)
     assert all(sql.startswith(READS_TYPES) for sql in sent)
     assert stored(session, "lists", "*") == before
+
+
+# These values decide nothing about the rows, and SQLFrame stored them before too.
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (lambda t: (t["f"][0] * 2).cast("int") + t["m"][1], 12),
+        (lambda t: F.length(F.substring(t["s"][0], 0, 2)) + t["m"][1], 6),
+        (lambda t: t["a"][0] / t["i"] + t["m"][1], 6),
+        (lambda t: F.when(F.struct(t["i"]) != F.struct(t["x"]), t["a"][0]) + t["m"][1], 35),
+    ],
+    ids=["cast", "substring", "division", "structs"],
+)
+def test_update_with_scalar_value_still_runs(session, value, expected):
+    df = session.table("lists")
+
+    # This cast could select other rows than in Spark, but they would be the same as before.
+    df.update({"x": value(df)}, where=df["i"].cast("double").cast("int") == 30).execute()
+
+    assert stored(session, "lists") == [(1, expected), (4, 0), (9, 0)]
 
 
 def test_independent_values(session):

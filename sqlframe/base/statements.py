@@ -119,6 +119,14 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
             self._set_type(expression, UNKNOWN)
         return expression
 
+    def _annotate_bracket(self, expression: exp.Bracket) -> exp.Bracket:
+        is_in_variant = expression.this.is_type(exp.DataType.Type.VARIANT)
+        super()._annotate_bracket(expression)
+        if is_in_variant:
+            # A part of a VARIANT is one too.
+            self._set_type(expression, exp.DataType.Type.VARIANT)
+        return expression
+
     def _takes_for_array(self, container: exp.Expr) -> bool:
         return container.is_type(exp.DataType.Type.VARIANT)
 
@@ -433,8 +441,11 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     checks = [(part, part) for *_, part in conditions if selects_new_rows or checked_values]
     checks += [(part, None) for *_, part in checked_values]
     for part, condition in checks:
+        # Other operations, such as casts, only matter if they can now select other rows. An UPDATE
+        # stored the same value with them before.
+        only_lists = not (is_new or (condition and selects_new_rows))
         for node in part.walk():
-            difference = get_difference(node, session, condition)
+            difference = get_difference(node, session, condition, only_lists)
             if difference:
                 node = next((x for typed_node, x in typed_nodes if typed_node is node), node)
                 raise _refuse(
