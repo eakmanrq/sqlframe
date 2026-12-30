@@ -2707,3 +2707,147 @@ def test_count_if_pivot_cast_string_numeric_and_native_duckdb(session, qualify):
             session._conn.execute(df_native.sql(dialect="duckdb", optimize=optimize)).fetchall()
             == []
         )
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "b_sql, s_sql, query, expected, expected_cols",
+    [
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT {'x': 11} AS b",
+            "SELECT (SELECT b.x FROM s) AS v, b.a.s AS f FROM b.a, b",
+            [(11, 24)],
+            ["v", "f"],
+        ),
+        (
+            "SELECT a, x FROM (VALUES ({'s': 7}, 9), ({'s': 8}, 14)) AS t(a, x)",
+            "SELECT {'x': 11} AS b",
+            "SELECT (SELECT b.x FROM s) AS v, b.a.s AS f FROM b.a, b",
+            [(11, 24), (11, 24)],
+            ["v", "f"],
+        ),
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT {'x': 11} AS b",
+            "SELECT (SELECT MAX(b.x) FROM s) AS v, b.a.s AS f FROM b.a, b",
+            [(11, 24)],
+            ["v", "f"],
+        ),
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT {'x': 11} AS b",
+            "SELECT (SELECT b.x FROM s LIMIT 1) AS v, b.a.s AS f FROM b.a, b",
+            [(11, 24)],
+            ["v", "f"],
+        ),
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT {'x': 11} AS b",
+            "SELECT (SELECT b.x FROM (SELECT {'x': 11} AS b) AS t) AS v, b.a.s AS f FROM b.a, b",
+            [(11, 24)],
+            ["v", "f"],
+        ),
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT {'x': 11} AS b",
+            "SELECT b.a.s AS f FROM b.a, b WHERE EXISTS (SELECT 1 FROM s WHERE b.x = 11)",
+            [(24,)],
+            ["f"],
+        ),
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT {'x': 11} AS b",
+            "SELECT b.a.s AS f FROM b.a, b WHERE EXISTS (SELECT 1 FROM s WHERE b.x = 9)",
+            [],
+            ["f"],
+        ),
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT 10 AS w",
+            "SELECT (SELECT b.x FROM s) AS v, b.a.s AS f FROM b.a, b",
+            [(9, 24)],
+            ["v", "f"],
+        ),
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT {'x': 11} AS b",
+            "SELECT (SELECT b.x FROM s) AS v, b.a.s AS f FROM b.a, b AS r",
+            [(11, 24)],
+            ["v", "f"],
+        ),
+        (
+            "SELECT {'s': 7} AS a, 9 AS x",
+            "SELECT {'x': 11} AS b",
+            "SELECT (SELECT b.x FROM s) AS v, b.a.s AS f FROM b.a, b AS b",
+            [(11, 24)],
+            ["v", "f"],
+        ),
+    ],
+)
+def test_schema_qualified_table_does_not_force_view_alias_and_capture_local_struct(
+    duckdb_output_session, qualify, b_sql, s_sql, query, expected, expected_cols
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SCHEMA b")
+    conn.execute("CREATE TABLE b.a AS SELECT 24 AS s")
+    session.sql(s_sql, dialect="duckdb").createOrReplaceTempView("s")
+    session.sql(b_sql, dialect="duckdb").createOrReplaceTempView("b")
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    rows = [tuple(r) for r in df.collect()]
+    assert rows == expected
+    if rows:
+        assert df.collect()[0].__fields__ == expected_cols
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        result = conn.execute(sql)
+        assert result.fetchall() == expected
+        assert [column[0] for column in result.description] == expected_cols
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("dialect", ["duckdb", "trino"])
+def test_exact_seed_70961_schema_table_and_local_struct(duckdb_output_session, qualify, dialect):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SCHEMA IF NOT EXISTS a")
+    conn.execute(
+        "CREATE OR REPLACE TABLE a.a AS "
+        "SELECT {'x': 15, 'z': 16} AS z, 17 AS s, {'x': 18, 's': 19} AS x"
+    )
+    conn.execute("CREATE SCHEMA IF NOT EXISTS b")
+    conn.execute(
+        "CREATE OR REPLACE TABLE b.a AS "
+        "SELECT 20 AS a, {'s': 21, 'x': {'s': 22, 'a': 23}} AS z, 24 AS s"
+    )
+    session.sql(
+        "SELECT 1 AS z, {'z': {'x': 2, 'a': 3}, 's': 4} AS s, {'s': 5, 'x': 6} AS a",
+        dialect="duckdb",
+    ).createOrReplaceTempView("a")
+    session.sql("SELECT {'s': 7, 'x': 8} AS a, 9 AS x", dialect="duckdb").createOrReplaceTempView(
+        "b"
+    )
+    session.sql(
+        "SELECT 10 AS x, {'x': 11, 's': 12} AS b, {'a': 13, 's': 14} AS z", dialect="duckdb"
+    ).createOrReplaceTempView("s")
+
+    query = "SELECT (SELECT MAX(b.x) FROM s) AS a, b.a.s AS x FROM b.a, b"
+    df = session.sql(query, dialect=dialect, qualify=qualify)
+
+    rows = df.collect()
+    assert rows == [(11, 24)]
+    assert rows[0].__fields__ == ["a", "x"]
+    for sql in (
+        df.sql(),
+        df.sql(dialect="duckdb", optimize=True),
+        df.sql(dialect="duckdb", optimize=False),
+    ):
+        result = conn.execute(sql)
+        assert result.fetchall() == [(11, 24)]
+        assert [column[0] for column in result.description] == ["a", "x"]

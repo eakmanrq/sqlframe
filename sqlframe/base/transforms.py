@@ -1006,6 +1006,7 @@ def has_unclear_names(expression: exp.Expr, schema: Schema) -> bool:
         any(table.alias_or_name in lambda_names for table in tables)
         or has_repeated_aliases(expression)
         or any(is_unclear for _, _, is_unclear in find_columns_of_outer_ctes(expression, schema))
+        or any(True for _ in find_local_struct_shadowing_outer(expression, schema))
         or any(True for _ in find_columns_of_unclear_tables(expression, schema))
         or any(True for _ in find_whole_row_columns(expression, schema))
     )
@@ -1210,6 +1211,140 @@ def find_shadowed_outer_columns(
                     break
                 can_read = outer.is_subquery
                 outer = outer.parent
+
+
+def _dtype_could_be_struct(dtype: t.Optional[exp.DataType]) -> bool:
+    return dtype is None or dtype.is_type(
+        exp.DataType.Type.STRUCT,
+        exp.DataType.Type.UNION,
+        exp.DataType.Type.UNKNOWN,
+        exp.DataType.Type.NULL,
+    )
+
+
+def _expr_could_be_struct(
+    expr: exp.Expr,
+    scope: t.Any,
+    schema: Schema,
+    seen: t.Set[t.Tuple[int, str, str]],
+) -> bool:
+    inner = expr.unalias()
+    if isinstance(inner, exp.Struct):
+        return True
+    if isinstance(inner, (exp.Literal, exp.Boolean)):
+        return False
+    if isinstance(inner, exp.Cast):
+        to = inner.to
+        return not isinstance(to, exp.DataType) or _dtype_could_be_struct(to)
+    if isinstance(inner, exp.Column) and not inner.db and not inner.catalog:
+        if inner.table:
+            if inner.table in scope.sources:
+                return _column_could_be_struct(scope, inner.table, inner.name, schema, seen)
+            return True
+        matches = [
+            src_name
+            for src_name in scope.selected_sources
+            if inner.name in _source_columns(scope, src_name, schema)
+        ]
+        return not matches or any(
+            _column_could_be_struct(scope, src_name, inner.name, schema, seen)
+            for src_name in matches
+        )
+    annotated = TypeAnnotator(schema=schema).annotate(inner.copy())
+    return _dtype_could_be_struct(annotated.type)
+
+
+def _column_could_be_struct(
+    scope: t.Any,
+    table_name: str,
+    col_name: str,
+    schema: Schema,
+    seen: t.Optional[t.Set[t.Tuple[int, str, str]]] = None,
+) -> bool:
+    from sqlglot.optimizer.scope import Scope
+
+    seen = seen if seen is not None else set()
+    key = (id(scope), table_name, col_name)
+    if key in seen:
+        return True
+    seen.add(key)
+
+    source = scope.sources.get(table_name)
+    if isinstance(source, exp.Table):
+        dtype = schema.get_column_type(source, col_name)
+        if isinstance(dtype, str):
+            dtype = exp.DataType.build(dtype, dialect=schema.dialect)
+        return _dtype_could_be_struct(dtype if isinstance(dtype, exp.DataType) else None)
+    if not isinstance(source, Scope):
+        return True
+
+    query = source.expression
+    if isinstance(query, exp.Union):
+        union_scopes = source.union_scopes
+        if not union_scopes:
+            return True
+        return any(
+            _column_could_be_struct(branch, branch_src, col_name, schema, seen)
+            for branch in union_scopes
+            for branch_src in branch.selected_sources
+            if col_name in _source_columns(branch, branch_src, schema)
+        )
+    if not isinstance(query, exp.Select):
+        return True
+
+    for projection in query.selects:
+        if isinstance(projection, exp.Star) or (
+            isinstance(projection, exp.Column) and projection.is_star
+        ):
+            continue
+        if projection.alias_or_name == col_name:
+            return _expr_could_be_struct(projection, source, schema, seen)
+
+    if any(
+        isinstance(p, exp.Star) or (isinstance(p, exp.Column) and p.is_star) for p in query.selects
+    ):
+        matches = [
+            sub_name
+            for sub_name in source.selected_sources
+            if col_name in _source_columns(source, sub_name, schema)
+        ]
+        if matches:
+            return any(
+                _column_could_be_struct(source, sub_name, col_name, schema, seen)
+                for sub_name in matches
+            )
+    return True
+
+
+def find_local_struct_shadowing_outer(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier]]]:
+    """
+    Find 2-part references `t.f` where `t` matches an outer table AND a local source has a
+    struct (or unknown-type) column named `t`.
+
+    DuckDB resolves `t.f` to the local struct field, whereas SQLGlot binds it to outer `t.f`.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    for scope in traverse_scope(expression):
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        if len(own_tables) != len(set(own_tables)):
+            continue
+        for column in scope.external_columns:
+            node, parts = _column_root_and_parts(column)
+            if len(parts) != 2:
+                continue
+            names = [part.name for part in parts]
+            table_scope, count, _ = next(_find_tables(scope, names), (scope, 0, []))
+            if table_scope is scope or count != 1:
+                continue
+            for table in own_tables:
+                if names[0] in _source_columns(scope, table, schema) and _column_could_be_struct(
+                    scope, table, names[0], schema
+                ):
+                    yield node, parts
+                    break
 
 
 def find_columns_of_outer_ctes(
