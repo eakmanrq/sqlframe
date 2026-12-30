@@ -979,6 +979,7 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "overlay": (lambda F: F.overlay("s", F.lit("x"), F.lit(2)), "2x7"),
     "division": (lambda F: F.col("id") / F.lit(2), 0.5),
     "division by a fraction": (lambda F: F.col("d") / F.lit(0.5), 5.4),
+    "division by a constant with a cast": (lambda F: F.col("d") / F.lit(0.5).cast("double"), 5.4),
     "division by a size": (
         lambda F: F.col("id") / (F.size(F.array(F.lit(5), F.lit(6), F.lit(7))) + 1),
         0.25,
@@ -988,6 +989,10 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "try_divide of ints": (lambda F: F.try_divide(F.col("id"), F.lit(2)), 0.5),
     "division by nullif": (lambda F: F.col("d") / F.nullif(ZERO(F), F.lit(0)), None),
     "checked division": (lambda F: F.when(ZERO(F) != 0, F.col("d") / ZERO(F)), None),
+    "checked division by a double": (
+        lambda F: F.when(ZERO(F) != 0, F.col("d") / ZERO(F).cast("double")),
+        None,
+    ),
     "checked division in otherwise": (
         lambda F: F.when(ZERO(F) == 0, 5.5).otherwise(F.col("d") / ZERO(F)).cast("double"),
         5.5,
@@ -1050,6 +1055,8 @@ CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
     ),
     "position above 0": (lambda F: F.array_position("e", 5) > 0, False, ()),
     "position of 0": (lambda F: F.array_position("e", 5) == 0, False, BOTH),
+    "position of 0 as text": (lambda F: F.array_position("e", 5) == "0", False, BOTH),
+    "false as text": (lambda F: F.arrays_overlap("b", FIVE(F)) == "false", False, BOTH),
     "row in a list": (lambda F: F.expr("(id, n) in ((1, 5), (2, 6))"), False, ()),
     "row that isn't in a list with NULL": (
         lambda F: F.expr("(id, n) in ((1, 5), (id, n))"),
@@ -1102,6 +1109,11 @@ CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
         True,
         (),
     ),
+    "checked quotient with a cast": (
+        lambda F: (ZERO(only(F, "duckdb")).cast("double") != 0) & (F.col("d") / ZERO(F) > 25),
+        False,
+        (),
+    ),
     "quotient or check": (
         lambda F: (ZERO(only(F, "duckdb")) == 0) | ~(F.col("d") / ZERO(F) > 25),
         True,
@@ -1125,6 +1137,16 @@ CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
     ),
     "quotient with another check": (
         lambda F: (F.col("id") != 0) & (only(F, "duckdb").col("d") / ZERO(F) > 25),
+        False,
+        ("duckdb",),
+    ),
+    "quotient with a check for a text": (
+        lambda F: (ZERO(F) < "5") & (only(F, "duckdb").col("d") / ZERO(F) > 25),
+        False,
+        ("duckdb",),
+    ),
+    "quotient or a check for a text": (
+        lambda F: (ZERO(F) != "0") | (only(F, "duckdb").col("d") / ZERO(F) > 25),
         False,
         ("duckdb",),
     ),
