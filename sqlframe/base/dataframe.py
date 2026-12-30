@@ -540,14 +540,42 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
                     if pending_views:
                         has_pivot = node.find(exp.Pivot) is not None
-                        schema_tables = {
-                            (table.db, table.name)
+                        schema_tables: t.Dict[t.Tuple[str, str], exp.Table] = {
+                            (table.db, table.name): table
                             for source in sources
                             if source is not None
                             and isinstance(table := source.this, exp.Table)
                             and not table.alias
                             and table.db
                         }
+                        schema_table_cols_cache: t.Dict[t.Tuple[str, str, str], t.Set[str]] = {}
+
+                        def _physical_table_columns(tbl: exp.Table) -> t.Set[str]:
+                            key = (tbl.catalog, tbl.db, tbl.name)
+                            cols = schema_table_cols_cache.get(key)
+                            if cols is None:
+                                found = self.session.catalog._schema.find(tbl)
+                                if found:
+                                    cols = set(found)
+                                elif self.session._has_connection:
+                                    try:
+                                        cols = set(self.session.catalog.get_columns(tbl))
+                                    except Exception:
+                                        cols = set()
+                                else:
+                                    cols = set()
+                                schema_table_cols_cache[key] = cols
+                            return cols
+
+                        def _is_physical_table_column(
+                            tables_map: t.Mapping[t.Tuple[str, str], exp.Table],
+                            db_name: str,
+                            tbl_name: str,
+                            col_name: str,
+                        ) -> bool:
+                            tbl = tables_map.get((db_name, tbl_name))
+                            return tbl is not None and col_name in _physical_table_columns(tbl)
+
                         needs_alias: t.Set[str] = set()
 
                         def _select_shadowed_names(select: exp.Select) -> t.Set[str]:
@@ -575,6 +603,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                         shadowed.update(tbl.alias_column_names)
                                     elif not tbl.db and not tbl.catalog and tbl.name in sub_known:
                                         shadowed.update(sub_known[tbl.name])
+                                    elif tbl.name:
+                                        shadowed.update(_physical_table_columns(tbl))
                                 elif isinstance(tbl, exp.Subquery):
                                     if tbl.alias:
                                         shadowed.add(tbl.alias)
@@ -588,7 +618,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                             cur: exp.Expr,
                             active: t.Set[str],
                             in_subquery: bool = False,
-                            cur_schema_tables: t.Set[t.Tuple[str, str]] = schema_tables,
+                            cur_schema_tables: t.Mapping[
+                                t.Tuple[str, str], exp.Table
+                            ] = schema_tables,
                         ) -> None:
                             if not active:
                                 return
@@ -607,13 +639,16 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                     cur.args.get("from_"),
                                     *(cur.args.get("joins") or []),
                                 ]
-                                cur_schema_tables = cur_schema_tables | {
-                                    (t_.db, t_.name)
-                                    for s_ in cur_sources
-                                    if s_ is not None
-                                    and isinstance(t_ := s_.this, exp.Table)
-                                    and not t_.alias
-                                    and t_.db
+                                cur_schema_tables = {
+                                    **cur_schema_tables,
+                                    **{
+                                        (t_.db, t_.name): t_
+                                        for s_ in cur_sources
+                                        if s_ is not None
+                                        and isinstance(t_ := s_.this, exp.Table)
+                                        and not t_.alias
+                                        and t_.db
+                                    },
                                 }
                             if isinstance(cur, exp.Column):
                                 if cur.table:
@@ -625,20 +660,23 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                                 needs_alias.add(vname)
                                         elif (
                                             col_part.name in view_columns[vname]
+                                            and not (
+                                                fields
+                                                and _is_physical_table_column(
+                                                    cur_schema_tables,
+                                                    vname,
+                                                    col_part.name,
+                                                    fields[0].name,
+                                                )
+                                            )
                                             and (
                                                 in_subquery
                                                 or (
                                                     fields
-                                                    and (vname, col_part.name)
-                                                    not in cur_schema_tables
                                                     and not qualifiers.get(
                                                         col_part.name, pending_views[vname][1]
                                                     )
                                                 )
-                                            )
-                                            and not (
-                                                fields
-                                                and (vname, col_part.name) in cur_schema_tables
                                             )
                                         ):
                                             needs_alias.add(vname)
