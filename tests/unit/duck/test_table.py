@@ -1226,12 +1226,17 @@ ONES = lambda p: p[1] == "one"
             lambda t: F.size(F.filter(F.array(t["s"]), lambda p: p["m"][1] == "one")) + 5,
             6,
         ),
+        # These casts, substrings and divisions are the same in Spark.
+        ("lists", lambda t: F.transform(t["f"], lambda v: F.floor(v).cast("int"))[0] + 5, 8),
+        ("lists", lambda t: F.size(F.filter(t["s"], lambda v: F.substring(v, 1, 2) == "a")) + 5, 6),
+        ("lists", lambda t: F.size(F.filter(t["a"], lambda v: v / 2 == t["a"][1] / 2)) + 5, 6),
     ],
 )
 def test_update_stores_value_with_lambda(session, table, value, expected):
     df = session.table(table)
+    others = [(id, 0) for id, _ in stored(session, table)[1:]]
     df.update({"x": value(df)}, where=df["id"] == 1).execute()
-    assert stored(session, table) == [(1, expected), (2, 0), (3, 0)]
+    assert stored(session, table) == [(1, expected), *others]
 
 
 # (the value, a part of the error)
@@ -1278,6 +1283,23 @@ UNSAFE = {
         lambda t: F.transform(F.array_distinct(F.array(t["id"], t["x"])), lambda p: p + 1)[1],
         "order",
     ),
+    # Spark stores 1 in row 1 for the first two, 'on' isn't 'o', and a division by 0 is NULL.
+    "cast": (
+        lambda t: F.transform(F.array(t["id"] * 1.5), lambda p: p.cast("int"))[0] + 0,
+        "rounds a fraction",
+    ),
+    "cast next to a lambda": (
+        lambda t: F.size(F.filter(t["a"], lambda p: p == "one")) * (t["id"] * 1.5).cast("int"),
+        "rounds a fraction",
+    ),
+    "substring": (
+        lambda t: F.size(F.filter(t["a"], lambda p: F.substring(p, 0, 2) == "o")) + 0,
+        "a start of 0",
+    ),
+    "division": (
+        lambda t: F.size(F.filter(F.array(t["id"]), lambda p: p / t["x"] > 1)) + 0,
+        "instead of NULL",
+    ),
 }
 
 
@@ -1316,11 +1338,25 @@ def test_value_with_lambda_and_condition_that_could_be_wrong(session, condition,
         df.update({"x": F.size(F.filter(df["ms"], ONES)) + 0}, where=condition(df))
 
 
-def test_value_with_lambda_and_condition_that_depends_on_type(session):
+@pytest.mark.parametrize(
+    "condition, reason",
+    [
+        (lambda t: t["b"] < F.array(F.lit(701), F.lit(5)), "another order"),
+        (lambda t: t["f"][0].cast("int") == 3, "rounds a fraction"),
+        # There is no lookup in these.
+        (lambda t: (t["id"] * 0.7).cast("int") == 3, "rounds a fraction"),
+        (lambda t: F.substring(t["id"].cast("string"), 0, 2) == "", "a start of 0"),
+        (lambda t: t["id"] / t["x"] > 25, "instead of NULL"),
+    ],
+    ids=["order", "cast", "cast without a lookup", "substring", "division"],
+)
+def test_value_with_lambda_and_condition_that_depends_on_type(session, sent, condition, reason):
     df = session.table("lists")
     value = F.size(F.filter(df["a"], lambda v: v > 10)) + 0
-    with pytest.raises(ValueError, match="another order"):
-        df.update({"x": value}, where=df["b"] < F.array(F.lit(701), F.lit(5)))
+    sent.clear()
+    with pytest.raises(ValueError, match=f"no rows were changed.*{reason}"):
+        df.update({"x": value}, where=condition(df))
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
 
 
 @pytest.mark.parametrize(
