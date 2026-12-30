@@ -155,11 +155,14 @@ def alias_pivoted_ctes(expression: exp.Expr) -> None:
                 continue
             if table.db or table.name not in scope.cte_sources:
                 continue
-            if pivots[0].args.get("next_to_star"):
+            is_next_to_star = pivots[0].args.get("next_to_star")
+            cte = scope.cte_sources[table.name].expression.find_ancestor(exp.CTE)
+            own_name = cte and cte.args.get("own_name")
+            if is_next_to_star and not (alias.name == own_name != pivots[-1].alias):
                 continue
             # SQLGlot can mix up tables that have the same name, also if one is in an inner query
             is_taken = alias.name != table.name and table.name in names
-            needs_subquery = alias.columns or is_taken
+            needs_subquery = (alias.columns or is_taken) and not is_next_to_star
             name = table.this
             if needs_subquery:
                 name = exp.to_identifier(find_new_name(names, name.name), quoted=name.quoted)
@@ -177,6 +180,20 @@ def alias_pivoted_ctes(expression: exp.Expr) -> None:
             if needs_subquery:
                 query = exp.select("*").from_(exp.Table(this=table.this.copy()))
                 table.replace(exp.Subquery(**{**table.args, "this": query}))
+
+
+def wrap_table_aliases(expression: exp.Expr) -> exp.Expr:
+    """
+    Optimizer rule that has to run before `merge_subqueries`.
+
+    SQLGlot sets a plain identifier as the alias where it moves a nested CTE to the top. Since 30.33,
+    it can't rename such an alias.
+    """
+    for table in expression.find_all(exp.Table):
+        alias = table.args.get("alias")
+        if isinstance(alias, exp.Identifier):
+            table.set("alias", exp.TableAlias(this=alias))
+    return expression
 
 
 def _extract_struct_field_type(

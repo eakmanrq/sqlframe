@@ -18,6 +18,7 @@ from sqlglot.expressions import parse_identifier
 from sqlglot.helper import ensure_list, seq_get
 from sqlglot.optimizer import RULES as OPTIMIZER_RULES
 from sqlglot.optimizer import optimize
+from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify as qualify_func
 from sqlglot.optimizer.qualify_columns import (
@@ -36,6 +37,7 @@ from sqlframe.base.transforms import (
     mark_stars_next_to_pivots,
     name_pivots,
     parse_preserving_bracket_offsets,
+    wrap_table_aliases,
 )
 from sqlframe.base.udf import _BaseUDFRegistration
 from sqlframe.base.util import (
@@ -498,17 +500,29 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         dialect = Dialect.get_or_raise(dialect or self.input_dialect)
         expression = parse_preserving_bracket_offsets(sqlQuery, dialect)
 
-        preserve_nested_ctes = dialect == self.input_dialect and any(
+        has_nested_ctes = any(
             with_expression.parent is not expression
             for with_expression in expression.find_all(exp.With)
         )
+        preserve_nested_ctes = dialect == self.input_dialect and has_nested_ctes
         preserve_bracket_offsets = (
             dialect.INDEX_OFFSET != 0 and expression.find(exp.Bracket) is not None
         )
-        if isinstance(sqlQuery, str) and not preserve_nested_ctes and not preserve_bracket_offsets:
-            expression = sqlglot.parse_one(
-                normalize_string(sqlQuery, from_dialect=dialect, is_query=True), read=dialect
-            )
+        own_names: t.Dict[str, str] = {}
+        if not preserve_nested_ctes and not preserve_bracket_offsets:
+            if has_nested_ctes and self._is_duckdb:
+                # The SQLGlot generator hoists nested CTEs, so they can't share a name
+                expression = normalize_identifiers(expression.copy(), dialect=dialect)
+                expression = self._create_df(exp.Select())._replace_cte_names_with_hashes(
+                    normalize_identifiers(expression, dialect=self.input_dialect), {}
+                )
+                own_names = {
+                    cte.alias: cte.args["own_name"] for cte in expression.find_all(exp.CTE)
+                }
+            elif isinstance(sqlQuery, str):
+                expression = sqlglot.parse_one(
+                    normalize_string(sqlQuery, from_dialect=dialect, is_query=True), read=dialect
+                )
         if (
             isinstance(expression, exp.Create)
             and expression.args.get("kind") == "TABLE"
@@ -552,6 +566,8 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 ),
                 dialect=self.input_dialect,
             )
+            for cte in expression.find_all(exp.CTE):
+                cte.set("own_name", own_names.get(cte.alias))
         if self._is_duckdb:
             if isinstance(dialect, sqlglot.dialects.Hive):
                 pivoted_views = {
@@ -562,6 +578,8 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 name_pivots(expression, pivoted_views, qualify)
             mark_stars_next_to_pivots(expression)
         if qualify:
+            if own_names:
+                alias_pivoted_ctes(expression)
             expression = qualify_func(
                 expression,
                 dialect=dialect,
@@ -569,7 +587,9 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 identify=False,
                 schema=self.catalog._schema,
             )
-        if self.temp_views:
+        if self._is_duckdb:
+            expression = self._resolve_ctes_and_temp_views(expression)
+        elif self.temp_views:
             replacement_mapping = {}
             expression_ctes = {cte.alias_or_name: cte for cte in expression.ctes}  # type: ignore
             ctes_to_add = []
@@ -621,6 +641,35 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 if column.is_star:
                     column.set("has_all_columns", True)
         return df
+
+    def _resolve_ctes_and_temp_views(self, expression: exp.Expr) -> exp.Expr:
+        """
+        Name the CTEs of a query after their content and add those of the temporary views it reads.
+
+        With the names from the SQL, different CTEs could be mixed up when views or DataFrames are
+        combined.
+        """
+        views = {
+            table.name: self.temp_views[table.name].expression.ctes
+            for table in expression.find_all(exp.Table)
+            if table.name in self.temp_views
+        }
+        if not views and not expression.find(exp.With):
+            return expression
+        expression = self._create_df(exp.Select())._replace_cte_names_with_hashes(
+            expression, {name: ctes[-1] for name, ctes in views.items()}
+        )
+        tables = {table.name for table in expression.find_all(exp.Table)}
+        # A CTE of the query can hide a view
+        view_ctes = [
+            cte for ctes in views.values() if ctes[-1].alias_or_name in tables for cte in ctes
+        ]
+        if view_ctes:
+            unique_ctes: t.Dict[str, exp.CTE] = {}
+            for cte in view_ctes + expression.ctes:
+                unique_ctes.setdefault(cte.alias_or_name, cte)
+            expression.set("with_", exp.With(expressions=list(unique_ctes.values())))
+        return expression
 
     @property
     def _auto_incrementing_name(self) -> str:
@@ -747,9 +796,10 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
     ) -> exp.Expr:
         dialect = dialect or self.input_dialect
         normalize_identifiers(expression, dialect=dialect)
-        rules = list(OPTIMIZER_RULES)
+        rules: t.List[t.Callable] = list(OPTIMIZER_RULES)
         if self._is_duckdb:
             alias_pivoted_ctes(expression)
+            rules.insert(rules.index(merge_subqueries), wrap_table_aliases)
         if quote_identifiers:
             quote_identifiers_func(expression, dialect=dialect)
         else:

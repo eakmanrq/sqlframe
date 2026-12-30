@@ -415,7 +415,20 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     def sparkSession(self) -> SESSION:
         return self.session
 
-    def _replace_cte_names_with_hashes(self, expression: exp.Select):
+    def _replace_cte_names_with_hashes(
+        self, expression: exp.Expr, views: t.Optional[t.Dict[str, exp.CTE]] = None
+    ):
+        """
+        Name CTEs after their content.
+
+        For SQL that is being imported, `views` has the CTE to read each temporary view from. The
+        CTEs of such SQL keep their own name as `own_name`.
+        """
+        view_names = {name: cte.args["alias"].this for name, cte in (views or {}).items()}
+        view_columns = {name: cte.this.named_selects for name, cte in (views or {}).items()}
+        tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF) if views else []
+        aliases = {table.alias_or_name for table in tables if table.alias or table.args.get("db")}
+
         def hash_cte(cte: exp.CTE) -> str:
             columns = cte.args["alias"].args.get("columns") or []
             if columns:
@@ -430,11 +443,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             return self._create_hash_from_expression(cte.this)
 
         def rename(
-            node: exp.Expression,
+            node: exp.Expr,
             visible_ctes: t.Dict[str, exp.Identifier],
             qualifiers: t.Dict[str, t.Optional[exp.Identifier]],
         ) -> None:
-            if isinstance(node, exp.Query):
+            if isinstance(node, (exp.Query, exp.DDL)):
                 visible_ctes = visible_ctes.copy()
                 with_expression = node.args.get("with_")
                 if with_expression:
@@ -444,7 +457,17 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         old_name = cte.alias_or_name
                         if not with_expression.args.get("recursive"):
                             rename(cte.this, visible_ctes, qualifiers)
-                        cte_hash = hash_cte(cte)
+                        if views is None:
+                            cte_hash = hash_cte(cte)
+                        else:
+                            cte.set("own_name", cte.args.get("own_name") or old_name)
+                            content = [cte.copy()]
+                            if with_expression.args.get("recursive"):
+                                # It still has the old names, so add what they stand for
+                                content += [name.copy() for name in visible_ctes.values()]
+                            cte_hash = self._create_hash_from_expression(
+                                exp.Tuple(expressions=content)
+                            )
                         hashed_name = seen_hashes.get(cte_hash)
                         if hashed_name is None:
                             old_identifier = cte.args["alias"].this
@@ -460,7 +483,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     with_expression.set("expressions", unique_ctes)
 
                 if isinstance(node, exp.Select):
-                    qualifiers = qualifiers.copy()
+                    # Imported SQL: the name of an outer view can also be a column of an inner table
+                    qualifiers = {
+                        name: new_name
+                        for name, new_name in qualifiers.items()
+                        if views is None or new_name is None
+                    }
                     sources = [node.args.get("from_"), *(node.args.get("joins") or [])]
                     for source in sources:
                         if source is None:
@@ -470,23 +498,55 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                             old_name = table.name
                             alias = table.alias
                             if not alias and not table.db and not table.catalog:
-                                qualifiers[old_name] = visible_ctes.get(old_name)
+                                hashed_name = visible_ctes.get(old_name)
+                                is_view = hashed_name is view_names.get(old_name)
+                                pivots = table.args.get("pivots") or []
+                                if views is None or hashed_name is None:
+                                    pass
+                                elif not is_view or old_name in aliases:
+                                    # Columns and hints can still use this name
+                                    table.set("alias", exp.TableAlias(this=table.this.copy()))
+                                    hashed_name = None
+                                elif pivots and pivots[-1].alias == old_name:
+                                    for pivot in pivots:
+                                        rename(pivot, visible_ctes, {old_name: hashed_name})
+                                    hashed_name = None
+                                qualifiers[old_name] = hashed_name
                             else:
                                 qualifiers[alias or old_name] = None
                         elif table.alias:
                             qualifiers[table.alias] = None
 
                 for key, child in node.args.items():
-                    if key != "with_":
+                    # An INSERT or CREATE writes to the table in `this`
+                    if key != "with_" and not (key == "this" and isinstance(node, exp.DDL)):
                         for item in child if isinstance(child, list) else [child]:
                             if isinstance(item, exp.Expression):
                                 rename(item, visible_ctes, qualifiers)
                 return
 
             if isinstance(node, exp.Table) and not node.db and not node.catalog:
-                hashed_name = visible_ctes.get(node.name)
+                # Hints have the aliases of tables
+                is_alias = views is not None and isinstance(node.parent, exp.JoinHint)
+                hashed_name = (qualifiers if is_alias else visible_ctes).get(node.name)
                 if hashed_name is not None:
                     node.set("this", hashed_name.copy())
+            elif isinstance(node, exp.Column) and node.table and views is not None:
+                view, column, *fields = node.parts
+                hashed_name = qualifiers.get(view.name)
+                if hashed_name is not None and column.is_star:
+                    select = node.parent_select
+                    # Next to a pivot, Spark and DuckDB don't agree on the columns of `a.*`
+                    if select and not select.find(exp.Pivot):
+                        node.set("table", hashed_name.copy())
+                # `a.b.c` can also be in the column `a`, or in the table `b` of the database `a`
+                elif (
+                    hashed_name is not None
+                    and column.name in view_columns[view.name]
+                    and (not fields or qualifiers.get(column.name, hashed_name))
+                ):
+                    column = exp.column(column, table=hashed_name)
+                    node.replace(exp.Dot.build([column, *fields]) if fields else column)
             elif isinstance(node, exp.Column) and node.table:
                 hashed_name = qualifiers.get(node.table)
                 if hashed_name is not None:
@@ -495,7 +555,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             for child in node.iter_expressions():
                 rename(child, visible_ctes, qualifiers)
 
-        rename(expression, {}, {})
+        rename(expression, view_names, {})
 
         return expression
 
