@@ -565,6 +565,7 @@ SAFE = {
     "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
     "split by a pattern": lambda t: F.size(F.split(F.lit("a, b;c"), r"\s*,\s*|;")) == 3,
     "split by escaped backslash and b": lambda t: F.size(F.split(F.lit(r"a\bb"), r"\\b")) == 2,
+    "split by escaped backslash and s": lambda t: F.size(F.split(F.lit(r"a\sb"), r"\\s")) == 2,
     "split by class with flag text": lambda t: F.size(F.split(F.lit("a?b"), "[(?i)]")) == 2,
     "limit of split below 0": lambda t: F.array_contains(F.split(F.lit("a,b,c"), ",", -1), "b"),
     "split before a comma": lambda t: F.size(F.split(t["words"], "(?=,)")) == 2,
@@ -927,3 +928,211 @@ def test_condition_in_sql_of_postgres(session, condition):
     # Next to lookups in Python, which are the same as in Spark for every dialect
     lookups = lambda t: (t["a"][0] != "three") & (t["j"][0] != '"three"')
     check(session, "unread", lambda t: lookups(t) & F.expr(condition), [1])
+
+
+def _create_unreliable_2d_table(session: PostgresSession, name: str, kind: str) -> None:
+    rows_sql = (
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY[ARRAY[1, 2], ARRAY[3, 4]] AS v "
+        "UNION ALL SELECT 2, 0, ARRAY[7], '[\"two\"]'::JSONB, ARRAY[ARRAY[5, 6], ARRAY[7, 8]] "
+        "UNION ALL SELECT 3, 0, ARRAY[30], '[\"one\"]'::JSONB, "
+        "ARRAY[ARRAY[NULL::INT, NULL::INT], ARRAY[3, 4]] "
+        "UNION ALL SELECT 4, 0, ARRAY[30], '[\"one\"]'::JSONB, '{}'::INT[] "
+        "UNION ALL SELECT 5, 0, ARRAY[30], '[\"one\"]'::JSONB, NULL::INT[]"
+    )
+    if kind == "ctas":
+        session._execute(f"CREATE TABLE {name} AS {rows_sql}")
+    elif kind == "saveAsTable":
+        session._execute(f"CREATE TABLE {name}_src AS {rows_sql}")
+        session.table(f"{name}_src").write.mode("overwrite").saveAsTable(name)
+    elif kind == "like_ctas":
+        session._execute(f"CREATE TABLE {name}_src AS {rows_sql}")
+        session._execute(
+            f"CREATE TABLE {name} (LIKE {name}_src); INSERT INTO {name} SELECT * FROM {name}_src"
+        )
+    elif kind == "like_ddl2d":
+        session._execute(f"CREATE TABLE {name}_ddl (id INT, x INT, a INT[], j JSONB, v INT[][])")
+        session._execute(f"CREATE TABLE {name} (LIKE {name}_ddl); INSERT INTO {name} {rows_sql}")
+    elif kind == "ddl_1d_with_2d":
+        session._execute(f"CREATE TABLE {name} (id INT, x INT, a INT[], j JSONB, v INT[])")
+        session._execute(f"INSERT INTO {name} {rows_sql}")
+    else:
+        raise ValueError(kind)
+
+
+@pytest.mark.parametrize(
+    "kind", ["ctas", "saveAsTable", "like_ctas", "like_ddl2d", "ddl_1d_with_2d"]
+)
+@pytest.mark.parametrize(
+    "condition, ids",
+    [
+        (lambda t: t["v"][0].isNull(), [4, 5]),
+        (lambda t: t["v"][0].isNotNull(), [1, 3]),
+        (lambda t: t["v"][2].isNull(), [1, 3, 4, 5]),
+        (lambda t: t["v"][0].eqNullSafe(F.lit(None)), [4, 5]),
+        (lambda t: ~t["v"][0].eqNullSafe(F.lit(None)), [1, 3]),
+        (lambda t: t["v"][0][1] == 2, [1]),
+        (lambda t: F.size(t["v"]) == 2, [1, 3]),
+        (lambda t: F.size(t["v"]) == 4, []),
+    ],
+    ids=[
+        "v[0].isNull",
+        "v[0].isNotNull",
+        "v[2].isNull",
+        "eqNullSafe None",
+        "~eqNullSafe None",
+        "v[0][1]==2",
+        "size==2",
+        "size==4",
+    ],
+)
+def test_multidimensional_array_with_unreliable_attndims(postgres_session, kind, condition, ids):
+    _create_unreliable_2d_table(postgres_session, "m2d", kind)
+    check(postgres_session, "m2d", lambda t: changed_lookups(t) & condition(t), ids)
+
+
+def test_multidimensional_array_in_merge_source_and_standalone(postgres_session):
+    _create_unreliable_2d_table(postgres_session, "m2d", "ctas")
+    _create_unreliable_2d_table(postgres_session, "m2d_src", "ctas")
+    target, src = postgres_session.table("m2d"), postgres_session.table("m2d_src")
+    source = src.where(changed_lookups(src) & src["v"][0].isNull())
+    target.merge(
+        source, target["id"] == source["id"], [WhenMatched().update({"x": F.lit(5)})]
+    ).execute()
+    assert stored(postgres_session, "m2d") == [(1, 0), (2, 0), (3, 0), (4, 5), (5, 5)]
+
+    # Standalone v[0].isNull(): on SQLGlot >= 30.41 v[0] changes and gets exact Spark semantics;
+    # before 30.41 v[0] was already v[1] (unchanged lookup), preserving legacy behavior.
+    _create_unreliable_2d_table(postgres_session, "m2d_alone", "ctas")
+    expected_standalone = [4, 5] if UNKNOWN_IS_JSON else [1, 2, 3, 4, 5]
+    check(postgres_session, "m2d_alone", lambda t: t["v"][0].isNull(), expected_standalone)
+
+    # Unchanged element_at() lookup is left untouched on all SQLGlot versions.
+    _create_unreliable_2d_table(postgres_session, "m2d_unchanged", "ctas")
+    check(
+        postgres_session,
+        "m2d_unchanged",
+        lambda t: (F.element_at(t["a"], 1) == 30) & F.element_at(t["v"], 1).isNull(),
+        [1, 3, 4, 5],
+    )
+
+
+@pytest.mark.parametrize("kind", ["ctas", "ddl_1d_with_2d"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        lambda t: ~t["v"][0].eqNullSafe(F.lit(1)),
+        lambda t: F.coalesce(t["v"][0], F.lit(99)) == 99,
+        lambda t: t["v"][0].cast("string").isNull(),
+        lambda t: F.arrays_overlap(t["v"], t["v"]),
+    ],
+    ids=["~eqNullSafe", "coalesce", "cast_isNull", "arrays_overlap"],
+)
+def test_multidimensional_array_wrong_dimension_aborts_atomically(
+    postgres_session, kind, condition
+):
+    _create_unreliable_2d_table(postgres_session, "m2d_err", kind)
+    before = stored(postgres_session, "m2d_err", "*")
+    for statement in get_statements(
+        postgres_session, "m2d_err", lambda t: changed_lookups(t) & condition(t)
+    ):
+        postgres_session._execute("SAVEPOINT before")
+        with pytest.raises(psycopg2.errors.InvalidTextRepresentation, match="SQLFrame:"):
+            statement.execute()
+        postgres_session._execute("ROLLBACK TO before")
+        assert stored(postgres_session, "m2d_err", "*") == before
+
+
+@pytest.mark.parametrize("kind", ["ctas", "ddl"])
+def test_one_dimensional_array_safe_controls(postgres_session, kind):
+    rows_sql = (
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, ARRAY[1, 2] AS v "
+        "UNION ALL SELECT 2, 0, ARRAY[7], '[\"two\"]'::JSONB, ARRAY[5, 6] "
+        "UNION ALL SELECT 3, 0, ARRAY[30], '[\"one\"]'::JSONB, ARRAY[NULL::INT, 2] "
+        "UNION ALL SELECT 4, 0, ARRAY[30], '[\"one\"]'::JSONB, '{}'::INT[] "
+        "UNION ALL SELECT 5, 0, ARRAY[30], '[\"one\"]'::JSONB, NULL::INT[]"
+    )
+    for idx, (cond, ids) in enumerate(
+        [
+            (lambda t: t["v"][0].isNull(), [3, 4, 5]),
+            (lambda t: t["v"][0].isNotNull(), [1]),
+            (lambda t: t["v"][0] == 1, [1]),
+            (lambda t: F.coalesce(t["v"][0], F.lit(99)) == 99, [3, 4, 5]),
+            (lambda t: ~t["v"][0].eqNullSafe(F.lit(1)), [3, 4, 5]),
+            (lambda t: F.size(t["v"]) == 2, [1, 3]),
+            (lambda t: F.arrays_overlap(t["v"], F.array(F.lit(1))), [1]),
+        ]
+    ):
+        tbl = f"one_d_{idx}"
+        if kind == "ctas":
+            postgres_session._execute(f"CREATE TABLE {tbl} AS {rows_sql}")
+        else:
+            postgres_session._execute(
+                f"CREATE TABLE {tbl} (id INT, x INT, a INT[], j JSONB, v INT[]); "
+                f"INSERT INTO {tbl} {rows_sql}"
+            )
+        check(postgres_session, tbl, lambda t, c=cond: changed_lookups(t) & c(t), ids)
+
+    # Single-bracket isNull() on CTAS jsonb[] (1D) and jsonb[][] (2D)
+    postgres_session._execute(
+        "CREATE TABLE j1d AS "
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY['[1]'::JSONB, NULL::JSONB] AS js "
+        "UNION ALL SELECT 2, 0, ARRAY[30], '[\"one\"]'::JSONB, ARRAY[NULL::JSONB, '[2]'::JSONB] "
+        "UNION ALL SELECT 3, 0, ARRAY[30], '[\"one\"]'::JSONB, '{}'::JSONB[] "
+        "UNION ALL SELECT 4, 0, ARRAY[30], '[\"one\"]'::JSONB, NULL::JSONB[]"
+    )
+    check(postgres_session, "j1d", lambda t: changed_lookups(t) & t["js"][0].isNull(), [2, 3, 4])
+    postgres_session._execute(
+        "CREATE TABLE j2d AS "
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY[ARRAY['1'::JSONB, '2'::JSONB]] AS js "
+        "UNION ALL SELECT 2, 0, ARRAY[30], '[\"one\"]'::JSONB, '{}'::JSONB[] "
+        "UNION ALL SELECT 3, 0, ARRAY[30], '[\"one\"]'::JSONB, NULL::JSONB[]"
+    )
+    check(postgres_session, "j2d", lambda t: changed_lookups(t) & t["js"][0].isNull(), [2, 3])
+
+
+@pytest.mark.parametrize(
+    "condition, ids",
+    [
+        (lambda t: F.size(F.split(t["txt"], r"\s+")) == 2, [1, 2]),
+        (lambda t: F.size(F.split(t["txt"], r"\S+")) == 3, [1, 2]),
+        (lambda t: F.size(F.split(t["txt"], r"[\s,]+")) == 2, [1, 2, 6]),
+        (lambda t: F.size(F.split(t["txt"], r"[^\s]+")) == 3, [1, 2]),
+        (lambda t: F.size(F.split(t["txt"], r"\s*,\s*")) == 2, [6]),
+    ],
+    ids=["split \\s+", "split \\S+", "split [\\s,]+", "split [^\\s]+", "split \\s*,\\s*"],
+)
+def test_whitespace_patterns_match_spark(postgres_session, condition, ids):
+    postgres_session._execute("CREATE TABLE ws (id INT, x INT, a INT[], j JSONB, txt TEXT)")
+    postgres_session._cur.executemany(
+        "INSERT INTO ws VALUES (%s, %s, %s, %s, %s)",
+        [
+            (1, 0, [30], '["one"]', "a b"),
+            (2, 0, [30], '["one"]', "a\x0bb"),
+            (3, 0, [30], '["one"]', "a\u00a0b"),
+            (4, 0, [30], '["one"]', "a\u3000b"),
+            (5, 0, [30], '["one"]', "a\u2028b"),
+            (6, 0, [30], '["one"]', "a,b"),
+            (9, 0, [7], '["two"]', "a b"),
+        ],
+    )
+    check(postgres_session, "ws", lambda t: changed_lookups(t) & condition(t), ids)
+
+
+@pytest.mark.parametrize("pattern", [r"[\S,]+", r"(?x)\s+"])
+def test_unrewritable_whitespace_pattern_is_refused(postgres_session, monkeypatch, pattern):
+    sent = record_sql(postgres_session, monkeypatch)
+    postgres_session._execute("CREATE TABLE ws (id INT, x INT, a INT[], j JSONB, txt TEXT)")
+    postgres_session._cur.execute(
+        "INSERT INTO ws VALUES (%s, %s, %s, %s, %s)",
+        (1, 0, [30], '["one"]', "a\u00a0b"),
+    )
+    check_refused(
+        postgres_session,
+        sent,
+        "ws",
+        lambda t: changed_lookups(t) & (F.size(F.split(t["txt"], pattern)) == 2),
+        "whitespace characters",
+    )

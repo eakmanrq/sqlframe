@@ -427,7 +427,7 @@ def _is_in_json_of_array(chain: t.List[exp.Bracket]) -> bool:
 
 def _look_up_json_in_array(
     chain: t.List[exp.Bracket], typed: t.List[exp.Bracket], session: _BaseSession
-) -> None:
+) -> t.Tuple[exp.Expr, exp.Expr, int]:
     """
     Write lookups such as `js[0][1]` for Postgres.
 
@@ -437,8 +437,9 @@ def _look_up_json_in_array(
     is_json = typed[-1].is_type(exp.DataType.Type.JSON)
     # Only JSON has keys.
     keys = (number for number, lookup in enumerate(typed) if not _has_number(lookup))
+    max_dimensions = next(keys, len(typed))
     results: t.List[exp.Expr] = []
-    for dimensions in range(next(keys, len(typed)), 0, -1):
+    for dimensions in range(max_dimensions, 0, -1):
         result = chain[-1].copy()
         for number, lookup in enumerate(_get_chain(result)):
             if number < dimensions:
@@ -453,7 +454,238 @@ def _look_up_json_in_array(
                 lookup.set("this", lookup.this.unnest())
         is_cast = is_json and dimensions < len(chain)
         results.append(exp.cast(result, "json") if is_cast else result)
-    chain[-1].replace(exp.func("COALESCE", *results) if len(results) > 1 else exp.paren(results[0]))
+    replacement = exp.func("COALESCE", *results) if len(results) > 1 else exp.paren(results[0])
+    chain[-1].replace(replacement)
+    return replacement, results[0], max_dimensions
+
+
+def _unwrap_parens(expr: exp.Expr) -> exp.Expr:
+    """Strip explicit parentheses without unwrapping subqueries."""
+    while isinstance(expr, exp.Paren):
+        expr = expr.this
+    return expr
+
+
+def _is_known_1d_array(expr: exp.Expr) -> bool:
+    """Whether a Postgres array expression is guaranteed to have at most one dimension."""
+    expr = _unwrap_parens(expr)
+    if isinstance(expr, exp.Array):
+        return not any(x.is_type(ARRAY) or isinstance(x, exp.Array) for x in expr.expressions)
+    if isinstance(expr, (exp.RegexpSplit, exp.JSONKeys, exp.MapKeys, exp.GenerateSeries)):
+        return True
+    return isinstance(expr, exp.Anonymous) and expr.name.upper() == "REGEXP_SPLIT_TO_ARRAY"
+
+
+def _ensure_one_based(lookup: exp.Bracket, session: _BaseSession) -> None:
+    """Make a Postgres array lookup explicitly 1-based so SQLGlot won't adjust its index again."""
+    if not (lookup.args.get("offset") or lookup.args.get("source_offset")):
+        _count_from_one(lookup, session)
+    lookup.set("offset", session.execution_dialect.INDEX_OFFSET)
+    lookup.set("source_offset", None)
+
+
+def _get_null_check(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
+    """If `node` is directly tested against NULL, return `(check_node, is_null)`."""
+    outer = node
+    parent = outer.parent
+    while isinstance(parent, exp.Paren):
+        outer = parent
+        parent = outer.parent
+    if (
+        isinstance(parent, exp.Is)
+        and outer.arg_key == "this"
+        and isinstance(parent.expression, exp.Null)
+    ):
+        return parent, True
+    if isinstance(parent, (exp.NullSafeEQ, exp.NullSafeNEQ)):
+        other = parent.expression if outer is parent.this else parent.this
+        if isinstance(other, exp.Null):
+            return parent, isinstance(parent, exp.NullSafeEQ)
+    return None
+
+
+def _wrap_multidim_null_check(
+    check_node: exp.Expr,
+    is_null: bool,
+    array: exp.Expr,
+    positions: t.List[exp.Expr],
+) -> None:
+    """
+    Give `v[p1]...[pk] IS NULL` exact Spark semantics even when Postgres metadata (`attndims`)
+    doesn't report that `v` has more than `k` dimensions (e.g. CTAS, saveAsTable, LIKE, or 2D
+    values stored in `int[]`). Postgres multidimensional arrays are rectangular and cannot hold
+    NULL sub-arrays, so a row exists iff every `p_d` is in `1..ARRAY_LENGTH(v, d)`.
+    """
+    dims = len(positions)
+    ndims_gt = exp.GT(
+        this=exp.Anonymous(this="ARRAY_NDIMS", expressions=[array.copy()]),
+        expression=exp.Literal.number(dims),
+    )
+    in_bounds: t.Optional[exp.Expr] = None
+    for dim, pos in enumerate(positions, 1):
+        bound = exp.Between(
+            this=pos.copy(),
+            low=exp.Literal.number(1),
+            high=exp.Anonymous(
+                this="ARRAY_LENGTH",
+                expressions=[array.copy(), exp.Literal.number(dim)],
+            ),
+        )
+        in_bounds = bound if in_bounds is None else exp.And(this=in_bounds, expression=bound)
+    exists = exp.func("COALESCE", in_bounds, exp.Boolean(this=False))
+    when_multi: exp.Expr = exp.Not(this=exists) if is_null else exists
+    case = exp.Case(ifs=[exp.If(this=ndims_gt, true=when_multi)], default=check_node.copy())
+    check_node.replace(exp.paren(case, copy=False))
+
+
+def _guard_multidim_subscript(lookup: exp.Bracket, array: exp.Expr, dims: int) -> None:
+    """
+    Abort the statement atomically with 0 rows changed if a Postgres array with unreliable
+    `attndims` actually has more than `dims` dimensions at runtime, while leaving 1D (or `dims`-D)
+    arrays, NULL arrays, and empty arrays untouched.
+    """
+    ndims = exp.Anonymous(this="ARRAY_NDIMS", expressions=[array.copy()])
+    error_msg = exp.DPipe(
+        this=exp.DPipe(
+            this=exp.Literal.string(f"SQLFrame: array has more than {dims} dimension(s) (ndims="),
+            expression=ndims.copy(),
+        ),
+        expression=exp.Literal.string(")"),
+    )
+    guarded = exp.Case(
+        ifs=[
+            exp.If(
+                this=exp.GT(this=ndims, expression=exp.Literal.number(dims)),
+                true=exp.cast(error_msg, "int"),
+            )
+        ],
+        default=lookup.expressions[0].copy(),
+    )
+    lookup.set("expressions", [guarded])
+
+
+def _protect_postgres_multidimensional(
+    checks: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr]]],
+    json_chains: t.Dict[int, t.Tuple[exp.Expr, exp.Expr, int, t.List[exp.Bracket]]],
+    node_map: t.Dict[int, exp.Expr],
+    session: _BaseSession,
+) -> None:
+    """
+    Protect checked Postgres statements against arrays whose runtime dimensionality exceeds what
+    `pg_attribute.attndims` reports (CTAS, saveAsTable, LIKE, or 2D values inserted into `T[]`).
+    """
+    size_nodes: t.List[exp.Expr] = []
+    overlap_nodes: t.List[t.Tuple[exp.Expr, t.List[exp.Expr]]] = []
+    bracket_entries: t.List[
+        t.Tuple[str, t.Any]
+    ] = []  # ("json", ...) or ("array", (prepared_chain, typed_chain))
+    seen_brackets: t.Set[int] = set()
+
+    for part, _ in checks:
+        for node in part.walk():
+            if (
+                isinstance(node, exp.ArraySize)
+                and node.this.is_type(ARRAY)
+                and not _is_known_1d_array(node.this)
+            ):
+                prepared_node = node_map.get(id(node))
+                if prepared_node is not None:
+                    size_nodes.append(prepared_node)
+            elif isinstance(node, exp.ArrayOverlaps):
+                prepared_node = node_map.get(id(node))
+                if prepared_node is not None:
+                    ops = [
+                        op
+                        for op, top in (
+                            (prepared_node.this, node.this),
+                            (prepared_node.expression, node.expression),
+                        )
+                        if top.is_type(ARRAY) and not _is_known_1d_array(top)
+                    ]
+                    if ops:
+                        overlap_nodes.append((prepared_node, ops))
+            elif isinstance(node, exp.Bracket) and id(node) not in seen_brackets:
+                typed_chain = _get_chain(node)
+                seen_brackets.update(id(b) for b in typed_chain)
+                if id(node) in json_chains:
+                    bracket_entries.append(("json", json_chains[id(node)]))
+                elif (
+                    typed_chain[0].this.is_type(ARRAY)
+                    and not _is_known_1d_array(typed_chain[0].this)
+                    and all(_has_number(b) for b in typed_chain)
+                    and not any(isinstance(b.expressions[0], exp.Slice) for b in typed_chain)
+                ):
+                    prepared_chain = [node_map.get(id(b)) for b in typed_chain]
+                    if all(isinstance(b, exp.Bracket) for b in prepared_chain):
+                        bracket_entries.append(
+                            ("array", (t.cast(t.List[exp.Bracket], prepared_chain), typed_chain))
+                        )
+
+    # Rewrite ArraySize & ArrayOverlaps first (innermost first) so outer lookups see updated ASTs.
+    for prepared_size in reversed(size_nodes):
+        arr = prepared_size.this
+        exact_size = exp.func(
+            "COALESCE",
+            exp.Anonymous(this="ARRAY_LENGTH", expressions=[arr.copy(), exp.Literal.number(1)]),
+            exp.Anonymous(this="CARDINALITY", expressions=[arr.copy()]),
+        )
+        prepared_size.replace(exact_size)
+
+    for prepared_overlap, ops in reversed(overlap_nodes):
+        cond: t.Optional[exp.Expr] = None
+        ndims_exprs = [exp.Anonymous(this="ARRAY_NDIMS", expressions=[op.copy()]) for op in ops]
+        for nd in ndims_exprs:
+            gt = exp.GT(this=nd, expression=exp.Literal.number(1))
+            cond = gt if cond is None else exp.Or(this=cond, expression=gt)
+        ndims_any = (
+            ndims_exprs[0].copy()
+            if len(ndims_exprs) == 1
+            else exp.func("COALESCE", *(nd.copy() for nd in ndims_exprs))
+        )
+        err = exp.DPipe(
+            this=exp.DPipe(
+                this=exp.Literal.string(
+                    "SQLFrame: arrays_overlap on multidimensional array (ndims="
+                ),
+                expression=ndims_any,
+            ),
+            expression=exp.Literal.string(")"),
+        )
+        guarded_overlap = exp.Case(
+            ifs=[exp.If(this=cond, true=exp.cast(err, "boolean"))],
+            default=prepared_overlap.copy(),
+        )
+        prepared_overlap.replace(exp.paren(guarded_overlap, copy=False))
+
+    # Process bracket chains innermost first so nested lookups (e.g. a[v[0]]) compose cleanly.
+    for kind, payload in reversed(bracket_entries):
+        if kind == "json":
+            replacement, first_result, max_dims, typed_chain = payload
+            if _is_known_1d_array(typed_chain[0].this):
+                continue
+            first_chain = _get_chain(first_result)
+            array = _unwrap_parens(first_chain[0].this)
+            null_check = (
+                _get_null_check(replacement) if all(_has_number(b) for b in typed_chain) else None
+            )
+            if null_check is not None:
+                check_node, is_null = null_check
+                positions = [b.expressions[0] for b in first_chain[:max_dims]]
+                _wrap_multidim_null_check(check_node, is_null, array, positions)
+            else:
+                _guard_multidim_subscript(first_chain[max_dims - 1], array, max_dims)
+        else:
+            prepared_chain, _ = payload
+            for bracket in prepared_chain:
+                _ensure_one_based(bracket, session)
+            array = _unwrap_parens(prepared_chain[0].this)
+            null_check = _get_null_check(prepared_chain[-1])
+            if null_check is not None:
+                check_node, is_null = null_check
+                positions = [b.expressions[0] for b in prepared_chain]
+                _wrap_multidim_null_check(check_node, is_null, array, positions)
+            else:
+                _guard_multidim_subscript(prepared_chain[-1], array, len(prepared_chain))
 
 
 def _normalize_whitespace_pattern(pattern: str) -> t.Optional[str]:
@@ -510,6 +742,8 @@ def _is_regex_list_function(node: exp.Expr) -> bool:
     return isinstance(node, (exp.RegexpSplit, exp.RegexpExtractAll)) or (
         isinstance(node, exp.Anonymous) and node.name.upper() == "REGEXP_SPLIT_TO_ARRAY"
     )
+
+
 def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     """
     Get an UPDATE, DELETE or MERGE ready for SQLGlot's generator.
@@ -567,8 +801,10 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 typed_lookup.meta[DIFFERENCE] = (
                     "positions start at 1 there, and SQLFrame only converts plain numbers"
                 )
+    json_chains: t.Dict[int, t.Tuple[exp.Expr, exp.Expr, int, t.List[exp.Bracket]]] = {}
     for chain, typed_chain in reversed(chains):
-        _look_up_json_in_array(chain, typed_chain, session)
+        replacement, first_result, max_dims = _look_up_json_in_array(chain, typed_chain, session)
+        json_chains[id(typed_chain[-1])] = (replacement, first_result, max_dims, typed_chain)
     conditions, values = (
         list(zip(get_parts(statement), get_parts(prepared), parts))
         for get_parts, parts in zip((_get_conditions, _get_values), typed_parts)
@@ -614,6 +850,8 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         return statement
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
+    if session._is_postgres and checks:
+        _protect_postgres_multidimensional(checks, json_chains, node_map, session)
     return prepared
 
 
