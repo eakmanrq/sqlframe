@@ -14,6 +14,7 @@ from enum import IntEnum
 from itertools import chain
 
 from sqlglot import exp
+from sqlglot.helper import find_new_name
 
 
 class _Kind(IntEnum):
@@ -120,12 +121,198 @@ def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp
 
     expression = expression.copy()
     casts = list(expression.find_all(exp.Cast))
+    if _lift_unknown_pivot_casts(expression, casts, changes):
+        types = _Types()
+        casts = list(expression.find_all(exp.Cast))
+        changes = []
+        for position, cast in enumerate(casts):
+            if type(cast) not in (exp.Cast, exp.TryCast) or not cast.args.get(
+                "truncates", by_default
+            ):
+                continue
+            target, depth = _unwrap(cast.to)
+            if target.this not in _WHOLE_NUMBERS:
+                continue
+            source = types.get(cast.this)
+            if source == (_Kind.NULL, 0):
+                continue
+            if source is None or source[0] in (_Kind.DECIMAL, _Kind.DOUBLE) or source[1] != depth:
+                changes.append((position, source))
     unknown = {id(casts[position]) for position, source in changes if source is None}
     aliases = _aliases_to_mention_once(expression, unknown)
     for position, source in reversed(changes):  # A cast inside of another one goes first
         cast = casts[position]
         _truncate(cast, source, aliases.get(id(cast.find_ancestor(exp.Select)), set()))
     return expression
+
+
+def _pivot_prefixes(pivot: exp.Pivot) -> t.Optional[t.List[str]]:
+    if len(pivot.fields) != 1:
+        return None
+    field = pivot.fields[0]
+    if not isinstance(field, exp.In) or not field.expressions:
+        return None
+    prefixes: t.List[str] = []
+    for val in field.expressions:
+        if isinstance(val, exp.PivotAlias) and val.alias:
+            prefixes.append(val.alias)
+        elif isinstance(val, exp.Literal):
+            prefixes.append(val.name)
+        elif isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal):
+            prefixes.append(f"-{val.this.name}")
+        else:
+            return None
+    return prefixes
+
+
+def _top_level_aggregates(node: exp.Expr) -> t.List[exp.AggFunc]:
+    aggs: t.List[exp.AggFunc] = []
+    for agg in node.find_all(exp.AggFunc):
+        if agg is node:
+            aggs.append(agg)
+            continue
+        parent = agg.parent
+        nested = False
+        while parent is not None and parent is not node:
+            if isinstance(parent, (exp.AggFunc, exp.Query)):
+                nested = True
+                break
+            parent = parent.parent
+        if not nested:
+            aggs.append(agg)
+    return aggs
+
+
+def _pivot_public_name(pivot: exp.Pivot, aggregation: exp.Expr, prefix: str) -> str:
+    if len(pivot.expressions) == 1 and not aggregation.alias:
+        return prefix
+    if aggregation.alias:
+        return f"{prefix}_{aggregation.alias}"
+    if saved := aggregation.meta.get("spark_agg_name") or aggregation.args.get("spark_count_name"):
+        return f"{prefix}_{saved}"
+    return f"{prefix}_{aggregation.sql(dialect='duckdb')}"
+
+
+def _lift_unknown_pivot_casts(
+    expression: exp.Expr,
+    casts: t.Sequence[exp.Cast],
+    changes: t.Sequence[t.Tuple[int, _Type]],
+) -> bool:
+    """
+    Lift unknown-type integer casts that wrap an aggregate out of PIVOT expressions.
+
+    DuckDB requires each PIVOT expression to contain exactly one aggregate and forbids column
+    references (such as list-comprehension variables) outside the aggregate, so a 5-branch TYPEOF
+    CASE cannot stay inside the PIVOT. Computing the single aggregate inside PIVOT and applying
+    the cast in a post-pivot wrapper evaluates the aggregate once and preserves Spark semantics.
+    """
+    pivots_to_lift: t.Dict[int, t.Tuple[exp.Pivot, t.Set[int]]] = {}
+    for position, source in changes:
+        if source is not None:
+            continue
+        cast = casts[position]
+        ancestor = cast.find_ancestor(exp.Pivot, exp.Query)
+        if not isinstance(ancestor, exp.Pivot) or ancestor.unpivot:
+            continue
+        if not _top_level_aggregates(cast.this):
+            continue
+        pivots_to_lift.setdefault(id(ancestor), (ancestor, set()))[1].add(id(cast))
+
+    if not pivots_to_lift:
+        return False
+
+    lifted_any = False
+    taken = {ident.name for ident in expression.find_all(exp.Identifier)}
+    for pivot in reversed(list(expression.find_all(exp.Pivot))):
+        entry = pivots_to_lift.get(id(pivot))
+        if entry is None:
+            continue
+        _, cast_ids = entry
+        parent = pivot.parent
+        if not isinstance(parent, (exp.Table, exp.Subquery)):
+            continue
+        pivots = list(parent.args.get("pivots") or [])
+        if pivot not in pivots:
+            continue
+        prefixes = _pivot_prefixes(pivot)
+        if not prefixes:
+            continue
+
+        # Validate every pivot expression that needs lifting has a single top-level aggregate.
+        specs: t.List[t.Tuple[exp.Expr, t.Optional[exp.AggFunc], t.Optional[exp.Expr]]] = []
+        valid = True
+        for aggregation in pivot.expressions:
+            needs_lift = any(id(c) in cast_ids for c in aggregation.find_all(exp.Cast))
+            if needs_lift:
+                body = aggregation.unalias()
+                aggs = _top_level_aggregates(body)
+                if len(aggs) != 1:
+                    valid = False
+                    break
+                template = body.copy()
+                template_agg = _top_level_aggregates(template)[0]
+                template_agg.replace(exp.Placeholder(this="__sqlframe_pivot_agg__"))
+                specs.append((aggregation, aggs[0], template))
+            else:
+                specs.append((aggregation, None, None))
+        if not valid:
+            continue
+
+        internal_aliases: t.List[str] = []
+        for i in range(len(specs)):
+            alias_name = find_new_name(taken, f"_sqlframe_c{i}")
+            taken.add(alias_name)
+            internal_aliases.append(alias_name)
+
+        public_names: t.List[t.List[str]] = [
+            [_pivot_public_name(pivot, agg, prefix) for agg, _, _ in specs] for prefix in prefixes
+        ]
+
+        for (aggregation, agg_node, _), internal_alias in zip(specs, internal_aliases):
+            inner_expr = agg_node.copy() if agg_node is not None else aggregation.unalias().copy()
+            aggregation.replace(exp.alias_(inner_expr, internal_alias, quoted=True))
+
+        internal_cols = [
+            exp.column(f"{prefix}_{internal_alias}", quoted=True)
+            for prefix in prefixes
+            for internal_alias in internal_aliases
+        ]
+        projections: t.List[exp.Expr] = [exp.Star(except_=internal_cols)]
+        for prefix, prefix_public_names in zip(prefixes, public_names):
+            for (_, _, template), internal_alias, public_name in zip(
+                specs, internal_aliases, prefix_public_names
+            ):
+                col_ref = exp.column(f"{prefix}_{internal_alias}", quoted=True)
+                if template is not None:
+                    expr = template.copy()
+                    for placeholder in list(expr.find_all(exp.Placeholder)):
+                        if placeholder.this == "__sqlframe_pivot_agg__":
+                            placeholder.replace(col_ref.copy())
+                else:
+                    expr = col_ref
+                projections.append(exp.alias_(expr, exp.to_identifier(public_name, quoted=True)))
+
+        idx = pivots.index(pivot)
+        before_pivots = pivots[: idx + 1]
+        after_pivots = pivots[idx + 1 :]
+        if pivot.args.get("alias"):
+            outer_alias = pivot.args["alias"].copy()
+            pivot.set("alias", None)
+        elif parent.args.get("alias"):
+            outer_alias = exp.TableAlias(this=parent.args["alias"].this.copy())
+        elif isinstance(parent, exp.Table) and parent.this:
+            outer_alias = exp.TableAlias(this=parent.this.copy())
+        else:
+            outer_alias = exp.TableAlias(this=exp.to_identifier("_pivot_cast_wrapper", quoted=True))
+
+        inner_parent = parent.copy()
+        inner_parent.set("pivots", before_pivots)
+        wrapper_select = exp.select(*projections).from_(inner_parent)
+        wrapper = exp.Subquery(this=wrapper_select, alias=outer_alias, pivots=after_pivots or None)
+        parent.replace(wrapper)
+        lifted_any = True
+
+    return lifted_any
 
 
 def _aliases_to_mention_once(expression: exp.Expr, unknown: t.Set[int]) -> t.Dict[int, t.Set[str]]:
@@ -234,7 +421,7 @@ class _Types:
 
     def __init__(self) -> None:
         self._types: t.Dict[int, _Type] = {}
-        self._columns: t.Dict[int, t.Dict[str, t.List[exp.Expr]]] = {}
+        self._columns: t.Dict[t.Tuple[int, bool], t.Dict[str, t.List[exp.Expr]]] = {}
 
     def get(self, expression: exp.Expr) -> _Type:
         # This is a loop because the steps of a long DataFrame would need too much recursion
@@ -276,9 +463,23 @@ class _Types:
 
     def _origins(self, column: exp.Column) -> t.List[exp.Expr]:
         """The expressions that a column gets its values from, if they are part of the query."""
-        select = column.find_ancestor(exp.Query, exp.Lambda)
-        if not isinstance(select, exp.Select):
+        ancestor = column.find_ancestor(exp.Query, exp.Lambda, exp.Pivot)
+        if isinstance(ancestor, exp.Pivot):
+            if ancestor.unpivot:
+                return []
+            parent = ancestor.parent
+            if isinstance(parent, (exp.Table, exp.Subquery)):
+                pivots = parent.args.get("pivots") or []
+                if pivots and pivots[0] is ancestor:
+                    if not column.table or column.table.lower() == parent.alias_or_name.lower():
+                        key = (id(parent), True)
+                        if key not in self._columns:
+                            self._columns[key] = _columns(parent, ignore_pivots=True)
+                        return self._columns[key].get(column.name.lower(), [])
             return []
+        if not isinstance(ancestor, exp.Select):
+            return []
+        select = ancestor
         from_ = select.args.get("from_")
         sources = [node.this for node in [from_, *(select.args.get("joins") or [])] if node]
         sources += select.args.get("laterals") or []
@@ -288,9 +489,10 @@ class _Types:
         if len(sources) != 1:
             return []
         source = sources[0]
-        if id(source) not in self._columns:
-            self._columns[id(source)] = _columns(source)
-        return self._columns[id(source)].get(column.name.lower(), [])
+        key = (id(source), False)
+        if key not in self._columns:
+            self._columns[key] = _columns(source)
+        return self._columns[key].get(column.name.lower(), [])
 
 
 def _own_type(node: exp.Expr) -> _Type:
@@ -356,9 +558,9 @@ def _combine(node: exp.Expr, types: t.List[_Type]) -> _Type:
     return (kind, depth) if depth >= 0 else None
 
 
-def _columns(source: exp.Expr) -> t.Dict[str, t.List[exp.Expr]]:
+def _columns(source: exp.Expr, *, ignore_pivots: bool = False) -> t.Dict[str, t.List[exp.Expr]]:
     """The columns of a table or subquery, and the expressions that their values come from."""
-    if source.args.get("pivots"):
+    if not ignore_pivots and source.args.get("pivots"):
         return {}
     cte = _find_cte(source) if isinstance(source, exp.Table) else None
     names, outputs = _outputs(cte.this if cte else source)

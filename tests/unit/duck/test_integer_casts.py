@@ -176,3 +176,41 @@ def test_other_dialects_are_unchanged(session, dialect):
     for optimize in (True, False):
         sql = df.sql(dialect=dialect, optimize=optimize)
         assert "TRUNC" not in sql and "TYPEOF" not in sql
+
+
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize("agg_fn", ["MAX", "MIN", "SUM"])
+@pytest.mark.parametrize("source_kind", ["cte_decimal", "cte_double", "cte_int", "physical"])
+def test_pivot_integer_cast_evaluates_aggregate_once(session, cast_kw, agg_fn, source_kind):
+    if source_kind == "cte_decimal":
+        query = (
+            f"WITH t AS (SELECT 1.9 AS x, 9 AS y) "
+            f"SELECT * FROM t PIVOT ({cast_kw}({agg_fn}(x) AS INT) FOR y IN (9 AS b))"
+        )
+    elif source_kind == "cte_double":
+        query = (
+            f"WITH t AS (SELECT 1.9D AS x, 9 AS y) "
+            f"SELECT * FROM t PIVOT ({cast_kw}({agg_fn}(x) AS INT) FOR y IN (9 AS b))"
+        )
+    elif source_kind == "cte_int":
+        query = (
+            f"WITH t AS (SELECT 42 AS x, 9 AS y) "
+            f"SELECT * FROM t PIVOT ({cast_kw}({agg_fn}(x) AS INT) FOR y IN (9 AS b))"
+        )
+    else:
+        query = f"SELECT * FROM physical_t PIVOT ({cast_kw}({agg_fn}(x) AS INT) FOR y IN (9 AS b))"
+
+    sql = session._to_sql(parse_one(query, read="spark"), quote_identifiers=False)
+    assert sql.upper().count(f"{agg_fn}(") == 1, sql
+    if source_kind == "cte_int":
+        assert "TRUNC" not in sql.upper() and "TYPEOF" not in sql.upper(), sql
+
+
+def test_pivot_integer_cast_with_adjacent_count_evaluates_aggregate_once(session):
+    query = (
+        "SELECT * FROM physical_t "
+        "PIVOT (CAST(MAX(x) AS INT) AS m, COUNT(x) AS n FOR y IN (7 AS a, 9 AS b))"
+    )
+    sql = session._to_sql(parse_one(query, read="spark"), quote_identifiers=False)
+    assert sql.upper().count("MAX(") == 1, sql
+    assert sql.upper().count("COUNT(") == 1, sql

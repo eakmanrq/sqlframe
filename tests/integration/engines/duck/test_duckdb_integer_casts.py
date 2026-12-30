@@ -648,3 +648,169 @@ def test_optimizer_keeps_casts_apart(duckdb_session: DuckDBSession):
 
     assert rows(duckdb_session, subquery) == [(2, 1)]
     assert rows(duckdb_session, condition) == []
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize("agg_fn", ["MAX", "MIN", "SUM"])
+@pytest.mark.parametrize(
+    "val_expr, expected_spark, expected_duck",
+    [
+        ("1.9", 1, 2),
+        ("-1.9", -1, -2),
+        ("1.9D", 1, 2),
+        ("-1.9D", -1, -2),
+        ("42", 42, 42),
+    ],
+)
+def test_cast_of_pivot_aggregate_cte(
+    duckdb_session: DuckDBSession,
+    qualify,
+    cast_kw,
+    agg_fn,
+    val_expr,
+    expected_spark,
+    expected_duck,
+):
+    query = (
+        f"WITH t AS (SELECT {val_expr} AS x, 9 AS y) "
+        f"SELECT * FROM t PIVOT ({cast_kw}({agg_fn}(x) AS INT) FOR y IN (9 AS b))"
+    )
+    df_spark = duckdb_session.sql(query, qualify=qualify)
+    assert rows(duckdb_session, df_spark) == [(expected_spark,)]
+    assert df_spark.collect()[0].__fields__ == ["b"]
+    for optimize in (True, False):
+        sql = df_spark.sql(dialect="duckdb", optimize=optimize)
+        assert sql.upper().count(f"{agg_fn}(") == 1, sql
+        res = duckdb_session._conn.execute(sql)
+        assert [c[0] for c in res.description] == ["b"]
+
+    duck_val = val_expr[:-1] + "::DOUBLE" if val_expr.endswith("D") else val_expr
+    duck_query = (
+        f"WITH t AS (SELECT {duck_val} AS x, 9 AS y) "
+        f"SELECT * FROM t PIVOT ({cast_kw}({agg_fn}(x) AS INT) FOR y IN (9 AS b))"
+    )
+    df_duck = duckdb_session.sql(duck_query, dialect="duckdb", qualify=qualify)
+    assert rows(duckdb_session, df_duck) == [(expected_duck,)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("use_physical", [False, True])
+def test_cast_of_pivot_sum_truncates_after_aggregation(
+    duckdb_session: DuckDBSession, qualify, use_physical
+):
+    if use_physical:
+        duckdb_session._conn.execute(
+            "CREATE OR REPLACE TABLE p_sum AS SELECT * FROM (VALUES (0.6, 9), (0.6, 9), (0.6, 9)) AS v(x, y)"
+        )
+        query = "SELECT * FROM p_sum PIVOT (CAST(SUM(x) AS INT) FOR y IN (9 AS b))"
+    else:
+        query = (
+            "WITH t AS (SELECT * FROM VALUES (0.6, 9), (0.6, 9), (0.6, 9) AS v(x, y)) "
+            "SELECT * FROM t PIVOT (CAST(SUM(x) AS INT) FOR y IN (9 AS b))"
+        )
+    if use_physical and qualify:
+        import sqlglot
+        from packaging.version import Version
+
+        if Version(sqlglot.__version__) >= Version("30.24"):
+            pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    # SUM = 1.8: Spark truncates after SUM -> 1 (not truncating inputs -> 0; DuckDB rounds -> 2)
+    df_spark = duckdb_session.sql(query, qualify=qualify)
+    assert [tuple(r) for r in df_spark.collect()] == [(1,)]
+    raw_sql = df_spark.sql(dialect="duckdb", optimize=False)
+    assert raw_sql.upper().count("SUM(") == 1, raw_sql
+    assert duckdb_session._conn.execute(raw_sql).fetchall() == [(1,)]
+    if not use_physical:
+        opt_sql = df_spark.sql(dialect="duckdb", optimize=True)
+        assert opt_sql.upper().count("SUM(") == 1, opt_sql
+        assert duckdb_session._conn.execute(opt_sql).fetchall() == [(1,)]
+
+    df_duck = duckdb_session.sql(query, dialect="duckdb", qualify=qualify)
+    assert [tuple(r) for r in df_duck.collect()] == [(2,)]
+    assert duckdb_session._conn.execute(
+        df_duck.sql(dialect="duckdb", optimize=False)
+    ).fetchall() == [(2,)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("use_physical", [False, True])
+def test_cast_of_pivot_grouped_signed_null_missing_and_adjacent_count(
+    duckdb_session: DuckDBSession, qualify, use_physical
+):
+    import sqlglot
+    from packaging.version import Version
+
+    if use_physical and qualify and Version(sqlglot.__version__) >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    if use_physical:
+        duckdb_session._conn.execute(
+            "CREATE OR REPLACE TABLE p_grp AS "
+            "SELECT * FROM (VALUES (1, 1.9::DOUBLE, 9), (2, -1.9::DOUBLE, 9), "
+            "(3, NULL::DOUBLE, 9), (4, 1.9::DOUBLE, 7)) AS v(g, x, y)"
+        )
+        src = "p_grp"
+    else:
+        src = (
+            "(SELECT * FROM VALUES (1, 1.9D, 9), (2, -1.9D, 9), "
+            "(3, CAST(NULL AS DOUBLE), 9), (4, 1.9D, 7) AS v(g, x, y))"
+        )
+
+    q_grp = f"SELECT * FROM {src} PIVOT (CAST(MAX(x) AS INT) FOR y IN (9 AS b)) ORDER BY g"
+    df_grp = duckdb_session.sql(q_grp, qualify=qualify)
+    expected_grp = [(1, 1), (2, -1), (3, None), (4, None)]
+    assert [tuple(r) for r in df_grp.collect()] == expected_grp
+    assert df_grp.collect()[0].__fields__ == ["g", "b"]
+    check_opts = (
+        (False,)
+        if use_physical and (qualify or Version(sqlglot.__version__) >= Version("30.24"))
+        else (True, False)
+    )
+    for opt in check_opts:
+        sql = df_grp.sql(dialect="duckdb", optimize=opt)
+        assert sql.upper().count("MAX(") == 1, sql
+        res = duckdb_session._conn.execute(sql)
+        assert res.fetchall() == expected_grp
+        assert [c[0] for c in res.description] == ["g", "b"]
+
+    # Adjacent COUNT(x) alongside CAST(MAX(x) AS INT)
+    q_adj = (
+        f"SELECT * FROM {src} "
+        "PIVOT (CAST(MAX(x) AS INT) AS m, COUNT(x) AS n FOR y IN (7 AS a, 9 AS b)) ORDER BY g"
+    )
+    df_adj = duckdb_session.sql(q_adj, qualify=qualify)
+    expected_adj = [
+        (1, None, None, 1, 1),
+        (2, None, None, -1, 1),
+        (3, None, None, None, 0),
+        (4, 1, 1, None, None),
+    ]
+    assert [tuple(r) for r in df_adj.collect()] == expected_adj
+    assert df_adj.collect()[0].__fields__ == ["g", "a_m", "a_n", "b_m", "b_n"]
+    for opt in check_opts:
+        sql = df_adj.sql(dialect="duckdb", optimize=opt)
+        assert sql.upper().count("MAX(") == 1, sql
+        res = duckdb_session._conn.execute(sql)
+        assert res.fetchall() == expected_adj
+        assert [c[0] for c in res.description] == ["g", "a_m", "a_n", "b_m", "b_n"]
+
+    # Physical table with unknown text sibling MAX(z) so #812 TYPEOF and #800 cast lifting compose
+    if use_physical and not qualify:
+        duckdb_session._conn.execute(
+            "CREATE OR REPLACE TABLE p_mix AS SELECT 1.9 AS x, 'red' AS z, 9 AS y"
+        )
+        q_mix = (
+            "SELECT * FROM p_mix "
+            "PIVOT (COUNT(x) AS n, CAST(MAX(x) AS INT) AS m, MAX(z) AS s FOR y IN (7 AS a, 9 AS b))"
+        )
+        df_mix = duckdb_session.sql(q_mix, qualify=False)
+        expected_mix = [(0, None, None, 1, 1, "red")]
+        assert [tuple(r) for r in df_mix.collect()] == expected_mix
+        assert df_mix.collect()[0].__fields__ == ["a_n", "a_m", "a_s", "b_n", "b_m", "b_s"]
+        raw_mix = df_mix.sql(dialect="duckdb", optimize=False)
+        assert raw_mix.upper().count("MAX(") == 2, raw_mix  # 1 for MAX(x), 1 for MAX(z)
+        res_mix = duckdb_session._conn.execute(raw_mix)
+        assert res_mix.fetchall() == expected_mix
+        assert [c[0] for c in res_mix.description] == ["a_n", "a_m", "a_s", "b_n", "b_m", "b_s"]
