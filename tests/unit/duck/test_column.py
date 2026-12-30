@@ -526,3 +526,13 @@ def test_case_and_cast_array_indexing_and_isnull_expr(optimize):
         tuple(r)[1:]
         for r in session._conn.execute(null_res.sql(dialect="duckdb", optimize=optimize)).fetchall()
     ] == [(False,), (True,)]
+
+
+def test_exported_range_with_negative_lower_bound_keeps_upper_bound():
+    # SQLGlot before 30.2.0 dropped the upper bound when optimizing this filter
+    session = DuckDBSession()
+    df = session.createDataFrame([(-5,), (0,), (1,), (7,)], ["a"])
+    result = df.where(F.col("a").cast("bigint").between(-2, 1))
+
+    assert session._conn.execute(result.sql(dialect="duckdb")).fetchall() == [(0,), (1,)]
+    assert result.collect() == [(0,), (1,)]

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import re
 import typing as t
 
 from sqlglot import exp as expression
-from sqlglot.helper import ensure_list
+from sqlglot.helper import ensure_list, flatten
 
 from sqlframe.base.column import Column
 from sqlframe.base.util import (
@@ -759,12 +760,18 @@ def format_string_with_format(format: str, *cols: ColumnOrName) -> Column:
 def format_string_with_pipes(format: str, *cols: ColumnOrName) -> Column:
     lit = get_func_from_session("lit")
     col_func = get_func_from_session("col")
+    coalesce = get_func_from_session("coalesce")
+
+    def value_column(i: int) -> Column:
+        # Spark prints a NULL argument as the string "null", while concatenating it
+        # with `||` would make the whole result NULL instead.
+        return coalesce(col_func(cols[i]).cast("string"), lit("null"))
 
     values = format.replace("%d", "%s").split("%s")
     if len(values) != len(cols) + 1:
         raise ValueError("Number of values and columns do not match")
     result = expression.DPipe(
-        this=lit(values[0]).column_expression, expression=col_func(cols[0]).column_expression
+        this=lit(values[0]).column_expression, expression=value_column(0).column_expression
     )
     for i, value in enumerate(values[1:], start=1):
         if i == len(cols):
@@ -772,7 +779,7 @@ def format_string_with_pipes(format: str, *cols: ColumnOrName) -> Column:
         else:
             result = expression.DPipe(
                 this=expression.DPipe(this=result, expression=lit(value).column_expression),
-                expression=col_func(cols[i]).column_expression,
+                expression=value_column(i).column_expression,
             )
     return Column(result)
 
@@ -1166,10 +1173,20 @@ def flatten_using_array_flatten(col: ColumnOrName) -> Column:
 
 
 def map_concat_using_map_cat(*cols: t.Union[ColumnOrName, t.Iterable[ColumnOrName]]) -> Column:
-    columns = list(flatten(cols)) if not isinstance(cols[0], (str, Column)) else cols  # type: ignore
-    if len(columns) == 1:
-        return Column.invoke_anonymous_function(columns[0], "MAP_CAT")  # type: ignore
-    return Column.invoke_anonymous_function(columns[0], "MAP_CAT", *columns[1:])  # type: ignore
+    columns = [Column.ensure_col(col) for col in flatten(cols)]
+    # A generated empty map is an identity. Its standalone VARCHAR default
+    # would otherwise force MAP_CAT to coerce a numeric sibling.
+    columns = [c for c in columns if not c.column_expression.meta.get("sqlframe_empty_map_concat")]
+    if not columns:
+        empty_map = Column(expression.Anonymous(this="OBJECT_CONSTRUCT")).cast(
+            "MAP(VARCHAR, VARCHAR)"
+        )
+        empty_map.column_expression.meta["sqlframe_empty_map_concat"] = True
+        return empty_map
+    # MAP_CAT takes exactly two maps
+    return functools.reduce(
+        lambda left, right: Column.invoke_anonymous_function(left, "MAP_CAT", right), columns
+    )
 
 
 def sequence_from_generate_series(

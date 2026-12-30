@@ -964,7 +964,7 @@ def nth_value(
     col: ColumnOrName, offset: t.Optional[int] = 1, ignoreNulls: t.Optional[bool] = None
 ) -> Column:
     this = Column.invoke_expression_over_column(col, expression.NthValue, offset=lit(offset))
-    if ignoreNulls is not None:
+    if ignoreNulls:
         return Column.invoke_expression_over_column(this, expression.IgnoreNulls)
     return this
 
@@ -2461,10 +2461,9 @@ def posexplode(col: ColumnOrName) -> Column:
 
 @meta(unsupported_engines=["duckdb", "postgres", "snowflake"])
 def explode_outer(col: ColumnOrName) -> Column:
-    # In sqlglot v30+, ExplodeOuter became a trait and can't be instantiated directly.
-    # Use _ExplodeOuter (Explode + ExplodeOuter combined class) when available.
-    expr_cls = getattr(expression, "_ExplodeOuter", expression.ExplodeOuter)
-    return Column.invoke_expression_over_column(col, expr_cls)
+    # SQLGlot's ExplodeOuter is a trait that can't be instantiated directly, so use the class that
+    # combines it with Explode.
+    return Column.invoke_expression_over_column(col, expression._ExplodeOuter)
 
 
 @meta(unsupported_engines=["duckdb", "postgres", "snowflake"])
@@ -2737,10 +2736,8 @@ def map_concat(*cols: t.Union[ColumnOrName, t.Iterable[ColumnOrName]]) -> Column
     if session._is_snowflake:
         return map_concat_using_map_cat(*cols)
 
-    columns = list(flatten(cols)) if not isinstance(cols[0], (str, Column)) else cols  # type: ignore
-    if len(columns) == 1:
-        return Column.invoke_anonymous_function(columns[0], "MAP_CONCAT")  # type: ignore
-    return Column.invoke_anonymous_function(columns[0], "MAP_CONCAT", *columns[1:])  # type: ignore
+    columns = list(_flatten(cols))
+    return Column.invoke_anonymous_function(None, "MAP_CONCAT", *columns)
 
 
 @meta(unsupported_engines="postgres")

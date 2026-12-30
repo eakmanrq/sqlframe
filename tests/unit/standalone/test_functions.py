@@ -38,7 +38,7 @@ def test_invoke_anonymous(name, func):
         "array_position",  # wrapped in coalesce to return 0 instead of NULL when not found
         "named_struct",  # SQLGlot parses named_struct as Struct, which emits STRUCT instead
         "try_divide",  # Uses native SafeDivide when the active generator supports it
-        # Typed expressions added after SQLGlot 30.0 (the minimum supported version), and they
+        # Typed expressions added after SQLGlot 30.2 (the minimum supported version), and they
         # currently generate the same SQL in every dialect, so these stay anonymous for now
         "cardinality",
         "find_in_set",
@@ -1234,6 +1234,7 @@ def test_lead(expression, expected):
         (SF.nth_value("cola", 3), "NTH_VALUE(cola, 3)"),
         (SF.nth_value(SF.col("cola"), 3), "NTH_VALUE(cola, 3)"),
         (SF.nth_value("cola"), "NTH_VALUE(cola, 1)"),
+        (SF.nth_value("cola", ignoreNulls=False), "NTH_VALUE(cola, 1)"),
         (SF.nth_value("cola", ignoreNulls=True), "NTH_VALUE(cola, 1) IGNORE NULLS"),
     ],
 )
@@ -2895,10 +2896,44 @@ def test_arrays_zip(expression, expected):
         (SF.map_concat("cola", "colb"), "MAP_CONCAT(cola, colb)"),
         (SF.map_concat(SF.col("cola"), SF.col("colb")), "MAP_CONCAT(cola, colb)"),
         (SF.map_concat("cola"), "MAP_CONCAT(cola)"),
+        (SF.map_concat(["cola", SF.col("colb")]), "MAP_CONCAT(cola, colb)"),
+        (SF.map_concat(), "MAP_CONCAT()"),
+        (SF.map_concat([]), "MAP_CONCAT()"),
     ],
 )
 def test_map_concat(expression, expected):
     assert expression.column_expression.sql(dialect="spark") == expected
+
+
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        ([], "CAST(OBJECT_CONSTRUCT() AS MAP(VARCHAR, VARCHAR))"),
+        (["cola"], "cola"),
+        (["cola", SF.col("colb")], "MAP_CAT(cola, colb)"),
+        (["cola", SF.col("colb"), "colc"], "MAP_CAT(MAP_CAT(cola, colb), colc)"),
+    ],
+)
+def test_map_concat_snowflake(columns, expected, monkeypatch):
+    from sqlframe.standalone.session import StandaloneSession
+
+    StandaloneSession()
+    monkeypatch.setattr(StandaloneSession, "_is_snowflake", property(lambda self: True))
+    for expression in (SF.map_concat(*columns), SF.map_concat(columns)):
+        assert expression.column_expression.sql(dialect="snowflake") == expected
+
+
+def test_map_concat_snowflake_nested_empty(monkeypatch):
+    from sqlframe.standalone.session import StandaloneSession
+
+    StandaloneSession()
+    monkeypatch.setattr(StandaloneSession, "_is_snowflake", property(lambda self: True))
+    numeric = SF.col("m").cast("MAP(VARCHAR, BIGINT)")
+    for result in (
+        SF.map_concat(SF.map_concat([]), numeric),
+        SF.map_concat([numeric, SF.map_concat()]),
+    ):
+        assert result.column_expression == numeric.column_expression
 
 
 @pytest.mark.parametrize(
@@ -3227,7 +3262,7 @@ def test_sqlglot_requirement_is_singular_in_distribution_metadata():
     ]
 
     assert len(sqlglot_requirements) == 1
-    assert ">=30.0.0" in sqlglot_requirements[0]
+    assert ">=30.2.0" in sqlglot_requirements[0]
     assert any(spec.operator == "<" for spec in Requirement(sqlglot_requirements[0]).specifier)
 
 

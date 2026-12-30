@@ -29,6 +29,20 @@ def test_max_over_whole_dataframe_window(session, method, cols):
     assert [tuple(row) for row in result] == [(1, 10.0, 20.0), (2, 20.0, 20.0)]
 
 
+def test_nth_value_respects_ignore_nulls(session):
+    df = session.createDataFrame([(1, None), (2, 7)], "id int, v int")
+    w = Window.orderBy("id").rowsBetween(Window.unboundedPreceding, Window.currentRow)
+
+    result = df.select(
+        "id",
+        F.nth_value("v", 1).over(w).alias("default_value"),
+        F.nth_value("v", 1, ignoreNulls=False).over(w).alias("respect_nulls"),
+        F.nth_value("v", 1, ignoreNulls=True).over(w).alias("ignore_nulls"),
+    ).orderBy("id")
+
+    assert [tuple(row) for row in result.collect()] == [(1, None, None, None), (2, None, None, 7)]
+
+
 def test_skewness_over_window(session):
     """skewness().over() should wrap each aggregate in the CASE expression with OVER."""
     expr = F.skewness("cola").over(Window.partitionBy("colb"))

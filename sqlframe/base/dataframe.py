@@ -161,11 +161,12 @@ class OpenAIMode(enum.Enum):
 @dataclass
 class OpenAIConfig:
     mode: OpenAIMode = OpenAIMode.CTE_ONLY
-    model: str = "gpt-4o"
+    model: str = "gpt-6-luna"
     prompt_override: t.Optional[str] = None
 
     @classmethod
     def from_dict(cls, config: t.Dict[str, t.Any]) -> OpenAIConfig:
+        config = config.copy()
         if "mode" in config:
             config["mode"] = OpenAIMode(config["mode"].lower())
         return cls(**config)
@@ -843,16 +844,13 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     def _get_expressions(
         self,
         optimize: bool = False,
-        openai_config: t.Optional[t.Union[t.Dict[str, t.Any], OpenAIConfig]] = None,
+        openai_config: t.Optional[OpenAIConfig] = None,
         quote_identifiers: bool = True,
     ) -> t.List[exp.Expr]:
         df = self._resolve_pending_hints()
         select_expressions = df._get_select_expressions()
         output_expressions: t.List[exp.Expr] = []
         replacement_mapping: t.Dict[exp.Identifier, exp.Identifier] = {}
-        if openai_config is not None and isinstance(openai_config, dict):
-            openai_config = OpenAIConfig.from_dict(t.cast(t.Dict[str, t.Any], openai_config))
-
         for expression_type, select_expression in select_expressions:
             select_expression = select_expression.transform(
                 replace_id_value, replacement_mapping
@@ -1021,6 +1019,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         **kwargs,
     ) -> t.Union[str, t.List[str]]:
         dialect = Dialect.get_or_raise(dialect) if dialect else self.session.output_dialect
+        if not openai_config:
+            openai_config = None
+        elif isinstance(openai_config, dict):
+            openai_config = OpenAIConfig.from_dict(t.cast(t.Dict[str, t.Any], openai_config))
         results = []
         for expression in self._get_expressions(
             optimize=optimize, openai_config=openai_config, quote_identifiers=quote_identifiers
@@ -1033,7 +1035,6 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 **kwargs,
             )
             if openai_config:
-                assert isinstance(openai_config, OpenAIConfig)
                 verify_openai_installed()
                 from openai import OpenAI
 
