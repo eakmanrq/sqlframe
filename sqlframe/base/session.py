@@ -23,6 +23,7 @@ from sqlglot.optimizer.qualify import qualify as qualify_func
 from sqlglot.optimizer.qualify_columns import (
     quote_identifiers as quote_identifiers_func,
 )
+from sqlglot.optimizer.unnest_subqueries import unnest_subqueries
 from sqlglot.schema import MappingSchema
 
 from sqlframe.base.catalog import _BaseCatalog
@@ -36,6 +37,7 @@ from sqlframe.base.transforms import (
     mark_stars_next_to_pivots,
     name_pivots,
     parse_preserving_bracket_offsets,
+    unnest_subqueries_without_pivots,
 )
 from sqlframe.base.udf import _BaseUDFRegistration
 from sqlframe.base.util import (
@@ -554,12 +556,14 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             )
         if self._is_duckdb:
             if isinstance(dialect, sqlglot.dialects.Hive):
-                pivoted_views = {
+                views = {
                     table.name: self.temp_views[table.name].expression.named_selects
                     for table in expression.find_all(exp.Table)
-                    if table.args.get("pivots") and table.name in self.temp_views
+                    if table.name in self.temp_views
                 }
-                name_pivots(expression, pivoted_views, qualify)
+                # The view can be taken for a CTE with the same name. An error is better than its rows
+                if not any(cte.alias in views for cte in expression.find_all(exp.CTE)):
+                    name_pivots(expression, views, self.catalog.get_columns, qualify)
             mark_stars_next_to_pivots(expression)
         if qualify:
             expression = qualify_func(
@@ -747,9 +751,10 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
     ) -> exp.Expr:
         dialect = dialect or self.input_dialect
         normalize_identifiers(expression, dialect=dialect)
-        rules = list(OPTIMIZER_RULES)
-        if self._is_duckdb:
+        rules: t.List[t.Any] = list(OPTIMIZER_RULES)
+        if self._is_duckdb and expression.find(exp.Pivot):
             alias_pivoted_ctes(expression)
+            rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
         if quote_identifiers:
             quote_identifiers_func(expression, dialect=dialect)
         else:
