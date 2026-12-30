@@ -687,6 +687,11 @@ DIFFERENT = {
         "initial value",
         [],
     ),
+    "false as text": (
+        lambda t: F.array_contains(t["b"], 5) == "false",
+        "false instead of NULL",
+        [1, 9],
+    ),
     "sequence": (lambda t: F.size(F.sequence(t["id"], F.lit(3))) == 2, "count down", []),
     "array_prepend": (lambda t: F.size(F.array_prepend(t["a"], 7)) == 1, "`array_prepend`", [4]),
     "flatten": (lambda t: F.size(F.flatten(t["aa"])) == 1, "`flatten`", [4, 9]),
@@ -771,6 +776,11 @@ DIFFERENT = {
         "division by 0",
         [1, 9],
     ),
+    "division or a check for a text": (
+        lambda t: (t["i"] != "0") | (F.element_at(t["a"], 1) / t["i"] >= 1),
+        "division by 0",
+        [1, 9],
+    ),
     "remainder": (
         lambda t: F.element_at(t["f"], 1) % t["i"] > 1,
         "division by 0",
@@ -852,7 +862,7 @@ SAFE = {
     "substring from the end": lambda t: F.substring(t["s"][0], -1, 1) == "a",
     "division by a constant": lambda t: t["a"][0] / 2 == 15,
     "division after a check": lambda t: (t["i"] != 0) & (t["a"][0] / t["i"] == 1),
-    "division in when": lambda t: F.when(t["i"] > 0, t["a"][0] / t["i"]) == 1,
+    "division in when": lambda t: F.when(t["i"] > 0, t["a"][0] / t["i"].cast("double")) == 1,
     "division by nullif": lambda t: t["a"][0] / F.nullif(t["i"], F.lit(0)) == 1,
     "try_divide": lambda t: F.try_divide(t["a"][0], t["i"]) == 1,
     "remainder of whole numbers": lambda t: t["a"][0] % t["id"] < 5,
