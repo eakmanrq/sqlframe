@@ -7,6 +7,8 @@ More engines and cases are in `test_engine_function_columns.py`.
 
 import duckdb
 import pytest
+import sqlglot
+from sqlglot import exp
 from sqlglot.errors import OptimizeError
 
 from sqlframe.base.exceptions import UnsupportedOperationError
@@ -235,6 +237,11 @@ def test_order_by_after_a_join_of_function_results():
     # The join must not re-evaluate `take` per matched row
     assert_called_once(joined.orderBy(F.abs("x")), calls, [(0, 10, 1), (0, 10, 2), (2, 30, 3)])
     assert_called_once(joined.orderBy(["x"]).limit(1), calls, [(0, 10, 1)])
+    key = F.lit(1).alias("k")
+    for k in (key, [key]):
+        for rows in get_results(joined.orderBy(k)):
+            assert (sorted(rows), calls) == ([(0, 10, 1), (0, 10, 2), (2, 30, 3)], [0, 1, 2, 3])
+            calls.clear()
 
 
 @pytest.mark.parametrize("name", ["id", "value"])
@@ -249,14 +256,26 @@ def test_order_by_after_a_filter_of_function_results(name):
     for column in (F.abs(name), [name], F.abs(filtered[name])):
         assert_called_once(filtered.orderBy(column), calls, [(2, 2), (0, 3)])
         assert_called_once(filtered.orderBy(column).limit(1), calls, [(2, 2)])
+    key = F.lit(1).alias("x")
+    for column in (key, [key]):
+        for rows in get_results(filtered.orderBy(column)):
+            assert (sorted(rows), calls) == ([(0, 3), (2, 2)], [0, 1, 2, 3])
+            calls.clear()
 
 
 @pytest.mark.parametrize("function", ["rand()", "random()"])
 def test_order_by_after_a_filter_of_random_values(function):
     source = DuckDBSession().createDataFrame([(i,) for i in range(200)], "id int")
     df = source.select("id", F.expr(function).alias("value")).where("value > 0.5")
+    key = F.lit(1).alias("x")
 
-    for ordered in (df.orderBy(F.abs("id")), df.orderBy(["id"]), df.orderBy(F.abs("value"))):
+    for ordered in (
+        df.orderBy(F.abs("id")),
+        df.orderBy(["id"]),
+        df.orderBy(F.abs("value")),
+        df.orderBy(key),
+        df.orderBy([key]),
+    ):
         for rows in get_results(ordered):
             assert rows and all(value > 0.5 for _, value in rows)
 
@@ -427,3 +446,103 @@ def test_order_by_list_finds_the_same_columns():
     ):
         assert_ordered_rows(df.orderBy(keys), expected)
         assert_ordered_rows(df.orderBy(F.abs(df.id * 0), *keys).limit(1), expected[:1])
+
+
+def test_order_by_constant_only_keeps_optimizer_safeguards():
+    session = DuckDBSession()
+    ids = session.createDataFrame([(1,), (2,), (3,)], "id int")
+    f = session.createDataFrame([(2, 10)], "a int, b int")
+    left = session.createDataFrame([(1,), (2,)], "id int").alias("lhs")
+    right = ids.alias("rhs")
+    cast_src = session.createDataFrame([(1, 20), (2, 10)], "id int, a int")
+
+    limited = ids.orderBy("id").limit(2).where("id > 2")
+    swapped = f.select(F.col("a").alias("b"), F.col("b").alias("a"))
+    right_filtered = left.join(right, left.id == right.id, "right").select(right.id).where("id > 1")
+    casted = cast_src.select("id", F.expr("cast(a + 1 as int) * 2").alias("v"))
+
+    def check_all_modes(df, expected_sorted, expected_cols):
+        assert df.columns == expected_cols
+        results = list(get_results(df))
+        # Also test default sql(dialect="duckdb") with no explicit optimize flag
+        default_sql = df.sql(dialect="duckdb")
+        results.append([tuple(row) for row in df.session._collect(default_sql)])
+        for rows in results:
+            assert sorted(rows) == expected_sorted
+            assert len(rows) == len(expected_sorted)
+
+    key = F.lit(1).alias("x")
+    for k in (key, [key], key.desc()):
+        # Limit then filter returns [] instead of excluded ID 3
+        x = limited.orderBy(k)
+        check_all_modes(x, [], ["id"])
+        check_all_modes(x.select("id"), [], ["id"])
+
+        # Swapped columns keep (b, a) = (2, 10) instead of (2, 2), including across later steps
+        y = swapped.orderBy(k)
+        check_all_modes(y, [(2, 10)], ["b", "a"])
+        check_all_modes(y.select("b", "a"), [(2, 10)], ["b", "a"])
+        check_all_modes(y.where("a > 5"), [(2, 10)], ["b", "a"])
+
+        # Right join with filter keeps only 2 and 3 (never excluded ID 1)
+        z = right_filtered.orderBy(k)
+        check_all_modes(z, [(2,), (3,)], ["id"])
+        check_all_modes(z.select("id"), [(2,), (3,)], ["id"])
+
+        # Cast arithmetic yields 42 and 22 (not 22 and 12 on SQLGlot 30.24)
+        c = casted.orderBy(k)
+        check_all_modes(c, [(1, 42), (2, 22)], ["id", "v"])
+        check_all_modes(c.select("id", "v"), [(1, 42), (2, 22)], ["id", "v"])
+
+        # Constant key must not become an ordinal in SQL
+        assert "ORDER BY" not in y.sql(dialect="duckdb").upper()
+
+    # Unrelated plans and genuine ordinals are not mutated or altered
+    assert not swapped.expression.meta.get("is_changed")
+    assert_ordered_rows(cast_src.select("a", "id").orderBy(1), [(10, 2), (20, 1)])
+    assert_ordered_rows(cast_src.select("a", "id").orderBy(key, "id"), [(20, 1), (10, 2)])
+
+
+def test_order_by_after_union_spark_export_from_duckdb_session():
+    session = DuckDBSession()
+    source = session.createDataFrame([(2, 5), (1, 6), (1, 6)], "id int, b int")
+    distinct = source.select("id").distinct()
+    unioned = distinct.union(distinct)
+
+    for ordered in (
+        unioned.orderBy("id").orderBy("id"),
+        unioned.orderBy("id").orderBy("id").limit(1),
+        unioned.orderBy(F.abs("id")),
+        unioned.orderBy("id").orderBy(F.col("id").desc()),
+    ):
+        duck_before = ordered.sql(dialect="duckdb", optimize=True)
+        duck_query_before = sqlglot.parse_one(duck_before, read="duckdb").assert_is(exp.Select)
+        # Default output dialect on DuckDBSession is Spark; explicit dialect="spark" matches
+        for spark_sql in (ordered.sql(), ordered.sql(dialect="spark", optimize=True)):
+            spark_query = sqlglot.parse_one(spark_sql, read="spark").assert_is(exp.Select)
+            order_cols = list(spark_query.args["order"].find_all(exp.Column))
+            assert order_cols and all(not col.table for col in order_cols)
+        # Rendering Spark SQL must not mutate subsequent DuckDB renders or execution
+        duck_after = ordered.sql(dialect="duckdb", optimize=True)
+        assert duck_after == duck_before
+        assert all(col.table for col in duck_query_before.args["order"].find_all(exp.Column))
+
+    # Guards stay intact on Spark exports from DuckDBSession: case collision, rename, join
+    distinct_ab = source.distinct()
+    unioned_ab = distinct_ab.union(distinct_ab)
+    colliding = unioned_ab.select(F.col("id"), F.col("b").alias("ID")).orderBy(F.abs("id"))
+    colliding_query = sqlglot.parse_one(colliding.sql(), read="spark").assert_is(exp.Select)
+    assert all(col.table for col in colliding_query.args["order"].find_all(exp.Column))
+
+    renamed = unioned.select(F.col("id").alias("k")).orderBy(F.abs("k"))
+    renamed_query = sqlglot.parse_one(renamed.sql(), read="spark").assert_is(exp.Select)
+    assert all(col.table for col in renamed_query.args["order"].find_all(exp.Column))
+
+    joined = (
+        unioned.alias("x")
+        .join(distinct.alias("y"), F.col("x.id") == F.col("y.id"))
+        .select(F.col("x.id"))
+        .orderBy(F.abs("id"))
+    )
+    joined_query = sqlglot.parse_one(joined.sql(), read="spark").assert_is(exp.Select)
+    assert all(col.table for col in joined_query.args["order"].find_all(exp.Column))

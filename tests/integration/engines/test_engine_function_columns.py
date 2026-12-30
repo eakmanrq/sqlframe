@@ -969,21 +969,29 @@ def test_order_by_original_column_behind_swapped_names(get_engine_session_and_sp
 
 def test_order_by_keeps_swapped_and_filtered_rows(get_engine_session_and_spark, get_func):
     session = get_engine_session_and_spark()
-    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    abs, col, lit = (get_func(name, session) for name in ("abs", "col", "lit"))
     source = session.createDataFrame([(2, 10), (1, 20)], "a int, b int")
     swapped = source.select(col("a").alias("b"), col("b").alias("a"))
+    key = lit(1).alias("x")
 
     for column in (abs("a"), ["a"]):
         ordered = swapped.orderBy(column)
         assert_ordered_rows(ordered, [(2, 10), (1, 20)])
         assert_ordered_rows(ordered.limit(1), [(2, 10)])
         assert ordered.count() == 2
+    for column in (key, [key]):
+        ordered = swapped.orderBy(column)
+        assert_rows(ordered, [(1, 20), (2, 10)])
+        assert ordered.columns == ["b", "a"]
 
     ids = session.createDataFrame([(1,), (2,), (3,)], "id int")
     for limited in (ids.orderBy(abs("id")).limit(2), ids.orderBy(["id"]).limit(2)):
         filtered = limited.where("id > 1")
         assert_ordered_rows(filtered, [(2,)])
         assert filtered.count() == 1
+    for column in (key, [key]):
+        filtered = ids.orderBy("id").limit(2).where("id > 2").orderBy(column)
+        assert_rows(filtered, [])
 
     left = session.createDataFrame([(1,), (2,)], "id int").alias("ll")
     right = ids.alias("rr")
@@ -992,6 +1000,10 @@ def test_order_by_keeps_swapped_and_filtered_rows(get_engine_session_and_spark, 
         ordered = joined.orderBy(column)
         assert_ordered_rows(ordered, [(2,), (3,)])
         assert_ordered_rows(ordered.limit(1), [(2,)])
+        assert ordered.count() == 2
+    for column in (key, [key]):
+        ordered = joined.orderBy(column)
+        assert_rows(ordered, [(2,), (3,)])
         assert ordered.count() == 2
 
 
@@ -1021,23 +1033,64 @@ def test_order_by_after_union(get_engine_session_and_spark, get_func):
         assert_ordered_rows(ordered.limit(1), [(2,)])
 
 
+@pytest.mark.pyspark_session
+@pytest.mark.local
+def test_order_by_after_union_spark_export_from_duckdb(pyspark_session: PySparkSession):
+    from sqlframe.duckdb import functions as DF
+
+    duck_session = DuckDBSession()
+    p = duck_session.createDataFrame([(2,), (1,), (1,)], "id int").distinct()
+    unioned = p.union(p)
+
+    for ordered, expected in (
+        (unioned.orderBy("id"), [(1,), (1,), (2,), (2,)]),
+        (unioned.orderBy("id").orderBy("id"), [(1,), (1,), (2,), (2,)]),
+        (unioned.orderBy("id").orderBy("id").limit(1), [(1,)]),
+        (unioned.orderBy(DF.abs("id")), [(1,), (1,), (2,), (2,)]),
+        (unioned.orderBy(DF.abs("id")).limit(1), [(1,)]),
+        (unioned.orderBy("id").orderBy(DF.abs("id")), [(1,), (1,), (2,), (2,)]),
+        (unioned.orderBy("id").orderBy(DF.col("id").desc()), [(2,), (2,), (1,), (1,)]),
+        (unioned.orderBy("id").orderBy(DF.col("id").desc()).limit(1), [(2,)]),
+    ):
+        duck_sql_before = ordered.sql(dialect="duckdb", optimize=True)
+        for sql in (
+            ordered.sql(),
+            ordered.sql(dialect="spark", optimize=True),
+            ordered.sql(dialect="spark", optimize=False),
+        ):
+            spark_df = pyspark_session.sql(sql)
+            assert spark_df.columns == ["id"]
+            assert [tuple(row) for row in spark_df.collect()] == expected
+        # Non-Spark output and DuckDB execution remain unmutated after Spark rendering
+        assert ordered.sql(dialect="duckdb", optimize=True) == duck_sql_before
+        assert [tuple(row) for row in ordered.collect()] == expected
+        assert [tuple(row) for row in duck_session._collect(duck_sql_before)] == expected
+
+
 def test_order_by_after_filter_of_spark_random_values(get_engine_session_and_spark, get_func):
     session = get_engine_session_and_spark()
     if not isinstance(session, (PySparkSession, SparkSession)):
         pytest.skip("Spark-specific random functions")
-    abs, expr = (get_func(name, session) for name in ("abs", "expr"))
-    source = session.createDataFrame([(i,) for i in range(40)], "id int")
+    abs, expr, lit = (get_func(name, session) for name in ("abs", "expr", "lit"))
+    source = session.createDataFrame([(i,) for i in range(80)], "id int")
+    key = lit(1).alias("x")
 
     for expression, predicate, check in (
-        ("uniform(0, 7)", "r > 2", lambda value: value > 2),
-        ("randstr(3)", "r > 'N'", lambda value: value > "N"),
-        ("shuffle(array(1, 2, 3, 4))[0]", "r > 2", lambda value: value > 2),
+        ("uniform(0, 8)", "r > 4", lambda value: value > 4),
+        ("randstr(4)", "r > 'P'", lambda value: value > "P"),
+        ("shuffle(array(1, 2, 3, 4))[0]", "r < 3", lambda value: value < 3),
     ):
         filtered = source.select("id", expr(expression).alias("r")).where(predicate)
         for ordered in (filtered.orderBy(abs("id")), filtered.orderBy(["id"])):
             for rows in get_results(ordered):
                 assert all(check(value) for _, value in rows)
                 assert [row[0] for row in rows] == sorted(row[0] for row in rows)
+        for ordered in (filtered.orderBy(key), filtered.orderBy([key])):
+            results = get_results(ordered)
+            if isinstance(ordered, BaseDataFrame):
+                results.append([tuple(row) for row in session._collect(ordered.sql())])
+            for rows in results:
+                assert all(check(value) for _, value in rows)
 
 
 def test_order_by_aggregate(get_engine_session_and_spark, get_func, aliased):

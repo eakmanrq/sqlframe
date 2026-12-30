@@ -869,6 +869,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         optimize: bool = False,
         openai_config: t.Optional[t.Union[t.Dict[str, t.Any], OpenAIConfig]] = None,
         quote_identifiers: bool = True,
+        output_dialect: t.Optional[Dialect] = None,
     ) -> t.List[exp.Expr]:
         df = self._resolve_pending_hints()
         select_expressions = df._get_select_expressions()
@@ -885,7 +886,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             if optimize:
                 select_expression = t.cast(
                     exp.Select,
-                    self.session._optimize(select_expression, quote_identifiers=quote_identifiers),
+                    self.session._optimize(
+                        select_expression,
+                        quote_identifiers=quote_identifiers,
+                        output_dialect=output_dialect,
+                    ),
                 )
             elif openai_config:
                 qualify(
@@ -1047,7 +1052,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         dialect = Dialect.get_or_raise(dialect) if dialect else self.session.output_dialect
         results = []
         for expression in self._get_expressions(
-            optimize=optimize, openai_config=openai_config, quote_identifiers=quote_identifiers
+            optimize=optimize,
+            openai_config=openai_config,
+            quote_identifiers=quote_identifiers,
+            output_dialect=dialect,
         ):
             sql = self.session._to_sql(
                 expression,
@@ -1596,7 +1604,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             for i, (col, asc) in enumerate(col_and_ascending)
         ]
         if not order_by_columns:
-            return self.copy()
+            result = self.copy()
+            if resolver.is_changed:
+                result.expression.meta["is_changed"] = True
+            return result
         expression = df.expression.order_by(*order_by_columns)
         expression.args["order"].meta["unsorted"] = Origin(unsorted_df.expression, ())
         expression.args["order"].meta.update(

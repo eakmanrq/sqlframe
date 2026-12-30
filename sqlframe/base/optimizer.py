@@ -88,7 +88,9 @@ def optimize(
     **kwargs: t.Any,
 ) -> exp.Expr:
     """Like SQLGlot's function, but the rows of a new kind of sort stay the same"""
-    has_new_sort = any(order.meta.get("is_changed") for order in expression.find_all(exp.Order))
+    has_new_sort = any(
+        node.meta.get("is_changed") for node in expression.find_all(exp.Order, exp.Query)
+    )
     if not has_new_sort:
         return optimize_func(expression, dialect=dialect, schema=schema, rules=rules, **kwargs)
 

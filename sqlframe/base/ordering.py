@@ -224,9 +224,11 @@ class OrderResolver(t.Generic[DF]):
 
     def _has_changed_order(self) -> bool:
         """Whether the ordering replaces another one, or a step before it has one that isn't plain"""
-        orders = [cte.this.args.get("order") for cte in self.df.expression.ctes]
+        queries = [self.df.expression, *(cte.this for cte in self.df.expression.ctes)]
         return self.replaces_order or any(
-            order and not order.meta.get("is_plain", True) for order in orders
+            query.meta.get("is_changed")
+            or ((order := query.args.get("order")) and not order.meta.get("is_plain", True))
+            for query in queries
         )
 
     def _replace_earlier_columns(self, keys: exp.Expr) -> None:

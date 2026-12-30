@@ -725,6 +725,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         expression: exp.Expr,
         dialect: t.Optional[Dialect] = None,
         quote_identifiers: bool = True,
+        output_dialect: t.Optional[Dialect] = None,
     ) -> exp.Expr:
         dialect = dialect or self.input_dialect
         normalize_identifiers(expression, dialect=dialect)
@@ -736,7 +737,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         return optimize(
             expression,
             dialect=dialect,
-            engine=self._engine_dialect,
+            engine=output_dialect or self._engine_dialect,
             schema=self.catalog._schema,
             infer_schema=True,
             quote_identifiers=quote_identifiers,

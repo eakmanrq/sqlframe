@@ -935,7 +935,12 @@ def test_order_by_repeats_no_function(standalone_session: StandaloneSession, fun
     ]
     if name != "UPPER":
         cases.extend(
-            [(computed.where("value > 0"), F.abs("id")), (computed.where("value > 0"), ["id"])]
+            [
+                (computed.where("value > 0"), F.abs("id")),
+                (computed.where("value > 0"), ["id"]),
+                (computed.where("value > 0"), F.lit(1).alias("x")),
+                (computed.where("value > 0"), [F.lit(1).alias("x")]),
+            ]
         )
 
     for df, column in cases:
@@ -962,7 +967,36 @@ def test_order_by_sorts_spark_unions_by_name(standalone_session: StandaloneSessi
         order_columns = list(query.args["order"].find_all(exp.Column))
         assert order_columns and all(not col.table for col in order_columns)
 
-    # Preserve qualified references when outputs are renamed or joined
+    # Non-Spark explicit dialect preserves qualified references and is not mutated by Spark renders
+    two_sorts = unioned.orderBy("id").orderBy("id")
+    duck_first = two_sorts.sql(dialect="duckdb", optimize=True)
+    pg_first = two_sorts.sql(dialect="postgres", optimize=True)
+    spark_sql = two_sorts.sql(dialect="spark", optimize=True)
+    assert all(
+        not col.table
+        for col in sqlglot.parse_one(spark_sql, read="spark")
+        .assert_is(exp.Select)
+        .args["order"]
+        .find_all(exp.Column)
+    )
+    assert all(
+        col.table
+        for col in sqlglot.parse_one(duck_first, read="duckdb")
+        .assert_is(exp.Select)
+        .args["order"]
+        .find_all(exp.Column)
+    )
+    assert all(
+        col.table
+        for col in sqlglot.parse_one(pg_first, read="postgres")
+        .assert_is(exp.Select)
+        .args["order"]
+        .find_all(exp.Column)
+    )
+    assert two_sorts.sql(dialect="duckdb", optimize=True) == duck_first
+    assert two_sorts.sql(dialect="postgres", optimize=True) == pg_first
+
+    # Preserve qualified references when outputs are renamed, joined, case-colliding, or correlated
     renamed = unioned.select(F.col("id").alias("k")).orderBy(F.abs("k"))
     renamed_query = sqlglot.parse_one(renamed.sql(), read="spark").assert_is(exp.Select)
     assert all(col.table for col in renamed_query.args["order"].find_all(exp.Column))
@@ -975,6 +1009,23 @@ def test_order_by_sorts_spark_unions_by_name(standalone_session: StandaloneSessi
     )
     joined_query = sqlglot.parse_one(joined.sql(), read="spark").assert_is(exp.Select)
     assert all(col.table for col in joined_query.args["order"].find_all(exp.Column))
+
+    colliding = (
+        distinct.union(distinct).select(F.col("id"), F.col("b").alias("ID")).orderBy(F.abs("id"))
+    )
+    colliding_query = sqlglot.parse_one(colliding.sql(), read="spark").assert_is(exp.Select)
+    assert all(col.table for col in colliding_query.args["order"].find_all(exp.Column))
+
+    from sqlframe.base.optimizer import _sort_unions_by_name
+
+    correlated = sqlglot.parse_one(
+        "WITH u AS (SELECT id FROM t UNION ALL SELECT id FROM t) "
+        "SELECT o.id, (SELECT u.id AS id FROM u ORDER BY o.id LIMIT 1) AS x FROM outer_t AS o",
+        read="spark",
+    )
+    _sort_unions_by_name(correlated)
+    inner_order = list(correlated.find_all(exp.Order))[0]
+    assert [col.table for col in inner_order.find_all(exp.Column)] == ["o"]
 
 
 def test_order_by_keeps_the_optimized_sql_of_other_steps(standalone_session: StandaloneSession):
