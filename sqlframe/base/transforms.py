@@ -573,6 +573,21 @@ def has_unknown_columns(expression: exp.Expr) -> bool:
     return False
 
 
+def has_repeated_aliases(expression: exp.Expr) -> bool:
+    """Whether a query gives two of its tables the same alias. SQLGlot can't optimize that."""
+    from sqlglot.optimizer.scope import traverse_scope
+
+    for scope in traverse_scope(expression):
+        aliases = [
+            name
+            for name, table in scope.references
+            if name and (table.alias or not isinstance(table, exp.Table))
+        ]
+        if len(aliases) > len(set(aliases)):
+            return True
+    return False
+
+
 def find_columns_of_outer_ctes(
     expression: exp.Expr, schema: Schema
 ) -> t.Iterator[t.Tuple[exp.Column, bool]]:

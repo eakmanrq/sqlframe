@@ -961,6 +961,48 @@ def test_column_that_only_an_outer_table_with_the_name_of_a_view_has(session, qu
         assert session._conn.execute(sql).fetchall() == [(7,)]
 
 
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT a.y FROM a, t AS a", (8,)),
+        ("SELECT a.x, a.y FROM a, (SELECT 8 AS y) AS a", (7, 8)),
+        ("SELECT a.x FROM a WHERE EXISTS (SELECT 1 FROM t AS a, a WHERE a.y = 8)", (7,)),
+    ],
+)
+def test_tables_with_the_same_alias(session, query, expected, source):
+    session._conn.execute("CREATE TABLE t AS SELECT 8 AS y")
+    if source == "view":
+        session.sql("SELECT 7 AS x").createOrReplaceTempView("a")
+    else:
+        query = f"WITH a AS (SELECT 7 AS x) {query}"
+
+    df = session.sql(query, dialect="duckdb", qualify=False)
+
+    assert df.collect() == [expected]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [expected]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT x, y FROM (SELECT 7 AS x), (SELECT 8 AS y)",
+        "SELECT a.x, a.y FROM (SELECT 7 AS x, 8 AS y) AS a, main.t, d.t",
+    ],
+)
+def test_optimize_tables_without_an_alias(session, query):
+    session._conn.execute("CREATE TABLE t AS SELECT 1 AS k")
+    session._conn.execute("CREATE SCHEMA d")
+    session._conn.execute("CREATE TABLE d.t AS SELECT 1 AS k")
+
+    df = session.sql(query, dialect="duckdb", qualify=False)
+
+    assert df.sql(dialect="duckdb").count("SELECT") < df.sql(optimize=False).count("SELECT")
+    assert session._conn.execute(df.sql(dialect="duckdb")).fetchall() == [(7, 8)]
+
+
 @pytest.mark.parametrize("qualify", [True, False])
 @pytest.mark.parametrize(
     "query, expected",
