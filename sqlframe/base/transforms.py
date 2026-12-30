@@ -6,7 +6,7 @@ import typing as t
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
-from sqlglot.helper import seq_get
+from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 
 
@@ -80,6 +80,65 @@ def mark_stars_next_to_pivots(expression: exp.Expr) -> None:
             return
 
 
+def name_pivots(
+    expression: exp.Expr, views: t.Mapping[str, t.Sequence[str]], qualify: bool
+) -> None:
+    """
+    Name the pivots whose columns a Spark SQL query finds by the name of the pivoted table.
+
+    DuckDB doesn't know this name after the pivot, or takes it for an outer table with the same
+    name. `views` has the columns of the temporary views that the query pivots.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    if not expression.find(exp.Pivot):
+        return
+    tables = list(expression.find_all(exp.Table, exp.Subquery, exp.UDTF))
+    names = {node.alias_or_name for node in (*tables, *expression.find_all(exp.CTE))}
+    for scope in traverse_scope(expression):
+        # A pivot after a join can't get a name: in Spark, it also has the columns of other tables
+        table = getattr(scope.expression.args.get("from_"), "this", None)
+        if not isinstance(table, exp.Table) or table.db or not table.args.get("pivots"):
+            continue
+        pivots, name = table.args["pivots"], table.alias_or_name
+        if pivots[-1].alias or [source for source, _ in scope.references].count(name) > 1:
+            continue
+        if qualify and pivots[-1].unpivot:
+            # SQLGlot gives it the name of the table
+            continue
+        if table.name in scope.cte_sources:
+            cte = scope.cte_sources[table.name]
+            table_columns = cte.outer_columns or cte.expression.named_selects  # type: ignore
+        elif table.name in views:
+            table_columns = views[table.name]
+        else:
+            continue
+        table_columns = table.alias_column_names or table_columns
+        others = [t for t in tables if t.alias_or_name == name and t.name != table.name]
+        if "*" in table_columns and others and (qualify or table.alias):
+            # Only with an alias, which `qualify` adds, the columns can also belong to these tables
+            continue
+        # Only an outer table still has the columns that a PIVOT uses
+        used = [c for pivot in pivots if not pivot.unpivot for c in pivot.find_all(exp.Column)]
+        used_names = {part.name for column in used for part in column.parts}
+        columns = [
+            column
+            for column in scope.columns
+            if len(column.parts) > 1
+            and column.parts[0].name == name
+            and column.parts[1].name not in used_names
+            and (column.parts[1].name in table_columns or "*" in table_columns)
+            # `src.s.z` in an inner query can also be a field of a table there
+            and (len(column.parts) == 2 or column.parent_select is scope.expression)
+        ]
+        if columns:
+            alias = exp.to_identifier(find_new_name(names, name))
+            names.add(alias.name)
+            pivots[-1].set("alias", exp.TableAlias(this=alias))
+            for column in columns:
+                column.parts[0].replace(alias.copy())
+
+
 def alias_pivoted_ctes(expression: exp.Expr) -> None:
     """
     Use the name of the CTE as the alias of a pivoted table.
@@ -91,28 +150,39 @@ def alias_pivoted_ctes(expression: exp.Expr) -> None:
 
     if sqlglot_version() >= (30, 33) or not expression.find(exp.Pivot):
         return
+    tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF, exp.Pivot)
+    names = [table.alias_or_name for table in tables]
     for scope in traverse_scope(expression):
         source_names = [name for name, _ in scope.references]
         for table in scope.tables:
             pivots, alias = table.args.get("pivots"), table.args.get("alias")
-            if not pivots or pivots[0].unpivot or not alias or table.name not in scope.cte_sources:
+            if not pivots or pivots[0].unpivot or not alias:
                 continue
+            if table.db or table.name not in scope.cte_sources:
+                continue
+            is_next_to_star = pivots[0].args.get("next_to_star")
             cte = scope.cte_sources[table.name].expression.find_ancestor(exp.CTE)
-            own_name = cte.args.get("own_name") if cte else None
-            # SQLGlot would find this CTE if SQLFrame hadn't renamed it
-            is_own_name = own_name == alias.name != pivots[-1].alias
-            next_to_star = pivots[0].args.get("next_to_star")
-            if next_to_star and not is_own_name:
+            own_name = cte and cte.args.get("own_name")
+            if is_next_to_star and not (alias.name == own_name != pivots[-1].alias):
                 continue
+            # SQLGlot can mix up tables that have the same name, also if one is in an inner query
+            is_taken = alias.name != table.name and table.name in names
+            needs_subquery = (alias.columns or is_taken) and not is_next_to_star
+            name = table.this
+            if needs_subquery:
+                name = exp.to_identifier(find_new_name(names, name.name), quoted=name.quoted)
             columns = [column for pivot in pivots for column in pivot.find_all(exp.Column)]
             if source_names.count(alias.name) == 1:
-                stars = [star for star in scope.stars if isinstance(star, exp.Column)]
-                columns = scope.columns + stars
+                columns += [star for star in scope.stars if isinstance(star, exp.Column)]
+            if names.count(alias.name) == 1:
+                # Another table can't have this name, also not in an outer query
+                columns += scope.columns
             for column in columns:
                 if len(column.parts) > 1 and column.parts[0].name == alias.name:
-                    column.parts[0].replace(table.this.copy())
-            alias.set("this", table.this.copy())
-            if alias.columns and not next_to_star:
+                    column.parts[0].replace(name.copy())
+            alias.set("this", name.copy())
+            names.append(name.name)
+            if needs_subquery:
                 query = exp.select("*").from_(exp.Table(this=table.this.copy()))
                 table.replace(exp.Subquery(**{**table.args, "this": query}))
 

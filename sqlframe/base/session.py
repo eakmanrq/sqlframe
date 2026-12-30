@@ -35,6 +35,7 @@ from sqlframe.base.table import _BaseTable
 from sqlframe.base.transforms import (
     alias_pivoted_ctes,
     mark_stars_next_to_pivots,
+    name_pivots,
     parse_preserving_bracket_offsets,
     truncates_casts,
     wrap_table_aliases,
@@ -576,6 +577,13 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 # SQLGlot ignores False when it compares expressions, but not 0
                 cast.set("truncates", truncates or 0)
         if self._is_duckdb:
+            if isinstance(dialect, sqlglot.dialects.Hive):
+                pivoted_views = {
+                    table.name: self.temp_views[table.name].expression.named_selects
+                    for table in expression.find_all(exp.Table)
+                    if table.args.get("pivots") and table.name in self.temp_views
+                }
+                name_pivots(expression, pivoted_views, qualify)
             mark_stars_next_to_pivots(expression)
         if qualify:
             if own_names:

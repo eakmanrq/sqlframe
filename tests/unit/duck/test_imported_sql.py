@@ -1,0 +1,644 @@
+"""
+Queries that a DuckDB session reads into a DataFrame and exports again.
+"""
+
+import duckdb
+import pytest
+import sqlglot
+from packaging.version import Version
+from sqlglot import exp, parse_one
+from sqlglot.errors import OptimizeError
+
+from sqlframe.duckdb import DuckDBSession
+
+SQLGLOT_VERSION = Version(sqlglot.__version__)  # type: ignore
+
+
+@pytest.fixture
+def session():
+    return DuckDBSession()
+
+
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT * EXCLUDE (y), 7 AS w FROM b", (3, 7)),
+        ("SELECT 7 AS w, * EXCLUDE (y) FROM b", (7, 3)),
+        ("SELECT * EXCLUDE (s), a.s.z AS w FROM a", (8, 7)),
+        ("SELECT a.s.z AS w, * EXCLUDE (s) FROM a", (7, 8)),
+        ("SELECT b.*, 7 AS w, c.* FROM b CROSS JOIN (SELECT 1 AS n) AS c", (5, 3, 7, 1)),
+        (
+            "SELECT n.*, 7 AS w FROM (SELECT * FROM b AS p PIVOT (SUM(z) FOR y IN (5 AS n))) AS n",
+            (3, 7),
+        ),
+    ],
+)
+def test_columns_next_to_a_star_in_an_unqualified_query(session, query, expected, source):
+    tables = {"a": "SELECT 8 AS x, {'z': 7} AS s", "b": "SELECT 5 AS y, 3 AS z"}
+    if source == "view":
+        for name, table in tables.items():
+            session.sql(table, dialect="duckdb").createOrReplaceTempView(name)
+    else:
+        query = f"WITH a AS ({tables['a']}), b AS ({tables['b']}) {query}"
+
+    df = session.sql(query, dialect="duckdb", qualify=False)
+
+    assert df.collect() == [expected]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [expected]
+    # Later steps still know the columns that have a name
+    assert df.withColumnRenamed("w", "v").select("v").collect() == [(7,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize(
+    "query, expected",
+    [("SELECT *, 7 AS w FROM o", (8, 5, 7)), ("SELECT 7 AS w, o.* FROM o", (7, 8, 5))],
+)
+def test_columns_next_to_the_star_of_an_unknown_table(session, query, expected, qualify):
+    session._conn.execute("CREATE TABLE o AS SELECT 8 AS x, 5 AS y")
+
+    df = session.sql(query, qualify=qualify)
+
+    assert df.collect() == [expected]
+    # Newer versions of SQLGlot can't optimize this
+    for optimize in {False, SQLGLOT_VERSION < Version("30.21")}:
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [expected]
+
+
+ROWS = "SELECT g, x, y FROM (VALUES (1, 7, 9), (2, 9, 7)) AS r(g, x, y)"
+PIVOT = "PIVOT (SUM(x) FOR y IN (7 AS a, 9 AS b))"
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        (f"SELECT src.g, b FROM src {PIVOT} WHERE src.g = 1", [(1, 7)]),
+        (f"SELECT 0 - g AS g, b FROM src {PIVOT} ORDER BY src.g", [(-1, 7), (-2, None)]),
+        (f"SELECT g FROM src {PIVOT} WHERE EXISTS (SELECT 1 FROM o WHERE w = src.g)", [(2,)]),
+        # SQLGlot can't optimize an aggregate over a pivot, unless it is in a CTE of its own
+        (
+            "SELECT src.g, (WITH c AS (SELECT MAX(b) AS b "
+            f"FROM src {PIVOT} WHERE src.g = 1) SELECT b FROM c) AS m FROM src ORDER BY 1",
+            [(1, 7), (2, 7)],
+        ),
+    ],
+)
+def test_columns_next_to_a_pivot_in_spark_sql(session, query, expected, source, qualify):
+    if source == "view":
+        session.sql(ROWS).createOrReplaceTempView("src")
+        session.sql("SELECT 2 AS w").createOrReplaceTempView("o")
+    else:
+        query = f"WITH src AS ({ROWS}), o AS (SELECT 2 AS w) {query}"
+
+    df = session.sql(query, qualify=qualify)
+
+    assert df.collect() == expected
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == expected
+        spark = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert session._conn.execute(spark.sql(dialect="duckdb")).fetchall() == expected
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize("outer", ["src", "src AS src"])
+@pytest.mark.parametrize(
+    "dialect, condition",
+    [
+        # The pivot uses up the column `x`, so only the outer table still has it
+        ("spark", "src.x = 7"),
+        ("duckdb", "src.x = 7"),
+        # DuckDB can't find a pivoted table by its name
+        ("duckdb", "src.g = 1"),
+    ],
+)
+def test_outer_table_with_the_name_of_a_pivoted_table(
+    session, dialect, condition, outer, source, qualify
+):
+    query = (
+        f"SELECT src.g FROM {outer} WHERE EXISTS (WITH c AS (SELECT b FROM src {PIVOT} "
+        f"WHERE b = 7 AND {condition}) SELECT 1 FROM c)"
+    )
+    if source == "view" and qualify and SQLGLOT_VERSION >= Version("30.7"):
+        pytest.skip("SQLGlot takes the name of the outer table for the pivot")
+    if source == "view":
+        session.sql(ROWS).createOrReplaceTempView("src")
+    else:
+        query = f"WITH src AS ({ROWS}) {query}"
+
+    df = session.sql(query, dialect=dialect, qualify=qualify)
+
+    # Older versions of SQLGlot can't optimize the first query. Without that, newer versions of
+    # DuckDB can't run the other ones
+    sql = df.sql(dialect="duckdb", optimize=dialect == "duckdb")
+    assert session._conn.execute(sql).fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("columns", ["g, x, y", "*"])
+def test_outer_table_with_other_columns_than_the_pivoted_table(session, columns):
+    session._conn.execute(f"CREATE TABLE t AS {ROWS}")
+
+    df = session.sql(
+        f"WITH src AS (SELECT {columns} FROM t), o AS (SELECT g AS w FROM t) SELECT src.w FROM o AS src "
+        f"WHERE EXISTS (SELECT 1 FROM src AS src {PIVOT} WHERE b = 7 AND src.w = 2)",
+        qualify=False,
+    )
+
+    assert df.collect() == [(2,)]
+
+
+def test_pivoted_table_with_unknown_columns(session):
+    session._conn.execute(f"CREATE TABLE t AS {ROWS}")
+    query = (
+        "WITH src AS (SELECT * FROM t), o AS (SELECT g + 4 AS g, g AS w FROM t) SELECT src.g "
+        f"FROM o AS src WHERE EXISTS (SELECT 1 FROM src {PIVOT} WHERE b = 7 AND src."
+    )
+
+    assert session.sql(f"{query}g = 1)", qualify=False).collect() == [(5,), (6,)]
+
+    # SQLFrame can't know that this column isn't in `t`. An error is better than the wrong rows
+    with pytest.raises(duckdb.Error):
+        session.sql(f"{query}w = 2)", qualify=False).collect()
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+def test_columns_next_to_an_unpivot_in_spark_sql(session, qualify):
+    if qualify and SQLGLOT_VERSION < Version("30.24"):
+        pytest.skip("SQLGlot can't qualify an UNPIVOT in a subquery")
+    session.sql(ROWS).createOrReplaceTempView("src")
+    unpivot = "src UNPIVOT (v FOR n IN (x, y))"
+
+    query = f"SELECT g, (SELECT MAX(v) FROM {unpivot} WHERE src.g = 1 AND n = 'x') AS m FROM src"
+    assert session.sql(query, qualify=qualify).collect() == [(1, 7), (2, 7)]
+
+    # Like Spark, this doesn't take the column of the outer table
+    query = f"SELECT g FROM src AS src WHERE EXISTS (SELECT 1 FROM {unpivot} WHERE src.x = 7)"
+    with pytest.raises((duckdb.Error, OptimizeError)):
+        session.sql(query, qualify=qualify).collect()
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("dialect", ["spark", "duckdb"])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "alias, value, key, expected",
+    [
+        ("", "x", "y", (None, 7)),
+        ("AS p", "x", "y", (None, 7)),
+        ("AS p(y, x)", "x", "y", (9, None)),
+        ("AS p(k, v)", "v", "k", (9, None)),
+        # The alias can also be the name of the CTE or view
+        ("AS src(y, x)", "x", "y", (9, None)),
+        ("AS src(k, v)", "v", "k", (9, None)),
+    ],
+)
+def test_alias_of_a_pivoted_table(session, alias, value, key, expected, source, dialect, qualify):
+    name = "p" if alias.startswith("AS p") else "src"
+    if source == "view":
+        session.sql("SELECT 7 AS x, 9 AS y").createOrReplaceTempView("src")
+        table = f"SELECT * FROM src {alias}"
+    elif name == "p" and qualify and SQLGLOT_VERSION < Version("30.24"):
+        pytest.skip("SQLGlot can't qualify a pivoted CTE with another name")
+    else:
+        table = f"WITH src AS (SELECT 7 AS x, 9 AS y) SELECT * FROM src {alias}"
+
+    column = value if qualify else f"{name}.{value}"
+    pivot = session.sql(
+        f"{table} PIVOT (SUM({column}) FOR {key} IN (7, 9))", dialect=dialect, qualify=qualify
+    )
+    assert pivot.collect() == [expected]
+    for optimize in (True, False):
+        sql = pivot.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [expected]
+        spark = parse_one(pivot.sql(dialect="spark", optimize=optimize), read="spark")
+        assert session._conn.execute(spark.sql(dialect="duckdb")).fetchall() == [expected]
+        # DuckDB SQL leaves out the table of the value, but Spark SQL has to have that table
+        names = {node.alias_or_name for node in spark.find_all(exp.Table, exp.Subquery)}
+        assert {node.this.table for node in spark.find_all(exp.Sum)} <= {"", *names}
+
+    # SQLGlot can't optimize this in every version
+    unpivot = session.sql(
+        f"{table} UNPIVOT (v FOR n IN ({value}, {key}))", dialect=dialect, qualify=qualify
+    )
+    values = {key: 7, value: 9} if "(" in alias else {"x": 7, "y": 9}
+    assert dict(unpivot.collect()) == values
+    sql = unpivot.sql(dialect="duckdb", optimize=False)
+    assert dict(session._conn.execute(sql).fetchall()) == values
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "table",
+    [
+        "src PIVOT (SUM(x) FOR y IN (9 AS n)) AS p",
+        "src AS src(y, x) PIVOT (SUM(y) FOR x IN (9 AS n)) AS p",
+        "(SELECT * FROM src PIVOT (SUM(x) FOR y IN (9 AS n))) AS p",
+    ],
+)
+def test_pivoted_table_that_is_read_twice(session, table, source, qualify):
+    query = f"SELECT p.n, src.y FROM {table} CROSS JOIN src"
+    if source == "view":
+        session.sql("SELECT 7 AS x, 9 AS y").createOrReplaceTempView("src")
+    else:
+        query = f"WITH src AS (SELECT 7 AS x, 9 AS y) {query}"
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    assert df.collect() == [(7, 9)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(7, 9)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "alias, expected", [("", 2), ("AS p", 2), ("AS p(g, y, x)", 1), ("AS src(g, y, x)", 1)]
+)
+def test_pivoted_table_that_an_inner_query_reads(session, alias, expected, source, qualify):
+    query = (
+        f"SELECT g FROM src {alias} PIVOT (SUM(x) FOR y IN (7 AS n)) "
+        "WHERE n = 9 AND EXISTS (SELECT 1 FROM src WHERE g = 1 AND x = 7)"
+    )
+    if source == "view":
+        session.sql(ROWS).createOrReplaceTempView("src")
+    elif alias.startswith("AS p") and qualify and SQLGLOT_VERSION < Version("30.24"):
+        pytest.skip("SQLGlot can't qualify a pivoted CTE with another name")
+    else:
+        query = f"WITH src AS ({ROWS}) {query}"
+
+    df = session.sql(query, qualify=qualify)
+
+    assert df.collect() == [(expected,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(expected,)]
+
+
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize("alias", ["p", "p(g, y, x)"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT g FROM {table} WHERE EXISTS (SELECT 1 FROM src WHERE g > p.g)",
+        "SELECT src.g FROM src WHERE EXISTS (SELECT 1 FROM {table} WHERE p.g > src.g)",
+    ],
+)
+def test_name_of_a_pivoted_table_in_another_query(session, query, alias, source):
+    query = query.format(table=f"src AS {alias} PIVOT (SUM(x) FOR y IN (7 AS n))")
+    if source == "view":
+        session.sql(ROWS).createOrReplaceTempView("src")
+    else:
+        query = f"WITH src AS ({ROWS}) {query}"
+
+    df = session.sql(query, dialect="duckdb", qualify=False)
+
+    # DuckDB can't find `p` after the pivot. With the name of the other table, it returns no rows
+    with pytest.raises((KeyError, OptimizeError, duckdb.Error)):
+        session._conn.execute(df.sql(dialect="duckdb"))
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT {name}.g, b FROM {table} WHERE {name}.g = 1", (1, 7)),
+        (
+            "SELECT g, b FROM {table} WHERE EXISTS (SELECT 1 FROM src AS i WHERE i.g > {name}.g)",
+            (1, 7),
+        ),
+    ],
+)
+@pytest.mark.parametrize("alias", ["p", "p(g, x, y)", "src(g, x, y)"])
+def test_columns_next_to_a_pivot_with_an_alias(session, alias, query, expected, source, qualify):
+    query = query.format(table=f"src AS {alias} {PIVOT}", name=alias.split("(")[0])
+    if source == "view":
+        session.sql(ROWS).createOrReplaceTempView("src")
+    elif alias.startswith("p") and qualify and SQLGLOT_VERSION < Version("30.24"):
+        pytest.skip("SQLGlot can't qualify a pivoted CTE with another name")
+    else:
+        query = f"WITH src AS ({ROWS}) {query}"
+
+    df = session.sql(query, qualify=qualify)
+
+    assert df.collect() == [expected]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [expected]
+        spark = parse_one(df.sql(dialect="spark", optimize=optimize), read="spark")
+        assert session._conn.execute(spark.sql(dialect="duckdb")).fetchall() == [expected]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize("name", ["src", "p"])
+def test_outer_table_with_the_alias_of_a_pivoted_table(session, name, source, qualify):
+    if source == "view" and qualify and SQLGLOT_VERSION >= Version("30.7"):
+        pytest.skip("SQLGlot takes the name of the outer table for the pivot")
+    # Only the outer table still has the column `x`
+    query = (
+        f"SELECT {name}.g FROM src AS {name} WHERE EXISTS (WITH c AS (SELECT a FROM src "
+        f"AS {name}(g, y, x) {PIVOT} WHERE COALESCE(a, 0) + g = 10 AND {name}.x = 7) SELECT 1 FROM c)"
+    )
+    if source == "view":
+        session.sql(ROWS).createOrReplaceTempView("src")
+    else:
+        query = f"WITH src AS ({ROWS}) {query}"
+
+    df = session.sql(query, dialect="duckdb", qualify=qualify)
+
+    assert session._conn.execute(df.sql(dialect="duckdb")).fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("alias", ["p(y, x)", "src(y, x)"])
+def test_pivoted_table_in_a_database_with_the_name_of_a_cte(session, alias):
+    session._conn.execute("CREATE TABLE src AS SELECT 7 AS x, 9 AS y")
+
+    df = session.sql(
+        "WITH src AS (SELECT 1 AS x, 7 AS y) "
+        f"SELECT n FROM main.src AS {alias} PIVOT (SUM(x) FOR y IN (7 AS n, 9 AS m))",
+        qualify=False,
+    )
+
+    assert df.collect() == [(9,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(9,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT * FROM o CROSS JOIN src AS p PIVOT (SUM(x) FOR y IN (9 AS n))",
+        "SELECT * FROM src AS p PIVOT (SUM(x) FOR y IN (9 AS n)) AS q CROSS JOIN o",
+        "SELECT * REPLACE (1 AS n) FROM src AS p PIVOT (SUM(x) FOR y IN (9 AS n))",
+        "SELECT * FROM src AS p PIVOT (SUM(x) FOR y IN (9 AS n) GROUP BY y)",
+        "SELECT * FROM src AS p PIVOT (SUM(x) FOR y IN (-9, 9))",
+        "SELECT * FROM src AS p PIVOT (SUM(x) FOR (x, y) IN ((7, 9)))",
+    ],
+)
+def test_star_that_sqlglot_cannot_expand(session, query, source, qualify):
+    if SQLGLOT_VERSION >= Version("30.24") or (source == "cte" and qualify):
+        pytest.skip("SQLGlot finds every pivoted CTE, or none")
+    sql = f"WITH src AS (SELECT 7 AS x, 9 AS y, 1 AS z), o AS (SELECT 5 AS w) {query}"
+    if source == "view":
+        session.sql("SELECT 7 AS x, 9 AS y, 1 AS z").createOrReplaceTempView("src")
+        session.sql("SELECT 5 AS w").createOrReplaceTempView("o")
+
+    df = session.sql(sql if source == "cte" else query, dialect="duckdb", qualify=qualify)
+
+    if not qualify:
+        assert df.collect() == session._conn.execute(sql).fetchall()
+    # The alternative to this error would be the wrong columns
+    with pytest.raises((KeyError, OptimizeError, duckdb.Error)):
+        session._conn.execute(df.sql(dialect="duckdb"))
+
+
+def test_star_next_to_a_pivot_with_the_name_of_its_cte(session):
+    df = session.sql(
+        "WITH src AS (SELECT 7 AS x, 9 AS y, 1 AS z), o AS (SELECT 5 AS w) "
+        "SELECT * FROM o CROSS JOIN src PIVOT (SUM(x) FOR y IN (9 AS n)) AS src",
+        qualify=False,
+    )
+
+    assert df.collect() == [(5, 1, 7)]
+    # The alternative to this error would be the wrong columns
+    with pytest.raises((KeyError, duckdb.Error)):
+        session._conn.execute(df.sql(dialect="duckdb"))
+
+
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize("name", ["src", "p"])
+def test_star_of_a_pivot_next_to_another_table(session, name, source):
+    query = (
+        f"SELECT z.* FROM o CROSS JOIN src AS {name}(c, k, v) PIVOT (SUM(v) FOR k IN (7 AS n)) AS z"
+    )
+    if source == "view":
+        session.sql("SELECT 1 AS g, 7 AS x, 9 AS y").createOrReplaceTempView("src")
+        session.sql("SELECT 5 AS w").createOrReplaceTempView("o")
+    else:
+        query = f"WITH src AS (SELECT 1 AS g, 7 AS x, 9 AS y), o AS (SELECT 5 AS w) {query}"
+
+    df = session.sql(query, qualify=False)
+
+    assert df.collect() == [(5, 1, 9)]
+    if source == "cte" and name == "src" and SQLGLOT_VERSION < Version("30.7"):
+        assert session._conn.execute(df.sql(dialect="duckdb")).fetchall() == [(5, 1, 9)]
+        return
+    # SQLGlot expands this star, but doesn't know that the pivot also has the column of `o`
+    with pytest.raises((OptimizeError, duckdb.Error)):
+        session._conn.execute(df.sql(dialect="duckdb"))
+
+
+@pytest.mark.parametrize("source", ["cte", "view"])
+@pytest.mark.parametrize(
+    "name, columns, expected",
+    [("src", "", (None, 7)), ("src", "(y, x)", (9, None)), ("p", "(y, x)", (9, None))],
+)
+def test_star_of_a_pivoted_table(session, name, columns, expected, source):
+    if SQLGLOT_VERSION < Version("30.24") and (name == "p" or source == "view"):
+        pytest.skip("SQLGlot can't find a pivoted CTE with another name")
+    query = f"SELECT {name}.* FROM src AS {name}{columns} PIVOT (SUM(x) FOR y IN (7, 9))"
+    if source == "view":
+        session.sql("SELECT 7 AS x, 9 AS y").createOrReplaceTempView("src")
+    else:
+        query = f"WITH src AS (SELECT 7 AS x, 9 AS y) {query}"
+
+    df = session.sql(query, qualify=False)
+
+    # Only the optimized SQL works: DuckDB can't find this table after the pivot
+    assert session._conn.execute(df.sql(dialect="duckdb")).fetchall() == [expected]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+def test_star_of_an_unknown_table_next_to_a_pivot(session, qualify):
+    session._conn.execute("CREATE TABLE o AS SELECT 5 AS y")
+    session.sql("SELECT 7 AS x, 9 AS z").createOrReplaceTempView("a")
+    query = "SELECT p.n, o.* FROM a AS q PIVOT (SUM(x) FOR z IN (9 AS n)) AS p CROSS JOIN o"
+
+    df = session.sql(query, qualify=qualify)
+
+    assert df.collect() == [(7, 5)]
+    # Newer versions of SQLGlot can't optimize this
+    for optimize in {False, SQLGLOT_VERSION < Version("30.21")}:
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(7, 5)]
+
+
+@pytest.mark.parametrize("value, key", [("x", "y"), ("src.x", "src.y")])
+def test_names_next_to_a_pivot_with_the_name_of_its_view(session, value, key):
+    session.sql("SELECT 7 AS x, 9 AS y, 1 AS z").createOrReplaceTempView("src")
+    session.sql("SELECT 5 AS w").createOrReplaceTempView("o")
+    pivot = f"PIVOT (SUM({value}) FOR {key} IN (9 AS n)) AS src"
+
+    df = session.sql(f"SELECT src.z, src.n FROM o CROSS JOIN src {pivot}", qualify=False)
+
+    assert df.collect() == [(1, 7)]
+    # SQLGlot can't optimize the names in the pivot in every version
+    for optimize in {False, value == "x"}:
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(1, 7)]
+    # DuckDB SQL leaves out the table of the value, but Spark SQL has to have that table
+    spark = parse_one(df.sql(dialect="spark", optimize=False), read="spark")
+    assert {node.this.table for node in spark.find_all(exp.Sum)} <= {
+        "",
+        *(table.name for table in spark.find_all(exp.Table)),
+    }
+
+
+@pytest.mark.parametrize("dialect", ["spark", "duckdb"])
+@pytest.mark.parametrize("alias", ["src", "src(g, x, y)"])
+def test_outer_table_with_the_name_of_a_pivoted_view(session, alias, dialect):
+    session.sql(ROWS).createOrReplaceTempView("src")
+
+    df = session.sql(
+        f"SELECT src.g FROM src AS {alias} WHERE EXISTS "
+        "(SELECT 1 FROM src PIVOT (SUM(x) FOR y IN (7 AS n)) WHERE n = 9 AND src.x = 7)",
+        dialect=dialect,
+        qualify=False,
+    )
+
+    assert df.collect() == [(1,)]
+    # SQLGlot can't optimize this
+    sql = df.sql(dialect="duckdb", optimize=False)
+    assert session._conn.execute(sql).fetchall() == [(1,)]
+
+
+def test_star_of_a_pivoted_view_in_an_unqualified_query(session):
+    session.sql("SELECT 7 AS x, 1 AS z").createOrReplaceTempView("a")
+
+    df = session.sql("SELECT a.* FROM a PIVOT (SUM(x) FOR z IN (1 AS n))", qualify=False)
+
+    # Spark and DuckDB don't agree on the columns of this star
+    with pytest.raises(duckdb.BinderException):
+        df.collect()
+    with pytest.raises(OptimizeError):
+        df.sql()
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize(
+    "dialect, struct", [("spark", "STRUCT(7 AS z, 7 AS a)"), ("duckdb", "{'z': 7, 'a': 7}")]
+)
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT a.s.z AS y FROM a",
+        "SELECT a.s.z AS y FROM a AS a",
+        "SELECT b.s.z AS y FROM a AS b",
+        "SELECT s.z AS y FROM a",
+        "SELECT a.s.a AS y FROM a",
+        "SELECT a.s.z AS y FROM a WHERE a.s.z = 7 ORDER BY a.s.z",
+        "SELECT (SELECT MAX(b.x) FROM b WHERE b.x = a.s.z) AS y FROM a",
+        "SELECT a.s.z AS y FROM a CROSS JOIN b WHERE b.x = a.s.z",
+    ],
+)
+def test_field_of_a_structure_in_a_cte(session, query, dialect, struct, qualify):
+    ctes = f"WITH a AS (SELECT {struct} AS s), b AS (SELECT 7 AS x)"
+
+    df = session.sql(f"{ctes} {query}", dialect=dialect, qualify=qualify)
+
+    assert df.collect() == [(7,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(7,)]
+
+
+@pytest.mark.parametrize(
+    "source, columns, query",
+    [
+        # A field of the column `a`
+        ("view", "{'x': 7, 'a': {'x': 1}} AS a", "SELECT a.x AS y FROM a"),
+        ("view", "1 AS z", "SELECT (SELECT MAX(a.z) FROM o) AS y FROM a"),
+        ("cte", "1 AS z", "SELECT (SELECT MAX(a.z) FROM o) AS y FROM a"),
+        # A column of a table in the database `a`
+        ("view", "{'s': 1} AS t", "SELECT a.t.s AS y FROM a.t CROSS JOIN a"),
+        ("cte", "{'s': 1} AS t", "SELECT a.t.s AS y FROM a.t CROSS JOIN a"),
+        # A column of the CTE or view
+        ("view", "{'x': 7, 'a': {'x': 1}} AS a", "SELECT a.a.x AS y FROM a"),
+        ("view", "{'r': {'x': 7}} AS t", "SELECT a.t.r.x AS y FROM a WHERE a.t.r.x = 7"),
+        ("view", "7 AS c", "SELECT a.c AS y FROM a CROSS JOIN o"),
+        ("cte", "7 AS c", "SELECT a.c AS y FROM a CROSS JOIN o"),
+    ],
+)
+def test_names_of_an_unqualified_query(session, source, columns, query):
+    session._conn.execute("CREATE TABLE o AS SELECT {'z': 7, 'c': 1} AS a")
+    session.table("o")  # SQLGlot has to know its columns
+    session._conn.execute("CREATE SCHEMA a")
+    session._conn.execute("CREATE TABLE a.t AS SELECT 7 AS s")
+    if source == "view":
+        session.sql(f"SELECT {columns}", dialect="duckdb").createOrReplaceTempView("a")
+    else:
+        query = f"WITH a AS (SELECT {columns}) {query}"
+
+    df = session.sql(query, dialect="duckdb", qualify=False)
+
+    assert df.collect() == [(7,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(7,)]
+
+
+def test_outer_table_in_a_database_with_the_name_of_a_view(session):
+    session._conn.execute("CREATE SCHEMA a")
+    session._conn.execute("CREATE TABLE a.t AS SELECT 7 AS s")
+    session.sql("SELECT 1 AS t").createOrReplaceTempView("a")
+    query = "SELECT s FROM a.t WHERE EXISTS (SELECT 1 FROM a WHERE a.t.s = 7)"
+
+    # SQLGlot can't optimize this
+    assert session.sql(query, qualify=False).collect() == [(7,)]
+
+
+@pytest.mark.parametrize("qualify", [True, False])
+@pytest.mark.parametrize("dialect", ["spark", "duckdb"])
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT a.x AS y FROM {subquery} CROSS JOIN a", (1,)),
+        ("SELECT a.x AS y, n.x AS z FROM a CROSS JOIN {subquery}", (1, 2)),
+        ("SELECT a.x AS y, (SELECT MAX(n.x) FROM {subquery}) AS z FROM a", (1, 2)),
+        (
+            "WITH a AS (SELECT 3 AS x) SELECT a.x AS y, n.x AS z FROM a CROSS JOIN {subquery}",
+            (3, 2),
+        ),
+        ("WITH b AS (SELECT n.x FROM {subquery}) SELECT a.x AS y, b.x AS z FROM a, b", (1, 2)),
+        (
+            "SELECT n.x AS y, m.x AS z FROM {subquery} "
+            "CROSS JOIN (WITH a AS (SELECT 3 AS x) SELECT a.x FROM a) AS m",
+            (2, 3),
+        ),
+    ],
+)
+def test_subquery_with_a_cte_of_the_same_name(session, query, expected, dialect, qualify):
+    session.sql("SELECT 1 AS x").createOrReplaceTempView("a")
+    query = query.format(subquery="(WITH a AS (SELECT 2 AS x) SELECT a.x FROM a) AS n")
+
+    df = session.sql(query, dialect=dialect, qualify=qualify)
+
+    assert df.collect() == [expected]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [expected]
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "mysql", "snowflake"])
+def test_name_of_a_cte_after_a_nested_query(session, dialect):
+    query = (
+        "WITH Src AS (SELECT 1 AS x) "
+        "SELECT n.x FROM (WITH dep AS (SELECT src.x FROM src) SELECT dep.x FROM dep) AS n"
+    )
+
+    df = session.sql(query, dialect=dialect, qualify=False)
+
+    assert df.select("src.x").collect() == [(1,)]
