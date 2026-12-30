@@ -757,9 +757,24 @@ DIFFERENT = {
         "treat line breaks in another way",
         [1, 4, 9],
     ),
+    "split case-insensitively": (
+        lambda t: F.size(F.split(F.lit("É,é"), "(?i)é")) == 3,
+        "uppercase and lowercase",
+        [1, 4, 9],
+    ),
+    "split at a word": (
+        lambda t: F.size(F.split(F.lit("éa"), r"\ba")) == 2,
+        "the edge of a word",
+        [1, 4, 9],
+    ),
     "regexp_extract_all": (
         lambda t: F.size(F.regexp_extract_all(F.lit("a\rb"), F.lit(".+"), 0)) == 1,
         "treat line breaks in another way",
+        [1, 4, 9],
+    ),
+    "regexp_extract_all at a word": (
+        lambda t: F.size(F.regexp_extract_all(F.lit("éa"), F.lit(r"\ba"), 0)) == 1,
+        "the edge of a word",
         [1, 4, 9],
     ),
     "less than": (lambda t: t["b"] < F.array(F.lit(701), F.lit(5)), "another order", [1]),
@@ -865,6 +880,8 @@ SAFE = {
     "arrays_zip": lambda t: F.size(F.arrays_zip(t["b"], F.array(F.lit(1)))) == 2,
     "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
     "split by a pattern": lambda t: F.size(F.split(F.lit("a, b;c"), r"\s*,\s*|;")) == 3,
+    "split by escaped backslash and b": lambda t: F.size(F.split(F.lit(r"a\bb"), r"\\b")) == 2,
+    "split by class with flag text": lambda t: F.size(F.split(F.lit("a?b"), "[(?i)]")) == 2,
     "limit of split below 0": lambda t: F.split(F.lit("a,b,c"), ",", -1)[1] == "b",
     "element before the limit of split": lambda t: F.split(F.lit("a,b,c"), ",", 3)[1] == "b",
     "cast of a whole number": lambda t: t["a"][0].cast("bigint").cast("string") == "30",
