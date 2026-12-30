@@ -14,6 +14,7 @@ from uuid import uuid4
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name
 
+from sqlframe.base.normalize import get_cte_names_from_from_clause
 from sqlframe.base.util import get_names
 
 if t.TYPE_CHECKING:
@@ -90,8 +91,71 @@ def add_hidden_columns(
             for name, column in columns.items():
                 query.append("expressions", exp.alias_(column, name))
             query.meta["repeats_columns"] = True
+            if query.args.get("distinct"):
+                ctes.extend(_replace_distinct(cte, len(columns), with_expression))
         ctes.append(cte)
     with_expression.set("expressions", ctes)
+
+
+def _replace_distinct(
+    cte: exp.CTE, hidden_count: int, with_expression: exp.With
+) -> t.List[exp.CTE]:
+    """
+    Replace the DISTINCT of a CTE, so that it ignores the last columns, which are hidden.
+
+    Rows that only differ in these columns become one row. Like in Spark, it has all of its hidden values
+    from the same one of them. For this, the CTE reads two new ones, which this returns: the rows, and the
+    rows with a number.
+    """
+    query = t.cast(exp.Select, cte.this.unnest())
+    names = [get_output_name(select) for select in query.selects]
+    number = find_new_name({name.name.lower() for name in names}, "__row_number__")
+    cte_names = {cte.alias_or_name for cte in with_expression.expressions}
+    rows_name, numbers_name = (
+        find_new_name(cte_names, f"{cte.alias_or_name}_{suffix}") for suffix in ("rows", "numbers")
+    )
+    rows, numbers = (
+        [exp.column(name, table=table) for name in names] for table in (rows_name, numbers_name)
+    )
+    visible_rows = rows[:-hidden_count]
+    window = exp.Window(
+        this=exp.RowNumber(),
+        partition_by=visible_rows,
+        # This doesn't choose a row, but Spark and Snowflake need an order
+        order=exp.Order(expressions=[column.copy() for column in visible_rows]),
+    )
+    numbers_query = exp.select(*rows, exp.alias_(window, number)).from_(exp.table_(rows_name))
+    numbers_query.meta["repeats_columns"] = True
+    result = exp.select(*numbers).from_(exp.table_(numbers_name))
+    result = result.where(exp.column(number, table=numbers_name).eq(1))
+
+    query.set("distinct", None)
+    is_limited = _is_limited(query)
+    tables = get_cte_names_from_from_clause(query)
+    for key in ("order", "limit", "offset"):
+        modifier = query.args.get(key)
+        query.set(key, None)
+        # The limit is for the rows of the result. Without one, their order doesn't matter here.
+        if modifier and is_limited:
+            for column in modifier.find_all(exp.Column):
+                table, *fields = column.parts
+                if fields and table.name in tables:
+                    table.replace(exp.to_identifier(numbers_name))
+            result.set(key, modifier)
+
+    # `query` still computes the columns, so it keeps its ID
+    set_new_id(numbers_query)
+    set_new_id(result)
+    cte.set("this", result)
+    ids = {key: cte.args[key] for key in ("branch_id", "sequence_id") if key in cte.args}
+    return [
+        exp.CTE(this=select, alias=exp.TableAlias(this=exp.to_identifier(name)), **ids)
+        for name, select in ((rows_name, query), (numbers_name, numbers_query))
+    ]
+
+
+def _is_limited(query: exp.Query) -> bool:
+    return bool(query.args.get("limit") or query.args.get("offset"))
 
 
 class Output(t.NamedTuple):
@@ -245,8 +309,30 @@ class Query:
             isinstance(self.expression, exp.SetOperation)
             or self.is_grouped()
             or self.select.is_star
-            or bool(self.select.args.get("distinct"))
+            or (self.select.args.get("distinct") and not self._can_replace_distinct())
         )
+
+    def _can_replace_distinct(self) -> bool:
+        """Whether another query can read every column of this one, and the ones of its ORDER BY, by the name"""
+        order = self.select.args.get("order") if _is_limited(self.select) else None
+        return (
+            not self.select.args["distinct"].args.get("on")
+            # Every column needs a name, and only one can have it
+            and "" not in self._outputs
+            and all(self._outputs.values())
+            and (
+                not order
+                or order.meta.get("is_resolved", False)
+                or all(self._is_output(column) for column in order.find_all(exp.Column))
+            )
+        )
+
+    def _is_output(self, column: exp.Column) -> bool:
+        """Whether a name in the user's ORDER BY means the column that this query returns with it"""
+        output = self._outputs.get(column.name)
+        is_key = not column.table and isinstance(column.parent, exp.Ordered)
+        # In an expression, some engines look for the name in the source first
+        return output is not None and (is_key or output.id == self.get_input_id(column))
 
     def is_grouped(self) -> bool:
         """Whether a row stands for a group of rows"""
