@@ -45,6 +45,7 @@ if t.TYPE_CHECKING:
     from sqlframe.base.session import _BaseSession
 
 ARRAY = exp.DataType.Type.ARRAY
+JSONS = (exp.DataType.Type.JSON, exp.DataType.Type.JSONB)
 UNKNOWN = exp.DataType.Type.UNKNOWN
 
 WAY_OUT = (
@@ -125,7 +126,7 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
             self._session._is_postgres
             and isinstance(inner, exp.Bracket)
             and inner.this.is_type(ARRAY)
-            and not inner.is_type(ARRAY)
+            and not inner.is_type(ARRAY, *JSONS)
         ):
             # Postgres reports `text[][]` as `text[]`, and `v[1][2]` is always one position in `v`.
             self._set_type(expression, inner.type.copy() if inner.type else None)
@@ -386,14 +387,68 @@ def _has_wrong_position(lookup: exp.Bracket, typed: exp.Bracket, session: _BaseS
 def _count_from_one(lookup: exp.Bracket, session: _BaseSession) -> None:
     """Write a position for the engine, so that SQLGlot doesn't have to."""
     offset = session.execution_dialect.INDEX_OFFSET
-    position: exp.Expr = exp.Add(
-        this=exp.paren(lookup.expressions[0].unnest(), copy=False),
-        expression=exp.Literal.number(offset - (lookup.args.get("offset") or 0)),
+    index, number = lookup.expressions[0].unnest(), offset - (lookup.args.get("offset") or 0)
+    position: exp.Expr = (
+        exp.Literal.number(index.to_py() + number)
+        if index.is_int
+        else exp.Add(this=exp.paren(index, copy=False), expression=exp.Literal.number(number))
     )
     if session._is_duckdb:
         position = exp.Anonymous(this="GREATEST", expressions=[position, exp.Literal.number(0)])
     lookup.set("expressions", [position])
     lookup.set("offset", offset)
+
+
+def _get_chain(lookup: exp.Bracket) -> t.List[exp.Bracket]:
+    """Get the lookups in `x[1][2]`, starting with `x[1]`."""
+    chain = [lookup]
+    while isinstance(chain[0].this.unnest(), exp.Bracket):
+        chain.insert(0, chain[0].this.unnest())
+    return chain
+
+
+def _is_in_json_of_array(chain: t.List[exp.Bracket]) -> bool:
+    """Whether these lookups can read a part of the JSON in an array."""
+    dtype = chain[0].this.type
+    if len(chain) < 2 or not dtype or not dtype.is_type(ARRAY) or not _has_number(chain[0]):
+        return False
+    while dtype.is_type(ARRAY) and dtype.expressions:
+        dtype = dtype.expressions[0]
+    return dtype.is_type(*JSONS) and not any(
+        is_one_based_lookup(lookup) or isinstance(lookup.expressions[0], exp.Slice)
+        for lookup in chain
+    )
+
+
+def _look_up_json_in_array(
+    chain: t.List[exp.Bracket], typed: t.List[exp.Bracket], session: _BaseSession
+) -> None:
+    """
+    Write lookups such as `js[0][1]` for Postgres.
+
+    In an array of JSON that's `(js[1])[1]`, and `js[1][2]` in one with two dimensions. Postgres has
+    the same type for both, but only the right one isn't NULL.
+    """
+    is_json = typed[-1].is_type(exp.DataType.Type.JSON)
+    # Only JSON has keys.
+    keys = (number for number, lookup in enumerate(typed) if not _has_number(lookup))
+    results: t.List[exp.Expr] = []
+    for dimensions in range(next(keys, len(typed)), 0, -1):
+        result = chain[-1].copy()
+        for number, lookup in enumerate(_get_chain(result)):
+            if number < dimensions:
+                _count_from_one(lookup, session)
+            else:
+                lookup.set("offset", 1)  # JSON counts from 0, so this keeps the number.
+            if number == dimensions:
+                # Only JSONB has positions.
+                part = exp.cast(lookup.this.unnest(), "jsonb") if is_json else lookup.this.unnest()
+                lookup.set("this", exp.paren(part, copy=False))
+            elif number:
+                lookup.set("this", lookup.this.unnest())
+        is_cast = is_json and dimensions < len(chain)
+        results.append(exp.cast(result, "json") if is_cast else result)
+    chain[-1].replace(exp.func("COALESCE", *results) if len(results) > 1 else exp.paren(results[0]))
 
 
 def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
@@ -432,24 +487,33 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         for typed_lookup, lookup in typed_nodes
         if isinstance(lookup, exp.Bracket)
     ]
-    conditions, values = (
-        list(zip(*map(get_parts, (statement, prepared, typed))))
-        for get_parts in (_get_conditions, _get_values)
-    )
+    typed_parts = [get_parts(typed) for get_parts in (_get_conditions, _get_values)]
     _annotate(typed, session)
 
     problems = [_set_type(lookup, typed_lookup, session) for lookup, typed_lookup in typed_lookups]
     if session._is_duckdb:
-        for *_, part in (*conditions, *values):
+        for part in (*typed_parts[0], *typed_parts[1]):
             mark_positions_of_lambdas(part)
-    for lookup, typed_lookup in typed_lookups:
-        if _has_wrong_position(lookup, typed_lookup, session):
+    chains: t.List[t.Tuple[t.List[exp.Bracket], t.List[exp.Bracket]]] = []
+    for lookup, typed_lookup in typed_lookups:  # `x[1][2]` comes before `x[1]`.
+        if any(lookup is other for chain, _ in chains for other in chain):
+            continue
+        typed_chain = _get_chain(typed_lookup)
+        if session._is_postgres and _is_in_json_of_array(typed_chain):
+            chains.append((_get_chain(lookup), typed_chain))
+        elif _has_wrong_position(lookup, typed_lookup, session):
             if is_new or _depends_on_type(lookup, engine):
                 _count_from_one(lookup, session)
             else:
                 typed_lookup.meta[DIFFERENCE] = (
                     "positions start at 1 there, and SQLFrame only converts plain numbers"
                 )
+    for chain, typed_chain in reversed(chains):
+        _look_up_json_in_array(chain, typed_chain, session)
+    conditions, values = (
+        list(zip(get_parts(statement), get_parts(prepared), parts))
+        for get_parts, parts in zip((_get_conditions, _get_values), typed_parts)
+    )
 
     def is_changed(part: t.Tuple[exp.Expr, exp.Expr, exp.Expr]) -> bool:
         return to_sql(part[0]) != to_sql(part[1])

@@ -50,7 +50,8 @@ def create_table(session, name, ids):
         f"SELECT {id} AS id, 0 AS x, ARRAY{nested(id, 1)} AS v1, ARRAY{nested(id, 2)} AS v2, "
         f"ARRAY{nested(id, 3)} AS v3, '{as_json(nested(id, 2))}'::JSONB AS j, "
         f"ARRAY{[as_json(value) for value in nested(id, 2)]}::JSONB[] AS js, "
-        f"ARRAY{nested(id, 2)}::JSONB[] AS js2"
+        f"ARRAY{nested(id, 2)}::JSONB[] AS js2, "
+        f"ARRAY{[[as_json(value) for value in row] for row in nested(id, 3)]}::JSONB[] AS js3"
         for id in ids
     )
     session._execute(f"CREATE TABLE {name} AS {rows}")
@@ -63,6 +64,10 @@ def tables(postgres_session: PostgresSession):
     return postgres_session.table("target"), postgres_session.table("source")
 
 
+def place_in_json(t):
+    return t["js2"][0][1].cast("int") - t["id"] * 100  # Always 1.
+
+
 # (the element, the same in Postgres, where it is)
 LOOKUPS = {
     "one dimension": (lambda t: t["v1"][1], "v1[2]", "1"),
@@ -72,7 +77,19 @@ LOOKUPS = {
     "three dimensions, second row": (lambda t: t["v3"][1][0][1], "v3[2][1][2]", "101"),
     "json": (lambda t: t["j"][0][1], "j[0][1]", "01"),
     "json in array": (lambda t: t["js"][0].cast("jsonb")[1], "(js[1]::JSONB)[1]", "01"),
+    "json in array without a cast": (lambda t: t["js"][0][1], "(js[1])[1]", "01"),
     "json in two dimensions": (lambda t: t["js2"][0][1], "js2[1][2]", "01"),
+    "json in json in two dimensions": (lambda t: t["js3"][1][0][1], "(js3[2][1])[1]", "101"),
+    "json without a binary type": (
+        lambda t: t["js"].cast("array<json>")[0][1].cast("string"),
+        "(js[1])[1]",
+        "01",
+    ),
+    "json in array at a place from json": (
+        lambda t: t["js"][place_in_json(t) - 1][place_in_json(t)],
+        "(js[1])[1]",
+        "01",
+    ),
 }
 
 
@@ -114,12 +131,15 @@ WORDS = """SELECT id, 0 AS x, ARRAY[first, second] AS a, JSONB_BUILD_ARRAY(first
 FROM (VALUES (1, 'one', 'two'), (2, 'two', 'one'), (3, 'three', 'four')) AS v(id, first, second)"""
 # Postgres computes some lists from these differently than Spark. It only knows the dimensions of `v`
 # if the table is created with them.
-LISTS_TYPES = "id INT, x INT, a INT[], b INT[], v INT[][], n INT, j JSONB"
-LISTS = """SELECT * FROM (VALUES
-    (1, 0, ARRAY[30, 10, 20], ARRAY[1, 2], ARRAY[[10, 20], [30, 40]], 1, '["one"]'::JSONB),
-    (4, 0, NULL, ARRAY[5, 6], ARRAY[[1, 2], [3, 4]], NULL, NULL),
-    (9, 0, ARRAY[700, 800, 900], ARRAY[701, NULL], ARRAY[[70, 80], [90, 11]], NULL, NULL)
-) AS v(id, x, a, b, v, n, j)"""
+LISTS_TYPES = (
+    "id INT, x INT, a INT[], b INT[], v INT[][], n INT, j JSONB, f FLOAT8[], s TEXT[], words TEXT"
+)
+LISTS = """VALUES
+    (1, 0, ARRAY[30, 10, 20], ARRAY[1, 2], ARRAY[[10, 20], [30, 40]], 1, '["one"]'::JSONB,
+        ARRAY[3.5, 9], ARRAY['a'], 'x,y'),
+    (4, 0, NULL, ARRAY[5, 6], ARRAY[[1, 2], [3, 4]], NULL, NULL, ARRAY[2.7, 9], ARRAY['ab'], 'x,y,'),
+    (9, 0, ARRAY[700, 800, 900], ARRAY[701, NULL], ARRAY[[70, 80], [90, 11]], NULL, NULL,
+        ARRAY[3, 9], ARRAY['b'], 'x')"""
 
 
 @pytest.fixture
@@ -365,6 +385,52 @@ DIFFERENT = {
         "all elements",
         [1],
     ),
+    # Spark returns another element after a comma at the end, so it doesn't select 4 in these two.
+    "split after a comma": (
+        lambda t: F.size(F.split(t["words"], "(?<=,)")) == 2,
+        "an empty text",
+        [1, 4],
+    ),
+    "split between words": (
+        lambda t: F.size(F.split(t["words"], r"\B")) == 1,
+        "an empty text",
+        [1, 4, 9],
+    ),
+    # Spark selects 1 and 4.
+    "split at a word": (
+        lambda t: F.size(F.split(t["words"], r"\by")) == 2,
+        "the edge of a word",
+        [],
+    ),
+    # Spark cuts the fractions off and selects 1 and 9.
+    "cast": (lambda t: F.element_at(t["f"], 1).cast("int") == 3, "rounds a fraction", [4, 9]),
+    "cast to text": (
+        lambda t: F.element_at(t["f"], 1).cast("string") != "3.0",
+        "as text",
+        [1, 4, 9],
+    ),
+    "substring": (
+        lambda t: F.substring(F.element_at(t["s"], 1), 0, 2) == "a",
+        "a start below 1",
+        [1, 4],
+    ),
+    "substring from the end": (
+        lambda t: F.substring(F.element_at(t["s"], 1), -1, 1) == "",
+        "a start below 1",
+        [1, 4, 9],
+    ),
+    "left": (
+        lambda t: F.left(F.element_at(t["s"], 1), t["id"] - 5) == "a",
+        "below 0",
+        [4],
+    ),
+    "division of decimals": (
+        lambda t: t["id"].cast("decimal(10,2)") / 3 == 3,
+        "the last digits",
+        [9],
+    ),
+    # `n` is NULL in 4 and 9, so Spark selects all three.
+    "row": (lambda t: ~F.expr("(id > 0, n) = (true, 5)"), "is NULL", [1]),
 }
 
 
@@ -392,6 +458,29 @@ RISKY = {
         [1, 9],
     ),
     "row of array": (lambda t: t["v"][0].isNull(), "two dimensions", [1, 4, 9]),
+    # Spark cuts the fractions off and selects 1 and 9.
+    "cast": (
+        lambda t: t["f"][0].cast("int") == 3,
+        "AS INT)` can have another result on Postgres than in Spark: a cast to a whole number rounds",
+        [4, 9],
+    ),
+    "cast, negated": (lambda t: ~(t["f"][0].cast("bigint") == 4), "rounds a fraction", [4, 9]),
+    "cast in subquery": (
+        lambda t: F.expr("id IN (SELECT id FROM lists WHERE int(f[0]) = 3)"),
+        "rounds a fraction",
+        [4, 9],
+    ),
+    # Spark only selects 1, because the first two characters of 'ab' are 'ab'.
+    "substring": (
+        lambda t: F.substring(t["s"][0], 0, 2) == "a",
+        ", 0, 2)` can have another result on Postgres than in Spark: `substring` takes a start below",
+        [1, 4],
+    ),
+    "substring in when": (
+        lambda t: F.when(F.substring(t["s"][0], 0, 2) == "a", 1).otherwise(0) == 1,
+        "a start below 1",
+        [1, 4],
+    ),
 }
 
 
@@ -425,12 +514,92 @@ SAFE = {
     "not NULL": lambda t: t["v"].isNotNull() & t["a"][1].isNotNull(),
     "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
     "limit of split below 0": lambda t: F.array_contains(F.split(F.lit("a,b,c"), ",", -1), "b"),
+    "split before a comma": lambda t: F.size(F.split(t["words"], "(?=,)")) == 2,
+    "cast of a whole number": lambda t: t["a"][0].cast("bigint").cast("string") == "30",
+    "cast after floor": lambda t: F.floor(t["f"][0]).cast("int") == 3,
+    "cast of json": lambda t: F.length(t["j"][0].cast("string")).cast("int") == 5,
+    "substring": lambda t: F.substring(t["s"][0], 1, 2) == "a",
+    "division by a constant": lambda t: t["a"][0] / 2 == 15,
+    # Postgres raises an error if `n` is 0.
+    "division": lambda t: t["a"][0] / t["n"] == 30,
+    "division by nullif": lambda t: t["a"][0] / F.nullif(t["n"], F.lit(0)) == 30,
+    "row": lambda t: F.expr("(id, n) = (1, 1)"),
 }
 
 
 @pytest.mark.parametrize("condition", SAFE.values(), ids=SAFE)
 def test_condition_that_selects_the_same_rows_as_spark(session, condition):
     check(session, "lists", lambda t: changed_lookups(t) & condition(t), [1])
+
+
+def test_division_by_zero_still_raises_an_error(session):
+    before = stored(session, "lists", "*")
+    condition = lambda t: changed_lookups(t) & (t["a"][0] / t["x"] > 25)
+    for statement in get_statements(session, "lists", condition):
+        session._execute("SAVEPOINT before")
+        with pytest.raises(psycopg2.errors.DivisionByZero):
+            statement.execute()
+        session._execute("ROLLBACK TO before")
+        assert stored(session, "lists", "*") == before
+
+
+# These values decide nothing about the rows, and SQLFrame stored them before too.
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (lambda t: (t["f"][0] * 2).cast("int") + F.length(t["j"][0].cast("string")), 12),
+        (lambda t: F.length(F.substring(t["s"][0], 0, 3)) + F.length(t["j"][0].cast("string")), 6),
+    ],
+    ids=["cast", "substring"],
+)
+def test_scalar_value_still_runs(session, value, expected):
+    lists = session.table("lists")
+    lists.update({"x": value(lists)}, where=lists["n"].cast("double").cast("int") == 1).execute()
+    assert stored(session, "lists") == [(1, expected), (4, 0), (9, 0)]
+
+    session._execute("CREATE TABLE copy AS SELECT id, 0 AS x FROM lists")
+    copy, clause = session.table("copy"), WhenMatched(lists["id"] == 1).update({"x": value(lists)})
+    copy.merge(lists, copy["id"] == lists["id"], [clause]).execute()
+    assert stored(session, "copy") == [(1, expected), (4, 0), (9, 0)]
+
+
+# In Spark, `js[1][0]` is NULL in row 1 and 5 in row 2. Row 9 is like row 1, but `a[0]` isn't 30.
+ONE_DIMENSION = ("ARRAY['[1]', '[]']", "ARRAY['[1]', '[5]']")
+TWO_DIMENSIONS = ("ARRAY[['1', '2'], [NULL, '3']]", "ARRAY[['1', '2'], ['5', '3']]")
+
+
+@pytest.mark.parametrize(
+    "condition, ids",
+    [
+        (lambda js: js[1][0].isNull(), [1]),
+        (lambda js: F.coalesce(js[1][0].cast("int"), F.lit(0)) == 0, [1]),
+        (lambda js: ~js[1][0].eqNullSafe("5"), [1]),
+        (lambda js: js[1][0] == "5", [2]),
+        (lambda js: F.element_at(js, 2)[0].isNull(), [1]),
+    ],
+    ids=["is null", "coalesce", "negated", "equal", "element_at"],
+)
+@pytest.mark.parametrize("values", [ONE_DIMENSION, TWO_DIMENSIONS], ids=["one", "two"])
+# Postgres takes both of these for arrays with any number of dimensions.
+@pytest.mark.parametrize("js_type", ["JSONB[]", "JSONB[][]"])
+def test_json_in_array(session, js_type, values, condition, ids):
+    null, five = values
+    session._execute(
+        f"CREATE TABLE jsons (id INT, x INT, a INT[], js {js_type}); INSERT INTO jsons VALUES "
+        f"(1, 0, '{{30}}', {null}::JSONB[]), (2, 0, '{{30}}', {five}::JSONB[]), "
+        f"(9, 0, '{{7}}', {null}::JSONB[])"
+    )
+    check(session, "jsons", lambda t: (t["a"][0] == 30) & condition(t["js"]), ids)
+
+
+def test_key_of_json_in_array(session):
+    session._execute(
+        "CREATE TABLE jsons AS SELECT id, 0 AS x, a, ARRAY['{}', j]::JSONB[] AS js FROM (VALUES "
+        "(1, '{30}'::INT[], '{\"k\": [5, 6]}'), (2, '{30}', '{\"k\": [6, 5]}'), (3, '{7}', '{}')"
+        ") AS v(id, a, j)"
+    )
+    condition = lambda t: (t["a"][0] == 30) & (t["js"][1]["k"][1] == "6")
+    check(session, "jsons", condition, [1])
 
 
 def grouped(aggregate, size):
@@ -462,6 +631,15 @@ DIFFERENT_SOURCES = {
         lambda df: df.where((df["n"] == 5) & (F.size(F.split(F.lit("a,b,c"), ",", 2)) == 3)),
         "limit of `split`",
     ),
+    "split after a comma": (
+        lambda df: df.where((df["n"] == 5) & (F.size(F.split(F.lit("a,"), "(?<=,)")) == 1)),
+        "an empty text",
+    ),
+    "cast": (lambda df: df.where((df["n"] * 0.7).cast("int") == 4), "rounds a fraction"),
+    "substring": (
+        lambda df: df.where((df["n"] == 5) & (F.substring(F.lit("ab"), 0, 2) == "a")),
+        "a start below 1",
+    ),
 }
 
 
@@ -484,8 +662,11 @@ def test_merge_with_source_that_could_have_other_rows(session, sent, get_source,
         grouped(lambda n: F.collect_set(F.lit(7)), 1),
         lambda df: grouped(F.collect_list, 1)(df.where(df["n"].isNotNull())),
         lambda df: df.where((df["n"] == 5) & (F.size(F.split(F.lit("a,b,c"), ",")) == 3)),
+        lambda df: df.where(F.floor(df["n"] * 0.7).cast("int") == 3),
+        # The type of `n` is only known from its values.
+        lambda df: df.session.createDataFrame([(4, None), (1, 5)], "id int, n int"),
     ],
-    ids=["coalesce", "constant", "filter", "split"],
+    ids=["coalesce", "constant", "filter", "split", "floor", "createDataFrame"],
 )
 def test_merge_with_source_that_is_the_same_as_in_spark(session, get_source):
     for merge in merges(session, get_source, changed_lookups):
