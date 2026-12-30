@@ -426,6 +426,15 @@ DIFFERENT = {
         "a start below 1",
         [1, 4, 9],
     ),
+    # Spark selects none, because it cuts off the fraction.
+    "unix_timestamp": (
+        lambda t: (
+            F.unix_timestamp(F.lit("2024-01-01 00:00:01.7").cast("timestamp"))
+            == F.unix_timestamp(JANUARY_1) + 2
+        ),
+        "rounds a fraction",
+        [1, 4, 9],
+    ),
     "left": (
         lambda t: F.left(F.element_at(t["s"], 1), t["id"] - 5) == "a",
         "below 0",
@@ -531,6 +540,10 @@ SAFE = {
     "division": lambda t: t["a"][0] / t["n"] == 30,
     "division by nullif": lambda t: t["a"][0] / F.nullif(t["n"], F.lit(0)) == 30,
     "row": lambda t: F.expr("(id, n) = (1, 1)"),
+    "date_trunc": lambda t: F.date_trunc("year", F.current_date()) < F.current_timestamp(),
+    "add_months": lambda t: F.add_months(JANUARY_1, 1) > JANUARY_1,
+    "date_add of a column": lambda t: F.date_add(JANUARY_1, t["n"]) > JANUARY_1,
+    "unix_timestamp": lambda t: F.unix_timestamp(F.lit("5.1.2024"), "d.M.yyyy") > t["n"],
 }
 
 
