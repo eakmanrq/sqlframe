@@ -55,6 +55,7 @@ DUCKDB_FROM_2_0_1 = ("duckdb",) if DUCKDB_VERSION >= (2, 0, 1) else ()
 CHECKS_LENGTH = "negative_length_returns_empty" in sqlglot.parse_one("left(s, 1)", "spark").args
 FIVE = lambda F: F.array(F.lit(5))
 ZERO = lambda F: F.col("id") - 1
+DAYS = lambda F: F.datediff(F.lit("2024-01-12").cast("date"), F.lit("2024-01-05").cast("date"))
 
 
 def only(F, *engines: str):
@@ -341,6 +342,12 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "in another order",
     ),
+    "order of structs with other fields": (
+        lambda F: only(F, "duckdb").struct("n") < F.struct("id"),
+        True,
+        ("duckdb",),
+        "the names of their fields",
+    ),
     "greatest struct": (
         lambda F: (
             only(F, "duckdb")
@@ -497,6 +504,7 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "too large",
     ),
+    "quotient of days as int": (lambda F: (DAYS(F) / 4).cast("int"), 1, BOTH, "rounds a fraction"),
     "double as decimal": (
         lambda F: F.col("d").cast("decimal").cast("string"),
         "3",
@@ -569,10 +577,36 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         BOTH,
         "as text",
     ),
+    "decimal or int as text": (
+        lambda F: only(F, "postgres").greatest("k", F.lit(6)).cast("string"),
+        "6.00",
+        ("postgres",),
+        "digits",
+    ),
+    "decimal or int in concat": (
+        lambda F: only(F, "postgres").concat(
+            F.when(F.col("id") > 1, F.col("k")).otherwise(F.lit(0)) * 2, F.lit("%")
+        ),
+        "0.00%",
+        ("postgres",),
+        "digits",
+    ),
+    "quotient of days as text": (
+        lambda F: (DAYS(only(F, "postgres")) / 7).cast("string"),
+        "1.0",
+        ("postgres",),
+        "as text",
+    ),
     "decimal in texts": (lambda F: F.col("k").isin("5.7"), False, BOTH, "as text"),
     "double in texts": (lambda F: F.round("d").isin("3"), False, BOTH, "as text"),
     "ceil as text": (
         lambda F: only(F, "duckdb").ceil("d").cast("string"),
+        "3",
+        ("duckdb",),
+        "as text",
+    ),
+    "absolute value of ceil as text": (
+        lambda F: only(F, "duckdb").abs(F.ceil("d")).cast("string"),
         "3",
         ("duckdb",),
         "as text",
@@ -736,6 +770,18 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "decimal",
     ),
+    "div of a rounded decimal": (
+        lambda F: only(F, "duckdb").expr("round(k, 1) div 2"),
+        2,
+        ("duckdb",),
+        "`div`",
+    ),
+    "div of floor": (
+        lambda F: only(F, "duckdb").expr("floor(id) div 2"),
+        0,
+        ("duckdb",),
+        "`div`",
+    ),
     "div with a constant that is a decimal": (
         lambda F: only(F, "duckdb").expr("5 div 1.5"),
         3,
@@ -821,6 +867,13 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "int in texts": (lambda F: F.col("id").isin("1", "3"), True),
     "int as bigint in SQL": (lambda F: F.expr("CAST(id AS BIGINT)"), 1),
     "length as int in SQL": (lambda F: F.expr("CAST(length(s) AS INT)"), 3),
+    "decimals as text": (lambda F: F.coalesce("k", F.col("k") * 2).cast("string"), "5.70"),
+    "decimal or int as decimal as text": (
+        lambda F: F.greatest("k", F.lit(6)).cast("decimal(10, 2)").cast("string"),
+        "6.00",
+    ),
+    "days as int": (lambda F: DAYS(F).cast("int"), 7),
+    "days as text": (lambda F: DAYS(F).cast("string"), "7"),
     "text as double": (lambda F: F.col("s").cast("double"), 2.7),
     "text as decimal(10, 2)": (
         lambda F: F.col("s").cast("decimal(10, 2)").cast("string"),
@@ -957,12 +1010,20 @@ CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
     ),
     "row not in a list": (lambda F: ~F.expr("(id, n) in ((1, 5), (2, 6))"), True, ("postgres",)),
     "quotient of a decimal": (lambda F: F.col("k") / 3 == 1.9, True, BOTH),
+    "quotient of a rounded decimal": (lambda F: F.round("k", 1) / 3 == 1.9, True, BOTH),
     "try_divide of a decimal": (lambda F: F.try_divide(F.col("k"), F.lit(3)) == 1.9, True, BOTH),
     "quotient of a constant that is a decimal in SQL": (
         lambda F: F.expr("id / 3.0 = 0.333333"),
         True,
         BOTH,
     ),
+    "quotient of a number that is a decimal in SQL": (
+        lambda F: F.expr("id * 1.0 / 3 = 0.333333"),
+        True,
+        BOTH,
+    ),
+    "quotient of a double and a decimal in SQL": (lambda F: F.expr("d / 2.5 > 1"), True, ()),
+    "quotient of a decimal and a double in SQL": (lambda F: F.expr("100.0 * d / 3 > 1"), True, ()),
     "quotient above a number": (
         lambda F: only(F, "duckdb").col("d") / ZERO(F) > 25,
         False,

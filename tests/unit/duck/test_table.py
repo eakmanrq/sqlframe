@@ -779,7 +779,7 @@ DIFFERENT = {
     # DuckDB gives both structs the fields `id` and `x`, and fills the missing ones with NULL.
     "structs": (
         lambda t: F.struct(t["id"]) < F.struct(t["x"]),
-        "structs are",
+        "the names of their fields",
         [1, 4, 9],
     ),
 }

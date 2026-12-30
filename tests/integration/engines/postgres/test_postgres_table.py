@@ -140,6 +140,7 @@ LISTS = """VALUES
     (4, 0, NULL, ARRAY[5, 6], ARRAY[[1, 2], [3, 4]], NULL, NULL, ARRAY[2.7, 9], ARRAY['ab'], 'x,y,'),
     (9, 0, ARRAY[700, 800, 900], ARRAY[701, NULL], ARRAY[[70, 80], [90, 11]], NULL, NULL,
         ARRAY[3, 9], ARRAY['b'], 'x')"""
+JANUARY_1 = F.lit("2024-01-01").cast("date")
 
 
 @pytest.fixture
@@ -404,6 +405,12 @@ DIFFERENT = {
     ),
     # Spark cuts the fractions off and selects 1 and 9.
     "cast": (lambda t: F.element_at(t["f"], 1).cast("int") == 3, "rounds a fraction", [4, 9]),
+    # Spark only selects 9.
+    "weeks": (
+        lambda t: (F.datediff(F.date_add(JANUARY_1, t["id"]), JANUARY_1) / 7).cast("int") == 1,
+        "rounds a fraction",
+        [4, 9],
+    ),
     "cast to text": (
         lambda t: F.element_at(t["f"], 1).cast("string") != "3.0",
         "as text",

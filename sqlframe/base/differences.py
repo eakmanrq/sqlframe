@@ -63,9 +63,8 @@ RETURNS_TEXT = (
 )
 # DuckDB, Postgres or Spark has a double for these, but SQLGlot finds an int or no type.
 RETURNS_DOUBLE = (exp.Ceil, exp.Floor, exp.Sign)
-RETURNS_OPERAND = (
-    *(exp.Binary, exp.Case, exp.Coalesce, exp.Greatest, exp.If, exp.Least, exp.Neg, exp.Nullif),
-)
+CHOOSES = (exp.Case, exp.Coalesce, exp.Greatest, exp.If, exp.Least)
+RETURNS_OPERAND = (*CHOOSES, exp.Abs, exp.Binary, exp.Neg, exp.Nullif)
 COUNTS = (exp.ArraySize, exp.Length, exp.StrPosition)
 INTEGER_SIZES = {TYPE.TINYINT: 1, TYPE.SMALLINT: 2, TYPE.INT: 4, TYPE.BIGINT: 8}
 # With `CASE value WHEN ...`, everything that compares values
@@ -83,6 +82,7 @@ TIMES_WITH_ZONE = (TYPE.TIMESTAMPLTZ, TYPE.TIMESTAMPTZ)
 LOOKS_DIFFERENT = (
     "doubles, arrays, maps, structs, binary data and times with a time zone look different as text"
 )
+KEEPS_DIGITS = "a decimal that can come from an int has no digits after the point as text"
 IS_OTHER_DATE = "a text such as `2024/01/05` is a date there, but not in Spark"
 
 
@@ -172,8 +172,6 @@ def _get_struct_difference(
     node: exp.Expr, condition: t.Optional[exp.Expr], is_duckdb: bool
 ) -> t.Optional[str]:
     """Get the reason if structs, or rows such as `(a, b)`, aren't compared as in Spark."""
-    if _sorts(node, TYPE.STRUCT) and (is_duckdb or not isinstance(node, COMPARES_VALUES)):
-        return "structs are in another order if a field is NULL"
     values = _get_compared_values(node)
     if is_duckdb:
         fields = {
@@ -181,9 +179,12 @@ def _get_struct_difference(
             for value in values
             if value.type and not isinstance(value, (exp.Null, exp.Tuple))
         }
-        return "structs are compared by the names of their fields" if len(fields) > 1 else None
+        if len(fields) > 1:
+            return "structs are compared by the names of their fields"
+    if _sorts(node, TYPE.STRUCT) and (is_duckdb or not isinstance(node, COMPARES_VALUES)):
+        return "structs are in another order if a field is NULL"
 
-    if not any(map(_is_struct, values)) or isinstance(node, exp.NullSafeEQ):
+    if is_duckdb or not any(map(_is_struct, values)) or isinstance(node, exp.NullSafeEQ):
         return None
     if isinstance(node, exp.In) and node.args.get("query"):
         return None  # Spark returns NULL for these too.
@@ -223,6 +224,8 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
             for part in parts:
                 if _is_double(part) or part.is_type(*TIMES_WITH_ZONE):
                     return LOOKS_DIFFERENT
+                if not is_duckdb and _keeps_digits(part):
+                    return KEEPS_DIGITS
                 if joins and not is_duckdb and part.is_type(TYPE.BOOLEAN):
                     return "`concat_ws` and `array_join` write `t` instead of `true`"
 
@@ -263,10 +266,14 @@ def _compare_types(
     is_text = source.is_type(*TEXTS) or _is_text(value)
     is_unknown = source.is_type(TYPE.UNKNOWN) and not is_text
     is_double = _is_double(value or source)
+    if is_double and source.is_type(TYPE.DATE):
+        source = exp.DataType(this=TYPE.DOUBLE)
     if target.is_type(*TEXTS):
         others = (*exp.DataType.NESTED_TYPES, TYPE.BINARY, TYPE.VARBINARY, *TIMES_WITH_ZONE)
         if is_unknown or is_double or source.is_type(*others):
             return LOOKS_DIFFERENT
+        if value and not is_duckdb and _keeps_digits(value):
+            return KEEPS_DIGITS
         if target.expressions and not is_duckdb:
             return "a cast to `varchar(n)` cuts off a longer text"
     elif target.is_type(*INTEGERS) and not _is_whole(value):
@@ -322,22 +329,27 @@ def _get_division_difference(
     if not isinstance(node, (exp.Div, exp.IntDiv, exp.Mod, exp.SafeDivide)):
         return None
     operands = (node.this, node.expression)
-    has_decimal = any(operand.is_type(TYPE.DECIMAL) for operand in operands)
+    has_decimal = any(map(_is_decimal, operands))
+    can_be_double = any(x.is_type(TYPE.UNKNOWN) or _is_double(x) for x in operands)
     if node.args.get("safe") or isinstance(node, exp.IntDiv):
-        # In SQL, a constant such as 1.5 is a decimal in Spark.
-        has_decimal |= any(operand.is_number and not operand.is_int for operand in operands)
+        # In SQL, a constant such as 1.5 is a decimal in Spark. With a double, it becomes one too.
+        numbers = [number for operand in operands for number in _get_operands(operand)]
+        others = [x for x in numbers if not isinstance(x, RETURNS_OPERAND) and not x.is_number]
+        if not any(map(_is_double, others)):
+            has_decimal |= any(number.is_number and not number.is_int for number in numbers)
     if isinstance(node, (exp.Div, exp.SafeDivide)):
         if has_decimal or (is_duckdb and any(operand.is_type(TYPE.FLOAT) for operand in operands)):
             return "the last digits of a division can be different for decimals and floats"
     if not is_duckdb or isinstance(node, exp.SafeDivide):
         return None  # Postgres raises an error if the divisor is 0.
     if isinstance(node, exp.IntDiv):
-        return "`div` returns a fraction for decimals" if has_decimal else None
+        if has_decimal or can_be_double:
+            return "`div` returns a fraction for decimals and doubles"
+        return None
 
     # DuckDB returns NULL or raises an error for `%` with whole numbers and decimals.
-    if isinstance(node, exp.Mod):
-        if not any(operand.is_type(TYPE.UNKNOWN) or _is_double(operand) for operand in operands):
-            return None
+    if isinstance(node, exp.Mod) and not can_be_double:
+        return None
     # In SQL, SQLGlot replaces a divisor of 0 with NULL since 30.15, and for `%` since 30.31.
     if node.args.get("safe") and (isinstance(node, exp.Mod) or SQLGLOT_VERSION >= (30, 15)):
         return None
@@ -555,14 +567,40 @@ def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
     return [value]
 
 
+def _get_operands(number: exp.Expr) -> t.Iterator[exp.Expr]:
+    """Get a number and all numbers that it's calculated from."""
+    number = number.unnest()
+    yield number
+    types = (TYPE.DATE, TYPE.DECIMAL, *INTEGERS, *exp.DataType.FLOAT_TYPES)
+    if isinstance(number, RETURNS_OPERAND) and number.is_type(*types):
+        for operand in number.iter_expressions():
+            yield from _get_operands(operand)
+
+
 def _is_double(value: exp.Expr) -> bool:
     """Whether a number is a double, also where SQLGlot finds another type."""
+    # For `(date - date) / 2` it finds a date, and for a decimal and a double it finds a decimal.
+    return any(
+        number.is_type(*exp.DataType.FLOAT_TYPES)
+        or isinstance(number, RETURNS_DOUBLE)
+        or (isinstance(number, exp.Div) and number.is_type(TYPE.DATE))
+        for number in _get_operands(value)
+    )
+
+
+def _is_decimal(value: exp.Expr) -> bool:
     value = value.unnest()
-    if value.is_type(*exp.DataType.FLOAT_TYPES) or isinstance(value, RETURNS_DOUBLE):
-        return True
-    # For a decimal and a double, SQLGlot finds a decimal.
-    is_number = isinstance(value, RETURNS_OPERAND) and value.is_type(TYPE.DECIMAL, *INTEGERS)
-    return is_number and any(map(_is_double, value.iter_expressions()))
+    is_rounded = isinstance(value, (exp.Ceil, exp.Floor, exp.Round))
+    return _is_decimal(value.this) if is_rounded else value.is_type(TYPE.DECIMAL)
+
+
+def _keeps_digits(value: exp.Expr) -> bool:
+    """Whether a decimal can come from an int, which has no digits after the point on Postgres."""
+    return value.is_type(TYPE.DECIMAL) and any(
+        isinstance(number, CHOOSES) and any(x.is_type(*INTEGERS) for x in number.iter_expressions())
+        for number in _get_operands(value)
+        if number.is_type(TYPE.DECIMAL)
+    )
 
 
 def _can_be_too_large(number: exp.Expr, target: exp.Expr) -> bool:
