@@ -263,6 +263,18 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "`regexp_extract_all`",
     ),
+    "regexp_extract_all with a pattern in a column": (
+        lambda F: F.regexp_extract_all(F.lit("2\r7"), F.col("s"), 0),
+        [],
+        ("duckdb",),
+        "in a pattern",
+    ),
+    "split with a pattern in a column": (
+        lambda F: F.split(F.lit("2\r72.7"), F.col("s")),
+        ["2\r7", ""],
+        BOTH,
+        "pattern",
+    ),
     "json_object_keys": (
         lambda F: F.json_object_keys(F.lit("[1]")),
         None,
@@ -1251,7 +1263,7 @@ def test_function_with_the_same_result(session, function, expected):
 
 
 # DuckDB raises an error for these patterns, so they only need to be right on Postgres.
-LOOKAROUND = re.compile(r"\(\?<?[=!]")
+NOT_ON_DUCKDB = re.compile(r"\(\?<?[=!]|\\Z")
 
 
 @pytest.mark.parametrize(
@@ -1260,7 +1272,8 @@ LOOKAROUND = re.compile(r"\(\?<?[=!]")
         (r"\s*,\s*", "a , b", ["a", "b"], ()),
         ("[^a-z]+", "a, b", ["a", "b"], ()),
         (",|;", "a;b,c", ["a", "b", "c"], ()),
-        (",$", "a,b,", ["a,b", ""], ()),
+        (r"[.$\[]", "a.b$c[d", ["a", "b", "c", "d"], ()),
+        (r"\.|\$", "a.b$c", ["a", "b", "c"], ()),
         (r"\\B", r"a\Bb", ["a", "b"], ()),
         ("(?=[A-Z])", "aBcD", ["a", "Bc", "D"], ()),
         ("(?<=[a-z])(?=[A-Z])", "aBCd", ["a", "BCd"], ()),
@@ -1278,10 +1291,41 @@ LOOKAROUND = re.compile(r"\(\?<?[=!]")
         (r"\Bb", "abb", ["a", "", ""], ("postgres", *DUCKDB_BEFORE_2)),
         (r"\bb", "bb", ["", "b"], ("postgres", *DUCKDB_BEFORE_2)),
         ("^,", ",,a", ["", ",a"], DUCKDB_BEFORE_2),
+        # What is a line break?
+        ("-.*", "a-b\rc", ["a", "\rc"], BOTH),
+        (",$", "a,\n", ["a", "\n"], BOTH),
+        (r",\Z", "a,\n", ["a", "\n"], ("postgres",)),
+        (r"\v", "a\nb", ["a", "b"], BOTH),
+        ("[a-c&&b]", "abc", ["a", "c"], BOTH),
+        ("[a-c&&[^b]]", "abc", ["", "b", ""], BOTH),
+        ("[[a]b]", "ab", ["", "", ""], BOTH),
+        # Postgres takes the longest match, and the others take the first one.
+        ("ab|a", "xab", ["x", ""], ()),
+        (r",|\s+", "a,b  c", ["a", "b", "c"], ()),
+        (r"\s*,\s*|\s+", "a , b c", ["a", "b", "c"], ()),
+        (r"(,|;)\s*", "a, b;c", ["a", "b", "c"], ()),
+        (" and | or ", "a and b or c", ["a", "b", "c"], ()),
+        (r"\r\n|\n", "a\r\nb\nc", ["a", "b", "c"], ()),
+        ("(Mr|Mrs) ", "Mrs a", ["", "a"], ()),
+        (",|, ", "a, b", ["a", " b"], ("postgres",)),
+        (r"\s|\s+", "a  b", ["a", "", "b"], ("postgres",)),
+        (r"\r|\r\n", "a\r\nb", ["a", "\nb"], ("postgres",)),
+        (r"\*|\*\*", "a**b", ["a", "", "b"], ("postgres",)),
+        ("and|and then", "x and then y", ["x ", " then y"], ("postgres",)),
+        (r"\d{4}|\d+", "a12345b", ["a", "", "b"], ("postgres",)),
+        (r"\d\d|\d{5}", "a12345b", ["a", "", "5b"], ("postgres",)),
+        ("xa?(ab)?", "xab", ["", "b"], ("postgres",)),
+        ("a+?b+", "aabb", ["", ""], ("postgres",)),
+        ("(?<=a)b|bc", "abc", ["a", "c"], ("postgres",)),
+        ("[^,]|[^,],", ",a,b", [",", ",", ""], ("postgres",)),
+        (",[^,]?([^,],)?", ",a,b", ["", "", ""], ("postgres",)),
+        ("[ab]c|[ab]c[cd]1", "acd1", ["", "d1"], ("postgres",)),
+        ("x+,|x+[,] or", "x, or", ["", " or"], ("postgres",)),
+        (r"a\s\d\t|a\s\d\t\n\r", "a 1\t\n\r", ["", "\n\r"], ("postgres",)),
     ],
 )
 def test_pattern_of_split(session, pattern, text, expected, engines):
-    if isinstance(session, DuckDBSession) and LOOKAROUND.search(pattern):
+    if isinstance(session, DuckDBSession) and NOT_ON_DUCKDB.search(pattern):
         pytest.skip("DuckDB raises an error for this pattern")
     F = Functions(session)
     value = F.split(F.lit(text), pattern)
@@ -1291,6 +1335,42 @@ def test_pattern_of_split(session, pattern, text, expected, engines):
         assert result == [expected]
     else:
         is_different = session.execution_dialect_name in engines
+        assert (result != [expected]) == is_different
+        assert bool(get_differences(session, value)) == is_different
+
+
+@pytest.mark.parametrize("pattern", [r"\W+", r"\w", r"[\w-]+", r"[^\w]"])
+def test_letters_in_pattern_of_split(session, pattern):
+    if not isinstance(session, PostgresSession):
+        pytest.skip("Only Postgres takes other letters than a to z for a part of a word")
+    # Whether it does depends on the locale of the database.
+    F = Functions(session)
+    (difference,) = get_differences(session, F.split(F.lit("élan vital"), pattern))
+    assert difference == "`\\w` in a pattern also matches letters such as `é`"
+
+
+@pytest.mark.parametrize(
+    "pattern, expected, is_different",
+    [
+        ("-.*", ["-b"], True),
+        ("-$", ["-"], True),
+        (r"\v", ["\r"], True),
+        ("[a-c&&[^b]]", ["a"], True),
+        ("[a-c]", ["a", "b"], False),
+        (r"\w-|[.$]", ["a-"], False),
+    ],
+)
+def test_pattern_of_regexp_extract_all(session, pattern, expected, is_different):
+    if isinstance(session, PostgresSession):
+        pytest.skip("Postgres has no regexp_extract_all()")
+    F = Functions(session)
+    text = "a-\r" if pattern == "-$" else "a-b\r"
+    value = F.regexp_extract_all(F.lit(text), F.lit(pattern), 0)
+    result = get_result(session, value)
+
+    if isinstance(session, PySparkSession):
+        assert result == [expected]
+    else:
         assert (result != [expected]) == is_different
         assert bool(get_differences(session, value)) == is_different
 
@@ -1410,6 +1490,21 @@ def test_casts_of_create_dataframe(session):
 def test_order_of_arrays(session, get_result, expected):
     df = session.createDataFrame([([5, None],), ([5, 1],)], "a array<int>")
     check_query(session, get_result(df, Functions(session)), [(expected,)], BOTH)
+
+
+@pytest.mark.parametrize("name", ["max", "min"])
+def test_order_of_texts(session, name):
+    if not isinstance(session, PostgresSession):
+        pytest.skip("Only Postgres has a locale that says whether `a` comes before `B`")
+    df = session.createDataFrame([(["a", "B"], [1, 2])], "s array<string>, a array<int>")
+    F = Functions(session)
+    # An UPDATE, DELETE or MERGE has this for array_max() and array_min().
+    query = f"(SELECT {name}(x) FROM unnest(%s) AS t(x))"
+
+    (difference,) = get_differences(session, df.select(F.expr(query % "s")))
+    assert difference == "`array_max` and `array_min` order texts by the locale of the database"
+    for value in (F.expr(query % "a"), F.expr(f"{name}(s[0])")):
+        assert get_differences(session, df.select(value)) == []
 
 
 @pytest.mark.parametrize("condition, expected, engines", CONDITIONS.values(), ids=CONDITIONS)
