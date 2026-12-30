@@ -55,7 +55,10 @@ DUCKDB_FROM_2_0_1 = ("duckdb",) if DUCKDB_VERSION >= (2, 0, 1) else ()
 CHECKS_LENGTH = "negative_length_returns_empty" in sqlglot.parse_one("left(s, 1)", "spark").args
 FIVE = lambda F: F.array(F.lit(5))
 ZERO = lambda F: F.col("id") - 1
-DAYS = lambda F: F.datediff(F.lit("2024-01-12").cast("date"), F.lit("2024-01-05").cast("date"))
+JANUARY_5 = lambda F: F.lit("2024-01-05").cast("date")
+DAYS = lambda F: F.datediff(F.lit("2024-01-12").cast("date"), JANUARY_5(F))
+# 1.7 seconds after midnight
+TIME = lambda F: F.lit("2024-01-05 00:00:01.7").cast("timestamp")
 
 
 def only(F, *engines: str):
@@ -203,6 +206,7 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "initial value",
     ),
+    "initcap": (lambda F: F.initcap(F.lit("a  b")), "A  B", ("duckdb",), "`initcap`"),
     "aggregate with finish": (
         lambda F: F.aggregate("a", F.lit(0), lambda x, y: x + y, lambda x: x * 2),
         120,
@@ -642,6 +646,26 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("postgres",),
         "a longer text",
     ),
+    "unix_timestamp": (
+        lambda F: F.unix_timestamp(TIME(F)) - F.unix_timestamp(JANUARY_5(F)),
+        1,
+        BOTH,
+        "rounds a fraction",
+    ),
+    "second as int": (
+        lambda F: F.second(TIME(F)).cast("int"),
+        1,
+        ("postgres",),
+        "rounds a fraction",
+    ),
+    "second as int in SQL": (
+        lambda F: F.expr(
+            "CAST(extract(SECOND FROM CAST('2024-01-05 00:00:01.7' AS TIMESTAMP)) AS INT)"
+        ),
+        1,
+        ("postgres",),
+        "rounds a fraction",
+    ),
     "text as date": (
         lambda F: F.lit("2024/01/05").cast("date"),
         None,
@@ -902,9 +926,31 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "round as int": (lambda F: F.round("d").cast("int"), 3),
     "signum as int": (lambda F: F.signum("d").cast("int"), 1),
     "round": (lambda F: F.round("d", 1).cast("double"), 2.7),
-    "constant as date": (
-        lambda F: F.lit("2024-01-05").cast("date"),
-        datetime.date(2024, 1, 5),
+    "constant as date": (JANUARY_5, datetime.date(2024, 1, 5)),
+    "date_trunc": (
+        lambda F: F.date_trunc("month", TIME(F)).cast("date"),
+        datetime.date(2024, 1, 1),
+    ),
+    "add_months": (lambda F: F.add_months(JANUARY_5(F), 1), datetime.date(2024, 2, 5)),
+    "date_add of a column": (
+        lambda F: F.date_add(JANUARY_5(F), F.col("id")),
+        datetime.date(2024, 1, 6),
+    ),
+    "date_sub of a column": (
+        lambda F: F.date_sub(JANUARY_5(F), F.col("id")),
+        datetime.date(2024, 1, 4),
+    ),
+    "day of a timestamp": (lambda F: only(F, "duckdb").day(TIME(F)), 5),
+    "unix_timestamp of dates": (
+        lambda F: F.unix_timestamp(F.date_add(JANUARY_5(F), 1)) - F.unix_timestamp(JANUARY_5(F)),
+        86400,
+    ),
+    "unix_timestamp of a text": (
+        lambda F: (
+            F.unix_timestamp(F.lit("6.1.2024"), "d.M.yyyy")
+            - F.unix_timestamp(F.lit("5.1.2024"), "d.M.yyyy")
+        ),
+        86400,
     ),
     "date compared with a constant": (
         lambda F: F.lit(datetime.date(2024, 1, 5)) == "2024-01-05",
@@ -915,6 +961,7 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         lambda F: (F.col("s").cast("float") > 2.5) & (F.col("s").cast("float") != F.col("d")),
         True,
     ),
+    "decimal(10, 0) as int": (lambda F: F.col("k").cast("decimal(10, 0)").cast("int"), 6),
     "NULL as int": (lambda F: F.lit(None).cast("int"), None),
     "substring": (lambda F: F.substring("s", 1, 2), "2."),
     "substring from the end on DuckDB": (
