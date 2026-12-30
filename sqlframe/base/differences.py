@@ -864,7 +864,12 @@ def _get_call(function: exp.Expr, argument: exp.Expr) -> t.Optional[t.Callable[[
         compare = COMPARISONS[type(function)]
         other = _get_constant(function.expression if is_first else function.this)
         if other is not None:
-            call = lambda value: compare(value, other) if is_first else compare(other, value)
+
+            def call(value: t.Any) -> bool:
+                if isinstance(value, str) != isinstance(other, str):
+                    raise TypeError("In SQL, `false = 'false'` is true.")
+                return compare(value, other) if is_first else compare(other, value)
+
     return call and (lambda value: None if value is None else call(value))
 
 

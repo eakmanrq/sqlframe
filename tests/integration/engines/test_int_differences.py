@@ -1055,6 +1055,8 @@ CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
     ),
     "position above 0": (lambda F: F.array_position("e", 5) > 0, False, ()),
     "position of 0": (lambda F: F.array_position("e", 5) == 0, False, BOTH),
+    "position of 0 as text": (lambda F: F.array_position("e", 5) == "0", False, BOTH),
+    "false as text": (lambda F: F.arrays_overlap("b", FIVE(F)) == "false", False, BOTH),
     "row in a list": (lambda F: F.expr("(id, n) in ((1, 5), (2, 6))"), False, ()),
     "row that isn't in a list with NULL": (
         lambda F: F.expr("(id, n) in ((1, 5), (id, n))"),
