@@ -948,6 +948,16 @@ def test_order_by_repeats_no_function(standalone_session: StandaloneSession, fun
         for sql in (ordered.sql().upper(), ordered.sql(optimize=False).upper()):
             # An engine can return another value for each time that the SQL calls the function
             assert sql.count(f"{name}(") == 1
+    if name != "UPPER":
+        filtered = computed.where("value > 0")
+        empty_left = filtered.select("id", "value").where("id < 0")
+        for key in (F.lit(1).alias("x"), [F.lit(1).alias("x")]):
+            for unioned in (
+                empty_left.union(filtered.orderBy(key)),
+                filtered.orderBy(key).union(empty_left),
+            ):
+                for sql in (unioned.sql().upper(), unioned.sql(optimize=False).upper()):
+                    assert sql.count(f"{name}(") == 1
 
 
 def test_order_by_sorts_spark_unions_by_name(standalone_session: StandaloneSession):

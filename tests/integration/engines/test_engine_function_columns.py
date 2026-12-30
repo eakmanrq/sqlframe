@@ -983,15 +983,27 @@ def test_order_by_keeps_swapped_and_filtered_rows(get_engine_session_and_spark, 
         ordered = swapped.orderBy(column)
         assert_rows(ordered, [(1, 20), (2, 10)])
         assert ordered.columns == ["b", "a"]
+        one = session.createDataFrame([(2, 10)], "a int, b int").select(
+            col("a").alias("b"), col("b").alias("a")
+        )
+        left_s = one.select("b")
+        right_s = one.orderBy(column).select("a")
+        assert_ordered_rows(left_s.union(right_s).orderBy("b"), [(2,), (10,)])
+        assert_ordered_rows(left_s.union(right_s).orderBy(col("b").desc()).limit(1), [(10,)])
+        assert_ordered_rows(right_s.union(left_s).orderBy("a"), [(2,), (10,)])
 
     ids = session.createDataFrame([(1,), (2,), (3,)], "id int")
     for limited in (ids.orderBy(abs("id")).limit(2), ids.orderBy(["id"]).limit(2)):
         filtered = limited.where("id > 1")
         assert_ordered_rows(filtered, [(2,)])
         assert filtered.count() == 1
+    empty_limited = ids.orderBy("id").limit(2).where("id > 2")
     for column in (key, [key]):
-        filtered = ids.orderBy("id").limit(2).where("id > 2").orderBy(column)
+        filtered = empty_limited.orderBy(column)
         assert_rows(filtered, [])
+        assert_rows(empty_limited.union(filtered), [])
+        assert_rows(empty_limited.unionByName(filtered), [])
+        assert_rows(empty_limited.intersect(filtered), [])
 
     left = session.createDataFrame([(1,), (2,)], "id int").alias("ll")
     right = ids.alias("rr")
@@ -1005,6 +1017,7 @@ def test_order_by_keeps_swapped_and_filtered_rows(get_engine_session_and_spark, 
         ordered = joined.orderBy(column)
         assert_rows(ordered, [(2,), (3,)])
         assert ordered.count() == 2
+        assert_ordered_rows(joined.union(ordered).orderBy("id"), [(2,), (2,), (3,), (3,)])
 
 
 def test_order_by_after_union(get_engine_session_and_spark, get_func):
@@ -1085,7 +1098,14 @@ def test_order_by_after_filter_of_spark_random_values(get_engine_session_and_spa
             for rows in get_results(ordered):
                 assert all(check(value) for _, value in rows)
                 assert [row[0] for row in rows] == sorted(row[0] for row in rows)
-        for ordered in (filtered.orderBy(key), filtered.orderBy([key])):
+        for ordered in (
+            filtered.orderBy(key),
+            filtered.orderBy([key]),
+            filtered.union(filtered.orderBy(key)),
+            filtered.union(filtered.orderBy([key])),
+            filtered.orderBy(key).union(filtered),
+            filtered.orderBy([key]).union(filtered),
+        ):
             results = get_results(ordered)
             if isinstance(ordered, BaseDataFrame):
                 results.append([tuple(row) for row in session._collect(ordered.sql())])

@@ -148,6 +148,68 @@ def _copy_sharing_ctes(expression: EXPRESSION) -> EXPRESSION:
     return copied
 
 
+def _missing_node_safeguards(target: exp.Expression, source: exp.Expression) -> t.Dict[str, bool]:
+    """Safeguard metadata present on `source` that `target` does not already have."""
+    updates: t.Dict[str, bool] = {}
+    for key in ("is_changed", "repeats_columns"):
+        if source.meta.get(key) and not target.meta.get(key):
+            updates[key] = True
+    if isinstance(source, exp.Order) and isinstance(target, exp.Order):
+        if (
+            "is_plain" in source.meta
+            and not source.meta["is_plain"]
+            and target.meta.get("is_plain", True)
+        ):
+            updates["is_plain"] = False
+        if source.meta.get("is_unsupported") and not target.meta.get("is_unsupported"):
+            updates["is_unsupported"] = True
+    return updates
+
+
+def _preserve_cte_safeguards(existing_cte: exp.CTE, cte: exp.CTE) -> exp.CTE:
+    """Keep optimizer and ordering safeguards from either copy of a reused CTE without mutating shared ASTs."""
+    incoming_nodes = list(cte.this.find_all(exp.Order, exp.Query))
+    has_incoming_changed = any(node.meta.get("is_changed") for node in incoming_nodes)
+    has_incoming_repeats = any(node.meta.get("repeats_columns") for node in incoming_nodes)
+    has_incoming_order_flags = any(
+        isinstance(node, exp.Order)
+        and (
+            ("is_plain" in node.meta and not node.meta["is_plain"])
+            or node.meta.get("is_unsupported")
+        )
+        for node in incoming_nodes
+    )
+    if not (has_incoming_changed or has_incoming_repeats or has_incoming_order_flags):
+        return existing_cte
+
+    existing_nodes = list(existing_cte.this.find_all(exp.Order, exp.Query))
+    node_updates = [
+        (index, updates)
+        for index, (existing_node, incoming_node) in enumerate(zip(existing_nodes, incoming_nodes))
+        if type(existing_node) is type(incoming_node)
+        and (updates := _missing_node_safeguards(existing_node, incoming_node))
+    ]
+    needs_root_changed = has_incoming_changed and not any(
+        node.meta.get("is_changed") for node in existing_nodes
+    )
+    needs_root_repeats = has_incoming_repeats and not any(
+        node.meta.get("repeats_columns") for node in existing_nodes
+    )
+    if not node_updates and not needs_root_changed and not needs_root_repeats:
+        return existing_cte
+
+    merged = existing_cte.copy()
+    merged_nodes = list(merged.this.find_all(exp.Order, exp.Query))
+    for index, updates in node_updates:
+        merged_nodes[index].meta.update(updates)
+    root = merged.this.unnest()
+    if has_incoming_changed and not any(node.meta.get("is_changed") for node in merged_nodes):
+        root.meta["is_changed"] = True
+    if has_incoming_repeats and not any(node.meta.get("repeats_columns") for node in merged_nodes):
+        root.meta["repeats_columns"] = True
+    return merged
+
+
 class OpenAIMode(enum.Enum):
     CTE_ONLY = "cte_only"
     FULL = "full"
@@ -696,10 +758,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             replaced_cte_names = {}
             for index, cte in enumerate(ctes):
                 if replaced_cte_names:
-                    cte = cte.transform(replace_id_value, replaced_cte_names)
+                    cte = t.cast(exp.CTE, cte.transform(replace_id_value, replaced_cte_names))
                 if cte.alias_or_name in existing_cte_names:
-                    existing_cte = next(
-                        c for c in existing_ctes if c.alias_or_name == cte.alias_or_name
+                    existing_cte_index, existing_cte = next(
+                        (i, c)
+                        for i, c in enumerate(existing_ctes)
+                        if c.alias_or_name == cte.alias_or_name
                     )
                     if self._create_hash_from_expression(
                         existing_cte.this
@@ -707,7 +771,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         "sequence_id"
                     ) == cte.args.get("sequence_id"):
                         # Same content and same origin: this is a common ancestor CTE shared by
-                        # both branches — reuse the existing one instead of creating a duplicate.
+                        # both branches — reuse the existing one instead of creating a duplicate,
+                        # preserving optimizer safeguards from either branch on a private copy.
+                        merged_cte = _preserve_cte_safeguards(existing_cte, cte)
+                        if merged_cte is not existing_cte:
+                            existing_ctes[existing_cte_index] = merged_cte
                         continue
                     if cte is ctes[index]:
                         # Other DataFrames may share this CTE, so rename a copy. The copy goes

@@ -503,6 +503,148 @@ def test_order_by_constant_only_keeps_optimizer_safeguards():
     assert_ordered_rows(cast_src.select("a", "id").orderBy(key, "id"), [(20, 1), (10, 2)])
 
 
+def test_order_by_constant_only_keeps_safeguards_across_shared_ctes():
+    session = DuckDBSession()
+    p = session.createDataFrame([(2, 10)], "a int, b int").select(
+        F.col("a").alias("b"), F.col("b").alias("a")
+    )
+    p_sql_before = p.sql(dialect="duckdb", optimize=True)
+    left = p.select("b")
+    left_sql_before = left.sql(dialect="duckdb", optimize=True)
+
+    ids = session.createDataFrame([(1,), (2,), (3,)], "id int")
+    d = ids.orderBy("id").limit(2).where("id > 2")
+    d_sql_before = d.sql(dialect="duckdb", optimize=True)
+
+    left_j = session.createDataFrame([(1,), (2,)], "id int").alias("lhs")
+    right_j = ids.alias("rhs")
+    rj = left_j.join(right_j, left_j.id == right_j.id, "right").select(right_j.id).where("id > 1")
+
+    cast_src = session.createDataFrame([(1, 20), (2, 10)], "id int, a int")
+    ca = cast_src.select("id", F.expr("cast(a + 1 as int) * 2").alias("v"))
+
+    def check_modes(df, expected, expected_cols, ordered=True):
+        assert df.columns == expected_cols
+        results = list(get_results(df))
+        results.append([tuple(row) for row in df.session._collect(df.sql(dialect="duckdb"))])
+        for rows in results:
+            if ordered:
+                assert rows == expected
+            else:
+                assert sorted(rows) == sorted(expected)
+            assert len(rows) == len(expected)
+
+    key = F.lit(1).alias("x")
+    for k in (key, [key]):
+        right = p.orderBy(k).select("a")
+        # Both operand orders, both protected, nested reuse, and join reuse on swapped aliases
+        check_modes(left.union(right).orderBy("b"), [(2,), (10,)], ["b"])
+        check_modes(left.union(right).orderBy(F.col("b").desc()).limit(1), [(10,)], ["b"])
+        check_modes(right.union(left).orderBy("a"), [(2,), (10,)], ["a"])
+        check_modes(p.orderBy(k).select("b").union(right).orderBy("b"), [(2,), (10,)], ["b"])
+        check_modes(
+            p.select("b", "a").where("a < 0").union(p.orderBy(k)).orderBy("b"),
+            [(2, 10)],
+            ["b", "a"],
+        )
+        nested = left.union(p.select("a")).limit(0).union(left.union(right)).orderBy("b")
+        check_modes(nested, [(2,), (10,)], ["b"])
+        joined = (
+            left.alias("lx")
+            .join(right.alias("rx"), F.lit(True))
+            .select(F.col("lx.b"), F.col("rx.a"))
+        )
+        check_modes(joined, [(2, 10)], ["b", "a"], ordered=False)
+
+        # Filtered limit: excluded ID 3 must stay out across union, unionByName, intersect, empty left, count
+        for df in (
+            d.union(d.orderBy(k)),
+            d.orderBy(k).union(d),
+            d.unionByName(d.orderBy(k)),
+            d.intersect(d.orderBy(k)),
+            d.select("id").select("id").limit(0).union(d.orderBy(k)),
+        ):
+            check_modes(df, [], ["id"], ordered=False)
+            assert df.count() == 0
+        check_modes(
+            d.union(d.orderBy(k)).select(F.count("*").alias("c")),
+            [(0,)],
+            ["c"],
+            ordered=False,
+        )
+
+        # Explicit right join + filter: excluded ID 1 must stay out
+        check_modes(rj.union(rj.orderBy(k)).orderBy("id"), [(2,), (2,), (3,), (3,)], ["id"])
+        check_modes(rj.orderBy(k).union(rj).orderBy("id"), [(2,), (2,), (3,), (3,)], ["id"])
+        check_modes(
+            rj.select("id").where("id < 0").union(rj.orderBy(k)).orderBy("id"),
+            [(2,), (3,)],
+            ["id"],
+        )
+
+        # Cast arithmetic: 42 and 22, not 22 and 12
+        check_modes(
+            ca.select("id", "v").where("id < 0").union(ca.orderBy(k)).orderBy("id"),
+            [(1, 42), (2, 22)],
+            ["id", "v"],
+        )
+        check_modes(
+            ca.orderBy(k).union(ca.select("id", "v").where("id < 0")).orderBy("id"),
+            [(1, 42), (2, 22)],
+            ["id", "v"],
+        )
+
+    # Surviving plain ORDER BY on left + changed ORDER BY on right sharing a CTE keeps safeguards
+    check_modes(
+        p.orderBy("a").select("b").union(p.orderBy(["a"]).select("a")).orderBy("b"),
+        [(2,), (10,)],
+        ["b"],
+    )
+
+    # Unmodified sources/siblings and neither-protected unions stay untouched
+    assert p.sql(dialect="duckdb", optimize=True) == p_sql_before
+    assert left.sql(dialect="duckdb", optimize=True) == left_sql_before
+    assert d.sql(dialect="duckdb", optimize=True) == d_sql_before
+    assert not p.expression.meta.get("is_changed")
+    assert not left.expression.meta.get("is_changed")
+    assert not any(cte.this.meta.get("is_changed") for cte in left.expression.ctes)
+    assert not d.expression.meta.get("is_changed")
+    neither = left.union(p.select("a")).orderBy("b")
+    assert not any(node.meta.get("is_changed") for node in neither.expression.find_all())
+
+
+def test_order_by_constant_only_shared_cte_evaluates_udf_once():
+    source, calls = get_source_and_calls([3, 1, 2, 0, 0, 2, 3, 1])
+    p = source.select("id", F.expr("take(id)").alias("r")).where("r > 1")
+    empty_left = p.select("id", "r").where("id < 0")
+    key = F.lit(1).alias("x")
+
+    for k in (key, [key]):
+        for df in (
+            p.orderBy(k),
+            empty_left.union(p.orderBy(k)),
+            p.orderBy(k).union(empty_left),
+        ):
+            assert df.columns == ["id", "r"]
+            for mode in ("collect", "raw", "default", "opt"):
+                calls.clear()
+                if mode == "collect":
+                    rows = [tuple(row) for row in df.collect()]
+                elif mode == "raw":
+                    rows = [
+                        tuple(row)
+                        for row in df.session._collect(df.sql(dialect="duckdb", optimize=False))
+                    ]
+                elif mode == "default":
+                    rows = [tuple(row) for row in df.session._collect(df.sql(dialect="duckdb"))]
+                else:
+                    rows = [
+                        tuple(row)
+                        for row in df.session._collect(df.sql(dialect="duckdb", optimize=True))
+                    ]
+                assert (sorted(rows), calls) == ([(0, 3), (2, 2)], [0, 1, 2, 3])
+
+
 def test_order_by_after_union_spark_export_from_duckdb_session():
     session = DuckDBSession()
     source = session.createDataFrame([(2, 5), (1, 6), (1, 6)], "id int, b int")
