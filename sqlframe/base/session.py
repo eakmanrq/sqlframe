@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import itertools
 import logging
 import sys
 import typing as t
@@ -37,7 +38,9 @@ from sqlframe.base.transforms import (
     mark_stars_next_to_pivots,
     name_pivots,
     parse_preserving_bracket_offsets,
+    rename_lambda_parameters,
     unnest_subqueries_without_pivots,
+    use_spark_nulls_in_pivots,
 )
 from sqlframe.base.udf import _BaseUDFRegistration
 from sqlframe.base.util import (
@@ -554,16 +557,20 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 ),
                 dialect=self.input_dialect,
             )
+        has_ambiguous_names = False
         if self._is_duckdb:
+            views = {
+                table.name: self.temp_views[table.name].expression.named_selects
+                for table in expression.find_all(exp.Table)
+                if table.name in self.temp_views
+            }
+            # The view can be taken for a CTE with the same name. An error is better than its rows
+            has_ambiguous_names = any(cte.alias in views for cte in expression.find_all(exp.CTE))
             if isinstance(dialect, sqlglot.dialects.Hive):
-                views = {
-                    table.name: self.temp_views[table.name].expression.named_selects
-                    for table in expression.find_all(exp.Table)
-                    if table.name in self.temp_views
-                }
-                # The view can be taken for a CTE with the same name. An error is better than its rows
-                if not any(cte.alias in views for cte in expression.find_all(exp.CTE)):
+                if not has_ambiguous_names:
                     name_pivots(expression, views, self.catalog.get_columns, qualify)
+                use_spark_nulls_in_pivots(expression)
+                rename_lambda_parameters(expression, itertools.chain(*views.values()))
             mark_stars_next_to_pivots(expression)
         if qualify:
             expression = qualify_func(
@@ -596,6 +603,9 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
 
             if replacement_mapping:
                 expression = expression.transform(replace_temp_view_name_with_cte)
+            if has_ambiguous_names:
+                for pivot in expression.find_all(exp.Pivot):
+                    pivot.set("has_other_values", True)
 
         if isinstance(expression, exp.Select):
             df = self._create_df(expression)
