@@ -419,6 +419,22 @@ DIFFERENT = {
         "treat line breaks in another way",
         [1, 4, 9],
     ),
+    "split case-insensitively": (
+        lambda t: F.size(F.split(F.lit("a,b"), "(?i),")) == 2,
+        "uppercase and lowercase",
+        [1, 4, 9],
+    ),
+    # Spark rounds halves away from zero and selects 4 and 9.
+    "round of a double in SQL": (
+        lambda t: F.expr("round(element_at(f, 1) - 1.0) = 2"),
+        "to the even number",
+        [1, 4, 9],
+    ),
+    "cast of round in SQL": (
+        lambda t: F.expr("CAST(round(element_at(f, 1) - 1.0) AS INT) = 2"),
+        "to the even number",
+        [1, 4, 9],
+    ),
     # The locale of the database says whether `a` comes before `B`.
     "array_max of texts": (lambda t: F.array_max(t["s"]) == "a", "the locale", [1]),
     # Spark cuts the fractions off and selects 1 and 9.
@@ -548,10 +564,14 @@ SAFE = {
     "not NULL": lambda t: t["v"].isNotNull() & t["a"][1].isNotNull(),
     "split": lambda t: F.size(F.split(F.lit("a,b,c"), ",")) == 3,
     "split by a pattern": lambda t: F.size(F.split(F.lit("a, b;c"), r"\s*,\s*|;")) == 3,
+    "split by escaped backslash and b": lambda t: F.size(F.split(F.lit(r"a\bb"), r"\\b")) == 2,
+    "split by class with flag text": lambda t: F.size(F.split(F.lit("a?b"), "[(?i)]")) == 2,
     "limit of split below 0": lambda t: F.array_contains(F.split(F.lit("a,b,c"), ",", -1), "b"),
     "split before a comma": lambda t: F.size(F.split(t["words"], "(?=,)")) == 2,
     "cast of a whole number": lambda t: t["a"][0].cast("bigint").cast("string") == "30",
     "cast after floor": lambda t: F.floor(t["f"][0]).cast("int") == 3,
+    "round": lambda t: F.round(t["f"][0] - 1.0) == 3,
+    "round as int": lambda t: F.round(t["f"][0] - 1.0).cast("int") == 3,
     "cast of json": lambda t: F.length(t["j"][0].cast("string")).cast("int") == 5,
     "substring": lambda t: F.substring(t["s"][0], 1, 2) == "a",
     "division by a constant": lambda t: t["a"][0] / 2 == 15,
