@@ -26,6 +26,7 @@ from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
+from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.origin import Origin, add_hidden_columns, get_output_name, set_new_id
 from sqlframe.base.transforms import (
@@ -1558,7 +1559,20 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             # It's still the same DataFrame for the columns that come from it
             unsorted_df.join_on_uuid = self.join_on_uuid
         resolver = OrderResolver(unsorted_df, replaces_order=bool(order))
-        df, columns = resolver.resolve(cols)
+        is_unsupported = False
+        try:
+            df, columns = resolver.resolve(cols)
+        except UnsupportedOperationError:
+            if not resolver.is_plain:
+                raise
+            # A plain sort uses the name of the column then, even if it belongs to another one here
+            df, columns = self, self._ensure_and_normalize_cols(cols)
+            is_unsupported = True
+        if not resolver.is_plain and resolver.has_unsupported_limit():
+            raise UnsupportedOperationError(
+                "Cannot sort like this after a `limit()` that chose its rows by a column that isn't available"
+                " anymore. Keep that column under another name to sort by it."
+            )
         if ascending is None:
             ascending = [True] * len(columns)
         elif not isinstance(ascending, list):
@@ -1596,8 +1610,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             return result
         expression = df.expression.order_by(*order_by_columns)
         expression.args["order"].meta["unsorted"] = Origin(unsorted_df.expression, ())
-        # After DISTINCT, every name in it means a column of the projection. In the user's SQL, it may not.
-        expression.args["order"].meta.update(is_resolved=True, is_changed=resolver.is_changed)
+        expression.args["order"].meta.update(
+            is_plain=resolver.is_plain,
+            is_unsupported=is_unsupported,
+            is_changed=resolver.is_changed and not is_unsupported,
+        )
         if df is not unsorted_df:
             # The changed sort can read the same column as the projection
             expression.meta["repeats_columns"] = True
