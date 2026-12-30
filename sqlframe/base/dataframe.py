@@ -24,6 +24,7 @@ from sqlglot import lineage as sqlglot_lineage
 from sqlglot.helper import ensure_list, flatten, seq_get
 from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.scope import find_all_in_scope
 
 from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.operations import Operation, operation
@@ -429,6 +430,13 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF) if views else []
         aliases = {table.alias_or_name for table in tables if table.alias or table.args.get("db")}
 
+        def reads_outer_table(select: exp.Select, view: str) -> bool:
+            """Whether a query also reads columns of an outer table with the name of its view."""
+            columns = [column.parts for column in find_all_in_scope(select, exp.Column)]
+            names = {parts[:2][-1].name for parts in columns if parts[0].name == view}
+            known = {*view_columns[view]}
+            return not names <= known and not {"*", view} & (names | known)
+
         def hash_cte(cte: exp.CTE) -> str:
             columns = cte.args["alias"].args.get("columns") or []
             if columns:
@@ -489,6 +497,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         for name, new_name in qualifiers.items()
                         if views is None or new_name is None
                     }
+                    outer_tables = set(qualifiers)
                     sources = [node.args.get("from_"), *(node.args.get("joins") or [])]
                     for source in sources:
                         if source is None:
@@ -503,7 +512,15 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                 pivots = table.args.get("pivots") or []
                                 if views is None or hashed_name is None:
                                     pass
-                                elif not is_view or old_name in aliases:
+                                elif not is_view or (
+                                    old_name in aliases
+                                    # SQLGlot looks for all columns with this alias in the view
+                                    and (
+                                        pivots
+                                        or old_name not in outer_tables
+                                        or not reads_outer_table(node, old_name)
+                                    )
+                                ):
                                     named = pivots and pivots[-1].unpivot and pivots[-1].alias
                                     columns = pivots[-1].find_all(exp.Column) if named else []
                                     # Columns and hints can still use this name. SQLGlot can't

@@ -942,6 +942,25 @@ def test_names_of_an_unqualified_query(session, source, columns, query):
         assert session._conn.execute(sql).fetchall() == [(7,)]
 
 
+@pytest.mark.parametrize("dialect", ["spark", "duckdb"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT (SELECT MAX(src.y) FROM src) AS y FROM (SELECT 7 AS y) AS src",
+        "SELECT src.y FROM (SELECT 7 AS y) AS src WHERE 7 IN (SELECT src.x * src.y FROM src)",
+    ],
+)
+def test_column_that_only_an_outer_table_with_the_name_of_a_view_has(session, query, dialect):
+    session.sql("SELECT 1 AS x").createOrReplaceTempView("src")
+
+    df = session.sql(query, dialect=dialect, qualify=False)
+
+    assert df.collect() == [(7,)]
+    for optimize in (True, False):
+        sql = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(sql).fetchall() == [(7,)]
+
+
 def test_outer_table_in_a_database_with_the_name_of_a_view(session):
     session._conn.execute("CREATE SCHEMA a")
     session._conn.execute("CREATE TABLE a.t AS SELECT 7 AS s")
