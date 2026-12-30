@@ -1,6 +1,6 @@
 """
-Find list functions, casts, substrings and divisions that can return something else on DuckDB or
-Postgres than in Spark.
+Find list functions, comparisons of structs, casts, substrings and divisions that can return
+something else on DuckDB or Postgres than in Spark.
 
 This is for an UPDATE, DELETE or MERGE with a lookup that SQLFrame corrects. Many of these found no
 rows before, and could now write the wrong ones. Queries and other statements don't need it.
@@ -48,7 +48,7 @@ COMPARISONS: t.Dict[t.Type[exp.Expr], t.Callable[[t.Any, t.Any], bool]] = {
 }
 # These depend on which value, or which element of an array, comes first in a sorted list.
 SORTS_VALUES = (
-    *(exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Greatest, exp.Least),
+    *(exp.Between, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Greatest, exp.Least),
     *(exp.Max, exp.Min, exp.Ordered),
 )
 SORTS_ELEMENTS = (exp.ArrayMax, exp.ArrayMin, exp.ArraySort, SORT_ARRAY)
@@ -61,25 +61,35 @@ RETURNS_TEXT = (
     *(exp.JSONExtractScalar, exp.Left, exp.Pad, exp.RegexpExtract, exp.RegexpReplace),
     *(exp.Right, exp.SplitPart),
 )
-# A text is cast to a number or date if one of these compares it with that.
-COMPARES_VALUES = (*COMPARISONS, exp.Between, exp.In, exp.NullSafeEQ)
+# With `CASE value WHEN ...`, everything that compares values
+COMPARES_VALUES = (*COMPARISONS, exp.Between, exp.In, exp.Nullif, exp.NullSafeEQ)
 # Numbers, booleans and dates that every engine reads in the same way
 PLAIN_TEXT = re.compile(r"[+-]?\d+$|true$|false$|\d{4}-\d\d?-\d\d?($|[ T])", re.IGNORECASE)
+# In a pattern: `\b`, and lookarounds such as `(?<=a)` and `(?=a)`. The first group is another escape.
+_REST = r"[=!](\\.|\((\\.|[^()\\])*\)|[^()\\])*\)"
+LOOKBEHIND = re.compile(r"(\\[^bB])|\\[bB]|\(\?<" + _REST)
+LOOKAHEAD = re.compile(r"(\\.)|\(\?" + _REST)
+WORD_EDGE = re.compile(r"(?<!\\)(\\\\)*\\[bB]")
+TEXT_START = re.compile(r"(?<!\\)(\\\\)*(\\A|(?<!\[)\^)")
 
 LOOKS_DIFFERENT = "an array, map, struct, double or binary value looks different as text"
 IS_OTHER_DATE = "a text such as `2024/01/05` is a date there, but not in Spark"
 
 
 def get_difference(
-    node: exp.Expr, session: _BaseSession, condition: t.Optional[exp.Expr] = None
+    node: exp.Expr,
+    session: _BaseSession,
+    condition: t.Optional[exp.Expr] = None,
+    only_lists: bool = False,
 ) -> t.Optional[str]:
     """
     Get the reason if a function, operator or lookup can return something else than in Spark, and
     that can change the condition that it's in. Without a condition, it's in a value that a
     statement stores.
 
-    This knows the list functions that SQLFrame has for DuckDB and Postgres, casts, substring() and
-    divisions. It knows no other functions and no other engines.
+    This knows the list functions that SQLFrame has for DuckDB and Postgres and, without
+    `only_lists`, comparisons of structs, casts, substring() and divisions. It knows no other
+    functions and no other engines.
     """
     if DIFFERENCE in node.meta:
         return node.meta[DIFFERENCE]
@@ -87,12 +97,14 @@ def get_difference(
     if not is_duckdb and not session._is_postgres:
         return None
     get_engine_difference = _get_duckdb_difference if is_duckdb else _get_postgres_difference
+    difference = _get_shared_difference(node, condition) or get_engine_difference(node, condition)
+    if difference or only_lists:
+        return difference
     return (
-        _get_shared_difference(node, condition)
+        _get_struct_difference(node, condition, is_duckdb)
         or _get_cast_difference(node, is_duckdb)
         or _get_substring_difference(node, is_duckdb)
         or _get_division_difference(node, condition, is_duckdb)
-        or get_engine_difference(node, condition)
     )
 
 
@@ -141,18 +153,43 @@ def _get_shared_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
         if (can_be_null or _can_be_empty(node)) and _can_change(node, condition, None, []):
             return "`collect_list` and `collect_set` return NULL instead of an empty array"
 
-    sorts_arrays = isinstance(node, SORTS_VALUES) and node.this.is_type(ARRAY)
-    if isinstance(node, SORTS_ELEMENTS) or name == "LIST_SORT":
-        sorts_arrays = _has_arrays(node.expressions[0] if name else node.this)
-    if sorts_arrays:
+    if _sorts(node, ARRAY):
         return "arrays are in another order if an element is NULL"
     return None
 
 
+def _get_struct_difference(
+    node: exp.Expr, condition: t.Optional[exp.Expr], is_duckdb: bool
+) -> t.Optional[str]:
+    """Get the reason if structs, or rows such as `(a, b)`, aren't compared as in Spark."""
+    if _sorts(node, TYPE.STRUCT) and (is_duckdb or not isinstance(node, COMPARES_VALUES)):
+        return "structs are in another order if a field is NULL"
+    values = _get_compared_values(node)
+    if is_duckdb:
+        fields = {
+            tuple(field.name.lower() for field in value.type.find_all(exp.Identifier))
+            for value in values
+            if value.type and not isinstance(value, (exp.Null, exp.Tuple))
+        }
+        return "structs are compared by the names of their fields" if len(fields) > 1 else None
+
+    if not any(map(_is_struct, values)) or isinstance(node, exp.NullSafeEQ):
+        return None
+    if isinstance(node, exp.In) and node.args.get("query"):
+        return None  # Spark returns NULL for these too.
+    # If one side has no NULL, Spark returns false for a field that is NULL on the other side.
+    has_constants = _is_constant(values[0]) or all(map(_is_constant, values[1:]))
+    if isinstance(node, (exp.EQ, exp.In)) and has_constants:
+        if not _can_change(node, condition, None, False):
+            return None
+    return "a comparison of structs is NULL if one of their fields is"
+
+
 def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
     """Get the reason if a cast isn't the same as in Spark, also where SQL has no `CAST` for it."""
-    if isinstance(node, COMPARES_VALUES):
-        first, *others = node.iter_expressions()
+    values = _get_compared_values(node)
+    if values:
+        first, *others = values
         for value, other in [(first, x) for x in others] + [(x, first) for x in others]:
             if _is_text(value) and not _is_plain_text(value):
                 if other.is_type(*exp.DataType.TEMPORAL_TYPES):
@@ -289,6 +326,8 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
             return "`concat` returns the other array instead of NULL if an array is NULL"
     if isinstance(node, exp.ConcatWs) and any(x.is_type(ARRAY) for x in node.expressions):
         return "`concat_ws` doesn't join the elements of an array"
+    if _get_name(node) == "REGEXP_SPLIT_TO_ARRAY" and WORD_EDGE.search(node.expressions[1].name):
+        return "`\\b` in a pattern isn't the edge of a word"
     if isinstance(node, exp.ArrayRemove) and not _is_constant(node.expression):
         return "`array_remove` returns an array instead of NULL if the value is NULL"
     if isinstance(node, exp.GenerateSeries) and not isinstance(node.parent, exp.Table):
@@ -370,6 +409,9 @@ def _get_duckdb_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
     if isinstance(node, exp.RegexpSplit) and _get_constant(node.expression) == "":
         if _get_duckdb_version() >= (2, 0, 1) and _can_change(node, condition, [], [""]):
             return "`split` returns no elements for an empty text"
+    if isinstance(node, exp.RegexpSplit) and _get_duckdb_version() < (2,):
+        if any(x.search(node.expression.name) for x in (TEXT_START, WORD_EDGE)):
+            return "`split` takes the end of a match for the start of the text before DuckDB 2.0"
     if isinstance(node, exp.RegexpExtractAll) and _can_have_empty_group(node):
         if _can_change(node, condition, [None], [""]):
             return "`regexp_extract_all` returns NULL for a group that matches nothing"
@@ -427,9 +469,32 @@ def _get_constant(node: exp.Expr) -> t.Any:
 
 
 def _is_constant(node: exp.Expr) -> bool:
-    if isinstance(node, exp.Array):
+    if isinstance(node, (exp.Array, exp.Struct, exp.Tuple)):
         return all(map(_is_constant, node.expressions))
     return _get_constant(node) is not None
+
+
+def _get_compared_values(node: exp.Expr) -> t.List[exp.Expr]:
+    """Get the values that a comparison, nullif() or `CASE value WHEN ...` compares."""
+    if isinstance(node, exp.Case):
+        return [node.this, *(case.this for case in node.args["ifs"])] if node.this else []
+    return list(node.iter_expressions()) if isinstance(node, COMPARES_VALUES) else []
+
+
+def _sorts(node: exp.Expr, dtype: exp.DataType.Type) -> bool:
+    """Whether a comparison or function depends on the order of arrays or structs."""
+    name = _get_name(node)
+    if isinstance(node, SORTS_ELEMENTS) or name == "LIST_SORT":
+        array = node.expressions[0] if name else node.this
+        return bool(array.type) and any(x.is_type(dtype) for x in array.type.expressions)
+    if not isinstance(node, SORTS_VALUES):
+        return False
+    return _is_struct(node.this) if dtype is TYPE.STRUCT else node.this.is_type(dtype)
+
+
+def _is_struct(value: exp.Expr) -> bool:
+    """Whether this is a struct or a row such as `(a, b)`, which Spark takes for one."""
+    return value.is_type(TYPE.STRUCT) or isinstance(value.unnest(), exp.Tuple)
 
 
 def _is_text(value: t.Optional[exp.Expr]) -> bool:
@@ -598,10 +663,23 @@ def _can_count_down(series: exp.Expr) -> bool:
 
 
 def _can_match_nothing(pattern: exp.Expr) -> bool:
-    """Whether a pattern such as `,?` can match an empty text. An empty pattern is an exception."""
+    """
+    Whether a pattern such as `,?` can match an empty text at the end or right after a match.
+
+    An empty pattern is an exception.
+    """
     text = _get_constant(pattern)
+    if text == "":
+        return False
     try:
-        return text != "" and any(not match.group() for match in re.finditer(text, "a"))
+        # What a pattern needs around a match can be there, so look at the rest of it.
+        after_any = LOOKBEHIND.sub(r"\1", text)
+        alone = LOOKAHEAD.sub(r"\1", after_any)
+        return (
+            bool(re.compile(after_any).match("a", 1))
+            or (alone != "" and bool(re.match(alone, "")))
+            or bool(re.search(r"\(\?<?[=!]", alone))
+        )
     except (TypeError, re.error):
         return True
 
