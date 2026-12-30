@@ -1,5 +1,5 @@
 """
-What sqlframe/base/differences.py knows about the list functions, checked in the engines.
+What sqlframe/base/differences.py knows about functions and operators, checked in the engines.
 
 PySpark runs these cases too, so the expected values are what Spark returns. If a case fails because
 DuckDB or Postgres returns the same now, its rule can go.
@@ -7,12 +7,16 @@ DuckDB or Postgres returns the same now, its rule can go.
 
 from __future__ import annotations
 
+import datetime
+import re
 import typing as t
 
 import duckdb
 import pytest
+import sqlglot
 from pyspark.sql import SparkSession as PySparkSession
 from sqlglot import exp
+from sqlglot.optimizer.qualify import qualify
 from sqlglot.schema import MappingSchema
 
 from sqlframe.base.differences import (
@@ -35,15 +39,22 @@ TYPES = {
     "z": "array<int>",
     "n": "int",
     "v": "array<array<int>>",
+    "d": "double",
+    "s": "string",
+    "k": "decimal(10, 2)",
 }
-# get_result() empties `z`, because Postgres can't create a DataFrame with an empty array.
-ROW = (1, [30, 10, 20], [701, None], None, [7], None, [[10, 20], [30, 40], [50, 60]])
+# get_result() empties `z`, because Postgres can't create a DataFrame with an empty array, and adds
+# `k`, because SQLFrame's createDataFrame() can't read a type with a comma.
+ROW = (1, [30, 10, 20], [701, None], None, [7], None, [[10, 20], [30, 40], [50, 60]], 2.7, "2.7")
 
 BOTH = ("duckdb", "postgres")
 DUCKDB_VERSION = tuple(map(int, duckdb.__version__.split(".")[:3]))
 DUCKDB_BEFORE_2 = ("duckdb",) if DUCKDB_VERSION < (2,) else ()
 DUCKDB_FROM_2_0_1 = ("duckdb",) if DUCKDB_VERSION >= (2, 0, 1) else ()
+# Some versions of SQLGlot write a check for lengths below 0.
+CHECKS_LENGTH = "negative_length_returns_empty" in sqlglot.parse_one("left(s, 1)", "spark").args
 FIVE = lambda F: F.array(F.lit(5))
+ZERO = lambda F: F.col("id") - 1
 
 
 def only(F, *engines: str):
@@ -74,6 +85,12 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
     "order of arrays": (
         lambda F: F.col("b") < F.array(F.lit(701), F.lit(5)),
         True,
+        BOTH,
+        "in another order",
+    ),
+    "arrays in between": (
+        lambda F: F.col("b").between(F.array(F.lit(701), F.lit(5)), F.array(F.lit(702))),
+        False,
         BOTH,
         "in another order",
     ),
@@ -292,6 +309,71 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "in another order",
     ),
+    "structs with other fields": (
+        lambda F: only(F, "duckdb").struct("id") == F.struct(F.col("id").alias("x")),
+        True,
+        ("duckdb",),
+        "names of their fields",
+    ),
+    "structs with other fields in a list": (
+        lambda F: only(F, "duckdb").struct("id").isin(F.struct(F.col("id").alias("x"))),
+        True,
+        ("duckdb",),
+        "names of their fields",
+    ),
+    "structs with other fields in nullif": (
+        lambda F: only(F, "duckdb").nullif(F.struct("id"), F.struct(F.col("id").alias("x"))),
+        None,
+        ("duckdb",),
+        "names of their fields",
+    ),
+    "structs with other fields in arrays": (
+        lambda F: (
+            only(F, "duckdb").array(F.struct("id")) == F.array(F.struct(F.col("id").alias("x")))
+        ),
+        True,
+        ("duckdb",),
+        "names of their fields",
+    ),
+    "order of structs": (
+        lambda F: only(F, "duckdb").struct("n") < F.struct(F.col("id").alias("n")),
+        True,
+        ("duckdb",),
+        "in another order",
+    ),
+    "greatest struct": (
+        lambda F: (
+            only(F, "duckdb")
+            .greatest(F.struct("n"), F.struct(F.col("id").alias("n")))
+            .getField("n")
+        ),
+        1,
+        ("duckdb",),
+        "in another order",
+    ),
+    "array_max of structs": (
+        lambda F: (
+            only(F, "duckdb")
+            .array_max(F.array(F.struct("n"), F.struct(F.col("id").alias("n"))))
+            .getField("n")
+        ),
+        1,
+        ("duckdb",),
+        "in another order",
+    ),
+    "order of rows in SQL": (lambda F: F.expr("(id, n) < (1, 5)"), True, BOTH, "field"),
+    "rows in SQL": (
+        lambda F: only(F, "postgres").expr("(id, n) = (id, n)"),
+        True,
+        ("postgres",),
+        "is NULL",
+    ),
+    "row that isn't the same in SQL": (
+        lambda F: only(F, "postgres").expr("(id, n) != (1, 5)"),
+        True,
+        ("postgres",),
+        "is NULL",
+    ),
     "array_join": (
         lambda F: F.array_join(F.array(F.lit(None).cast("string")), ","),
         "",
@@ -327,6 +409,269 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         [701, None],
         ("duckdb",),
         "`array_intersect`",
+    ),
+    "double as int": (lambda F: F.col("d").cast("int"), 2, BOTH, "rounds a fraction"),
+    "decimal as bigint": (lambda F: F.col("k").cast("bigint"), 5, BOTH, "rounds a fraction"),
+    "quotient as int": (lambda F: (F.lit(5) / F.lit(3)).cast("int"), 1, BOTH, "rounds a fraction"),
+    "doubles as ints": (
+        lambda F: F.array("d", "d").cast("array<int>"),
+        [2, 2],
+        BOTH,
+        "rounds a fraction",
+    ),
+    "map of doubles as ints": (
+        lambda F: only(F, "duckdb").create_map(F.lit("x"), F.col("d")).cast("map<string,int>")["x"],
+        2,
+        ("duckdb",),
+        "rounds a fraction",
+    ),
+    "field of a struct as int": (
+        lambda F: only(F, "duckdb").struct(F.col("d").alias("x")).cast("struct<x:int>")["x"],
+        2,
+        ("duckdb",),
+        "rounds a fraction",
+    ),
+    "int in round in SQL": (
+        lambda F: F.expr("round(int(d), 1)"),
+        2,
+        BOTH,
+        "rounds a fraction",
+    ),
+    "text as int": (
+        lambda F: only(F, "duckdb").col("s").cast("int"),
+        2,
+        ("duckdb",),
+        "rounds a fraction",
+    ),
+    "text compared with an int": (
+        lambda F: only(F, "duckdb").col("s") == 3,
+        False,
+        ("duckdb",),
+        "is rounded",
+    ),
+    "text compared with a decimal": (
+        lambda F: only(F, "duckdb").lit("2.74") == 2.7,
+        False,
+        ("duckdb",),
+        "is rounded",
+    ),
+    "float compared with a number": (
+        lambda F: only(F, "duckdb").col("s").cast("float") == 2.7,
+        False,
+        ("duckdb",),
+        "`float`",
+    ),
+    "float compared with a decimal": (
+        lambda F: only(F, "duckdb").col("k") > F.col("k").cast("float"),
+        True,
+        ("duckdb",),
+        "`float`",
+    ),
+    "text in ints": (
+        lambda F: only(F, "duckdb").col("s").isin(1, 3),
+        False,
+        ("duckdb",),
+        "is rounded",
+    ),
+    "text in nullif with an int": (
+        lambda F: only(F, "duckdb").nullif(F.col("s"), F.lit(3)),
+        "2.7",
+        ("duckdb",),
+        "is rounded",
+    ),
+    "text in a case with an int in SQL": (
+        lambda F: only(F, "duckdb").expr("CASE s WHEN 3 THEN 1 ELSE 0 END"),
+        0,
+        ("duckdb",),
+        "is rounded",
+    ),
+    "int as tinyint": (
+        lambda F: only(F, "postgres").lit(300).cast("tinyint"),
+        44,
+        ("postgres",),
+        "`tinyint`",
+    ),
+    "double as decimal": (
+        lambda F: F.col("d").cast("decimal").cast("string"),
+        "3",
+        BOTH,
+        "`decimal(10, 0)`",
+    ),
+    "bigint as decimal": (
+        lambda F: F.lit(12345678901).cast("bigint").cast("decimal"),
+        None,
+        BOTH,
+        "`decimal(10, 0)`",
+    ),
+    "double as decimal(10, 2)": (
+        lambda F: only(F, "duckdb").lit(1.005).cast("double").cast("decimal(10, 2)").cast("string"),
+        "1.01",
+        ("duckdb",),
+        "last digit",
+    ),
+    "double as decimal(10, 2) on Postgres": (
+        lambda F: (
+            only(F, "postgres")
+            .lit(0.8049999999999999)
+            .cast("double")
+            .cast("decimal(10, 2)")
+            .cast("string")
+        ),
+        "0.80",
+        ("postgres",),
+        "last digit",
+    ),
+    "double as text": (
+        lambda F: F.lit(1e7).cast("double").cast("string"),
+        "1.0E7",
+        BOTH,
+        "as text",
+    ),
+    "double in concat": (
+        lambda F: F.concat(F.lit(1e7).cast("double"), F.lit("%")),
+        "1.0E7%",
+        BOTH,
+        "as text",
+    ),
+    "double in || in SQL": (
+        lambda F: F.expr("(d * 1e7) || '%'"),
+        "2.7E7%",
+        BOTH,
+        "as text",
+    ),
+    "binary as text": (
+        lambda F: F.expr("CAST(X'C3A9' AS STRING)"),
+        "é",
+        BOTH,
+        "as text",
+    ),
+    "text as varchar(2)": (
+        lambda F: only(F, "postgres").col("s").cast("varchar(2)"),
+        "2.7",
+        ("postgres",),
+        "a longer text",
+    ),
+    "text as date": (
+        lambda F: F.lit("2024/01/05").cast("date"),
+        None,
+        BOTH,
+        "`2024/01/05`",
+    ),
+    "text as timestamp": (
+        lambda F: F.lit("2024/01/05").cast("timestamp"),
+        None,
+        BOTH,
+        "`2024/01/05`",
+    ),
+    "to_date": (lambda F: F.to_date(F.lit("2024/01/05")), None, BOTH, "`2024/01/05`"),
+    "text compared with a date": (
+        lambda F: F.lit(datetime.date(2024, 1, 5)) == "2024/01/05",
+        None,
+        BOTH,
+        "`2024/01/05`",
+    ),
+    "text as boolean": (
+        lambda F: only(F, "postgres").lit("on").cast("boolean"),
+        None,
+        ("postgres",),
+        "`on`",
+    ),
+    "substring from 0": (lambda F: F.substring("s", 0, 2), "2.", BOTH, "`substring`"),
+    "substring from a column": (
+        lambda F: F.col("s").substr(ZERO(F), F.lit(2)),
+        "2.",
+        BOTH,
+        "`substring`",
+    ),
+    "substring from the end": (
+        lambda F: F.substring("s", -2, 2),
+        ".7",
+        ("postgres",),
+        "`substring`",
+    ),
+    "substring with a length below 0": (
+        lambda F: only(F, "duckdb").substring("s", 2, -1),
+        "",
+        ("duckdb",),
+        "`substring`",
+    ),
+    "substring in SQL": (
+        lambda F: F.expr("substring(s, 0, 2)"),
+        "2.",
+        BOTH if SQLGLOT_VERSION < (30, 31) else ("postgres",),
+        "`substring`",
+    ),
+    "substring from the end in SQL": (
+        lambda F: F.expr("substring(s, -2)"),
+        ".7",
+        ("postgres",),
+        "`substring`",
+    ),
+    "left of a text that isn't found": (
+        lambda F: F.left(F.col("s"), F.instr("s", ",") - 1),
+        "",
+        BOTH,
+        "`left`",
+    ),
+    "right with a length below 0": (
+        lambda F: F.right(F.col("s"), F.lit(-1)),
+        "",
+        BOTH,
+        "`right`",
+    ),
+    "left with a length below 0 in SQL": (
+        lambda F: F.expr("left(s, id - 2)"),
+        "",
+        () if CHECKS_LENGTH else BOTH,
+        "`left`",
+    ),
+    "division by 0": (
+        lambda F: only(F, "duckdb").col("d") / ZERO(F),
+        None,
+        ("duckdb",),
+        "division by 0",
+    ),
+    "division by 0 in SQL": (
+        lambda F: only(F, "duckdb").expr("d / (id - 1)"),
+        None,
+        ("duckdb",) if SQLGLOT_VERSION < (30, 15) else (),
+        "division by 0",
+    ),
+    "division by 0 in a case with a value in SQL": (
+        lambda F: only(F, "duckdb").expr("CASE false WHEN id - 1 != 0 THEN d / (id - 1) END"),
+        None,
+        ("duckdb",) if SQLGLOT_VERSION < (30, 15) else (),
+        "division by 0",
+    ),
+    "division by 0 in the default of a case with a value in SQL": (
+        lambda F: only(F, "duckdb").expr("CASE false WHEN id - 1 = 0 THEN d ELSE d / (id - 1) END"),
+        None,
+        ("duckdb",) if SQLGLOT_VERSION < (30, 15) else (),
+        "division by 0",
+    ),
+    "remainder of 0": (
+        lambda F: only(F, "duckdb").col("d") % ZERO(F),
+        None,
+        ("duckdb",),
+        "division by 0",
+    ),
+    "remainder of 0 in SQL": (
+        lambda F: only(F, "duckdb").expr("d % (id - 1)"),
+        None,
+        ("duckdb",) if SQLGLOT_VERSION < (30, 31) else (),
+        "division by 0",
+    ),
+    "div of a decimal": (
+        lambda F: only(F, "duckdb").expr("k div 2"),
+        2,
+        ("duckdb",),
+        "decimal",
+    ),
+    "div with a constant that is a decimal": (
+        lambda F: only(F, "duckdb").expr("5 div 1.5"),
+        3,
+        ("duckdb",),
+        "decimal",
     ),
 }
 # DuckDB and Postgres return the same as Spark for these.
@@ -369,6 +714,100 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
         lambda F: F.sort_array(F.array_distinct(F.array(F.lit(5), F.lit(10), F.lit(5)))),
         [5, 10],
     ),
+    "structs with the same fields": (
+        lambda F: only(F, "duckdb").struct("id", "n") == F.struct("id", F.col("n").alias("N")),
+        True,
+    ),
+    "rows on DuckDB": (lambda F: only(F, "duckdb").expr("(id, n) = struct(id, n)"), True),
+    "struct that is NULL": (
+        lambda F: only(F, "duckdb").struct("id").eqNullSafe(F.lit(None)),
+        False,
+    ),
+    "rows with <=>": (lambda F: F.expr("(id, n) <=> (id, n)"), True),
+    "int as other types": (
+        lambda F: F.concat(F.col("id").cast("bigint").cast("string"), F.col("id").cast("string")),
+        "11",
+    ),
+    "int as decimal": (lambda F: F.col("id").cast("decimal"), 1),
+    "decimal as double": (lambda F: F.col("k").cast("double"), 5.7),
+    "decimal as decimal(10, 1)": (
+        lambda F: F.col("k").cast("decimal(10, 1)").cast("string"),
+        "5.7",
+    ),
+    "decimal as text": (lambda F: F.col("k").cast("string"), "5.70"),
+    "text as double": (lambda F: F.col("s").cast("double"), 2.7),
+    "text as decimal(10, 2)": (
+        lambda F: F.col("s").cast("decimal(10, 2)").cast("string"),
+        "2.70",
+    ),
+    "regexp_replace as decimal(10, 2)": (
+        lambda F: F.regexp_replace("s", ",", "").cast("decimal(10, 2)").cast("string"),
+        "2.70",
+    ),
+    "date_format as int": (
+        lambda F: F.date_format(F.lit(datetime.date(2024, 1, 5)), "yyyyMM").cast("int"),
+        202401,
+    ),
+    "regexp_replace as int on Postgres": (
+        lambda F: only(F, "postgres").regexp_replace("s", "[.].*", "").cast("int"),
+        2,
+    ),
+    "text as int on Postgres": (
+        lambda F: only(F, "postgres").substring("s", 1, 1).cast("int"),
+        2,
+    ),
+    "text of an int as int": (lambda F: F.col("id").cast("string").cast("int"), 1),
+    "floor as int": (lambda F: F.floor("d").cast("int"), 2),
+    "ceil as int": (lambda F: F.ceil("d").cast("int"), 3),
+    "round as int": (lambda F: F.round("d").cast("int"), 3),
+    "round": (lambda F: F.round("d", 1).cast("double"), 2.7),
+    "constant as date": (
+        lambda F: F.lit("2024-01-05").cast("date"),
+        datetime.date(2024, 1, 5),
+    ),
+    "date compared with a constant": (
+        lambda F: F.lit(datetime.date(2024, 1, 5)) == "2024-01-05",
+        True,
+    ),
+    "int compared with a constant": (lambda F: F.col("id") == "1", True),
+    "float compared with other numbers": (
+        lambda F: (F.col("s").cast("float") > 2.5) & (F.col("s").cast("float") != F.col("d")),
+        True,
+    ),
+    "NULL as int": (lambda F: F.lit(None).cast("int"), None),
+    "substring": (lambda F: F.substring("s", 1, 2), "2."),
+    "substring from the end on DuckDB": (
+        lambda F: only(F, "duckdb").substring("s", -2, 2),
+        ".7",
+    ),
+    "substring after a text": (
+        lambda F: F.col("s").substr(F.instr("s", ".") + 1, F.length("s")),
+        "7",
+    ),
+    "left and right": (
+        lambda F: F.concat(F.left(F.col("s"), F.lit(1)), F.right(F.col("s"), F.length("s"))),
+        "22.7",
+    ),
+    "overlay": (lambda F: F.overlay("s", F.lit("x"), F.lit(2)), "2x7"),
+    "division": (lambda F: F.col("id") / F.lit(2), 0.5),
+    "division by a size": (
+        lambda F: F.col("id") / (F.size(F.array(F.lit(5), F.lit(6), F.lit(7))) + 1),
+        0.25,
+    ),
+    "division by greatest": (lambda F: F.col("d") / F.greatest(ZERO(F), F.lit(1)), 2.7),
+    "try_divide": (lambda F: F.try_divide(F.col("d"), ZERO(F)), None),
+    "try_divide of ints": (lambda F: F.try_divide(F.col("id"), F.lit(2)), 0.5),
+    "division by nullif": (lambda F: F.col("d") / F.nullif(ZERO(F), F.lit(0)), None),
+    "checked division": (lambda F: F.when(ZERO(F) != 0, F.col("d") / ZERO(F)), None),
+    "checked division in otherwise": (
+        lambda F: F.when(ZERO(F) == 0, 5.5).otherwise(F.col("d") / ZERO(F)).cast("double"),
+        5.5,
+    ),
+    "checked division in SQL": (
+        lambda F: F.expr("CAST(if(id - 1 = 0, 5.5, d / (id - 1)) AS DOUBLE)"),
+        5.5,
+    ),
+    "remainder of ints": (lambda F: F.col("id") % F.lit(2), 1),
 }
 # (condition, whether Spark selects the row, the engines that do the opposite)
 CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
@@ -416,13 +855,78 @@ CONDITIONS: t.Dict[str, t.Tuple[t.Callable, bool, t.Tuple[str, ...]]] = {
     ),
     "position above 0": (lambda F: F.array_position("e", 5) > 0, False, ()),
     "position of 0": (lambda F: F.array_position("e", 5) == 0, False, BOTH),
+    "row in a list": (lambda F: F.expr("(id, n) in ((1, 5), (2, 6))"), False, ()),
+    "row that isn't in a list with NULL": (
+        lambda F: F.expr("(id, n) in ((1, 5), (id, n))"),
+        True,
+        ("postgres",),
+    ),
+    "row not in a list": (lambda F: ~F.expr("(id, n) in ((1, 5), (2, 6))"), True, ("postgres",)),
+    "quotient of a decimal": (lambda F: F.col("k") / 3 == 1.9, True, BOTH),
+    "try_divide of a decimal": (lambda F: F.try_divide(F.col("k"), F.lit(3)) == 1.9, True, BOTH),
+    "quotient of a constant that is a decimal in SQL": (
+        lambda F: F.expr("id / 3.0 = 0.333333"),
+        True,
+        BOTH,
+    ),
+    "quotient above a number": (
+        lambda F: only(F, "duckdb").col("d") / ZERO(F) > 25,
+        False,
+        ("duckdb",),
+    ),
+    "quotient below a number": (
+        lambda F: -only(F, "duckdb").col("d") / ZERO(F) < 25,
+        False,
+        ("duckdb",),
+    ),
+    "quotient that is a number": (
+        lambda F: only(F, "duckdb").col("d") / ZERO(F) == 25,
+        False,
+        (),
+    ),
+    "quotient that isn't a number": (
+        lambda F: ~(only(F, "duckdb").col("d") / ZERO(F) == 25),
+        False,
+        ("duckdb",),
+    ),
+    "checked quotient": (
+        lambda F: (ZERO(only(F, "duckdb")) != 0) & (F.col("id") > 0) & (F.col("d") / ZERO(F) > 25),
+        False,
+        (),
+    ),
+    "checked quotient on the left": (
+        lambda F: ~((only(F, "duckdb").col("d") / ZERO(F) > 25) & (ZERO(F) > 0)),
+        True,
+        (),
+    ),
+    "quotient or check": (
+        lambda F: (ZERO(only(F, "duckdb")) == 0) | ~(F.col("d") / ZERO(F) > 25),
+        True,
+        (),
+    ),
+    "quotient with another check": (
+        lambda F: (F.col("id") != 0) & (only(F, "duckdb").col("d") / ZERO(F) > 25),
+        False,
+        ("duckdb",),
+    ),
+    "quotient with a check for 0": (
+        lambda F: (ZERO(F) >= 0) & (only(F, "duckdb").col("d") / ZERO(F) > 25),
+        False,
+        ("duckdb",),
+    ),
+    "remainder above a number": (
+        lambda F: only(F, "duckdb").col("d") % ZERO(F) > 25,
+        False,
+        ("duckdb",),
+    ),
 }
 
 
 def get_result(session, value, condition=None):
-    names, types = zip(*TYPES.items())
-    df = session.createDataFrame([ROW], ", ".join(f"{n} {x}" for n, x in zip(names, types)))
-    df = df.withColumn("z", Functions(session).array_remove("z", 7))
+    F, schema = Functions(session), [f"{name} {type_}" for name, type_ in TYPES.items()]
+    df = session.createDataFrame([ROW], ", ".join(schema[: len(ROW)]))
+    df = df.withColumn("z", F.array_remove("z", 7))
+    df = df.withColumn("k", F.lit("5.70").cast(TYPES["k"]))
     df = df if condition is None else df.where(condition)
     try:
         return [row[0] for row in df.select(value.alias("r")).collect()]
@@ -432,18 +936,24 @@ def get_result(session, value, condition=None):
         pytest.skip("DuckDB raises an error for this function with an older version")
 
 
-def get_differences(session, value, is_condition: bool = False) -> t.List[str]:
+def get_differences(session, value, is_condition: bool = False, **kwargs) -> t.List[str]:
     """Get the differences that are known for a column or for the query of a DataFrame."""
     expression = value.expression.unalias().copy()
-    for column in expression.find_all(exp.Column):
-        if column.name in TYPES:
-            column.type = exp.DataType.build(TYPES[column.name], dialect="spark")
-    annotator = ContainerTypeAnnotator(schema=MappingSchema(), overwrite_types=False)
-    expression = annotator.annotate(expression)
+    if isinstance(expression, exp.Select):
+        expression = qualify(expression, validate_qualify_columns=False)
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
+    else:
+        for column in expression.find_all(exp.Column):
+            if column.name in TYPES:
+                column.type = exp.DataType.build(TYPES[column.name], dialect="spark")
+        annotator = ContainerTypeAnnotator(schema=MappingSchema(), overwrite_types=False)
+        # It skips what has a type, and with a cast everything below it.
+        for part in (*(cast.this for cast in expression.find_all(exp.Cast)), expression):
+            annotator.annotate(part)
     if session._is_duckdb:
         mark_positions_of_lambdas(expression)
     condition = expression if is_condition else None
-    differences = (get_difference(node, session, condition) for node in expression.walk())
+    differences = (get_difference(x, session, condition, **kwargs) for x in expression.walk())
     return [difference for difference in differences if difference]
 
 
@@ -460,9 +970,19 @@ def check_query(session, df, expected, engines) -> None:
 @pytest.fixture
 def session(get_engine_session_and_spark):
     session = get_engine_session_and_spark()
-    if not isinstance(session, (PySparkSession, DuckDBSession, PostgresSession)):
-        pytest.skip("Only the functions of DuckDB and Postgres are known")
-    return session
+    if not isinstance(session, PySparkSession):
+        if not isinstance(session, (DuckDBSession, PostgresSession)):
+            pytest.skip("Only the functions of DuckDB and Postgres are known")
+        yield session
+        return
+    # In ANSI mode, Spark raises an error where it otherwise returns NULL, such as for `x / 0`.
+    settings = ("spark.sql.ansi.enabled", "spark.sql.legacy.sizeOfNull")
+    before = [session.conf.get(setting) for setting in settings]
+    for setting in settings:
+        session.conf.set(setting, "false")
+    yield session
+    for setting, value in zip(settings, before):
+        session.conf.set(setting, value)
 
 
 @pytest.mark.parametrize("function, expected, engines, reason", DIFFERENT.values(), ids=DIFFERENT)
@@ -487,6 +1007,70 @@ def test_function_with_the_same_result(session, function, expected):
     assert get_result(session, value) == [expected]
     if not isinstance(session, PySparkSession):
         assert get_differences(session, value) == []
+
+
+# DuckDB raises an error for these patterns, so they only need to be right on Postgres.
+LOOKAROUND = re.compile(r"\(\?<?[=!]")
+
+
+@pytest.mark.parametrize(
+    "pattern, text, expected, engines",
+    [
+        (r"\s*,\s*", "a , b", ["a", "b"], ()),
+        ("[^a-z]+", "a, b", ["a", "b"], ()),
+        (",|;", "a;b,c", ["a", "b", "c"], ()),
+        (",$", "a,b,", ["a,b", ""], ()),
+        (r"\\B", r"a\Bb", ["a", "b"], ()),
+        ("(?=[A-Z])", "aBcD", ["a", "Bc", "D"], ()),
+        ("(?<=[a-z])(?=[A-Z])", "aBCd", ["a", "BCd"], ()),
+        ("(?<!^)(?=[A-Z])", "ABc", ["A", "Bc"], ()),
+        ("(?<=,)a", "a,ab", ["a,", "b"], ()),
+        ("(?=(B|C))", "aBC", ["a", "B", "C"], ()),
+        ("(?<=,)", "a,b,", ["a,", "b,", ""], ("postgres",)),
+        ("(?<=(,|;))", "a,b;", ["a,", "b;", ""], ("postgres",)),
+        ("(?<!a)", "ab", ["ab", ""], ("postgres",)),
+        ("(?!a)", "ba", ["ba", ""], ("postgres",)),
+        ("(?=b|$)", "ab", ["a", "b", ""], ("postgres",)),
+        (",|(?=b)", "a,b", ["a", "", "b"], ("postgres",)),
+        (r"\b", "a", ["a", ""], BOTH),
+        (r"\B", ",", [",", ""], BOTH),
+        (r"\Bb", "abb", ["a", "", ""], ("postgres", *DUCKDB_BEFORE_2)),
+        (r"\bb", "bb", ["", "b"], ("postgres", *DUCKDB_BEFORE_2)),
+        ("^,", ",,a", ["", ",a"], DUCKDB_BEFORE_2),
+    ],
+)
+def test_pattern_of_split(session, pattern, text, expected, engines):
+    if isinstance(session, DuckDBSession) and LOOKAROUND.search(pattern):
+        pytest.skip("DuckDB raises an error for this pattern")
+    F = Functions(session)
+    value = F.split(F.lit(text), pattern)
+    result = get_result(session, value)
+
+    if isinstance(session, PySparkSession):
+        assert result == [expected]
+    else:
+        is_different = session.execution_dialect_name in engines
+        assert (result != [expected]) == is_different
+        assert bool(get_differences(session, value)) == is_different
+
+
+@pytest.mark.parametrize(
+    "name, is_list_function",
+    [
+        ("slice", True),
+        ("order of arrays", True),
+        ("order of rows in SQL", False),
+        ("double as int", False),
+        ("substring from 0", False),
+        ("double as decimal", False),
+    ],
+)
+def test_list_functions_only(session, name, is_list_function):
+    if isinstance(session, PySparkSession):
+        pytest.skip("This is about the check in SQLFrame")
+    value = DIFFERENT[name][0](Functions(session))
+    assert get_differences(session, value) != []
+    assert bool(get_differences(session, value, only_lists=True)) == is_list_function
 
 
 @pytest.mark.parametrize("position, expected", [(1, "a"), (2, "b,c"), (3, None)])
@@ -531,6 +1115,24 @@ def test_collect_list_of_no_rows(session):
     F = Functions(session)
     df = session.createDataFrame([(1,)], "id int").where(F.col("id") > 1)
     check_query(session, df.agg(F.collect_list(F.lit(1)).alias("r")), [([],)], BOTH)
+
+
+def test_rows_in_subquery(session):
+    if isinstance(session, DuckDBSession):
+        pytest.skip("This checks an exception to a rule for Postgres")
+    rows = [(1, 5), (2, None), (3, 7)]
+    session.createDataFrame(rows, "id int, n int").createOrReplaceTempView("rows")
+    df = session.sql(
+        "SELECT id FROM rows WHERE NOT (id, n) IN (SELECT id, n FROM rows WHERE id = 1) ORDER BY id"
+    )
+    check_query(session, df, [(2,), (3,)], ())
+
+
+def test_casts_of_create_dataframe(session):
+    # The type of a column is only known from its values, and the first one is NULL here.
+    rows = [(1, None, None, None), (2, 5, "a", datetime.date(2024, 1, 5))]
+    df = session.createDataFrame(rows, "id int, n int, s string, d date")
+    check_query(session, df, rows, ())
 
 
 @pytest.mark.parametrize(
