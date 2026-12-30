@@ -40,6 +40,7 @@ from sqlframe.base.transforms import (
     has_unclear_names,
     has_unknown_columns,
     hide_columns_of_outer_tables,
+    mark_spark_pivots,
     mark_stars_next_to_pivots,
     name_pivots,
     parse_preserving_bracket_offsets,
@@ -589,7 +590,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             }
             if isinstance(dialect, sqlglot.dialects.Hive):
                 name_pivots(expression, views, self.catalog.get_columns, qualify)
-                use_spark_nulls_in_pivots(expression)
+                mark_spark_pivots(expression)
             if not isinstance(dialect, sqlglot.dialects.DuckDB):
                 rename_lambda_parameters(expression, itertools.chain(*views.values()))
             mark_stars_next_to_pivots(expression)
@@ -857,6 +858,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             pretty=pretty,
         )
 
+    def _get_pivot_aggregate_types(
+        self, expression: exp.Expr, pivot: exp.Pivot
+    ) -> t.Optional[t.List[t.Optional[exp.DataType]]]:
+        return None
+
     def _optimize(
         self,
         expression: exp.Expr,
@@ -876,6 +882,9 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 rules.insert(position + 1, show_columns_of_outer_tables)
                 rules.insert(position, hide_columns_of_outer_tables)
             if expression.find(exp.Pivot):
+                use_spark_nulls_in_pivots(
+                    expression, self._get_pivot_aggregate_types, rewrite=False
+                )
                 alias_pivoted_ctes(expression)
                 rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
         if quote_identifiers:

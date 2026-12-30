@@ -301,15 +301,126 @@ _NULL_WITH_AGGREGATION = (
 )
 
 
-def use_spark_nulls_in_pivots(expression: exp.Expr) -> None:
-    """
-    Make the counts of a PIVOT return NULL if a group has no rows for a value.
+# Spark's PivotFirst only runs when every pivot aggregate resolves to one of these types;
+# otherwise Spark falls back to conditional aggregation where missing COUNTs return 0.
+_SPARK_PIVOT_FIRST_TYPES = (
+    exp.DataType.Type.BOOLEAN,
+    exp.DataType.Type.TINYINT,
+    exp.DataType.Type.SMALLINT,
+    exp.DataType.Type.INT,
+    exp.DataType.Type.BIGINT,
+    exp.DataType.Type.INT128,
+    exp.DataType.Type.UTINYINT,
+    exp.DataType.Type.USMALLINT,
+    exp.DataType.Type.UINT,
+    exp.DataType.Type.UBIGINT,
+    exp.DataType.Type.UINT128,
+    exp.DataType.Type.FLOAT,
+    exp.DataType.Type.DOUBLE,
+    exp.DataType.Type.DECIMAL,
+)
 
-    Spark leaves out these aggregations. DuckDB evaluates them without any rows, and COUNT returns 0.
-    Pivots with another aggregation that doesn't return NULL then get a mark.
+
+def mark_spark_pivots(expression: exp.Expr) -> None:
+    """
+    Mark Spark PIVOTs so DuckDB execution matches Spark's missing-group counts without
+    mutating expressions emitted back to Spark SQL.
     """
     for pivot in expression.find_all(exp.Pivot):
         if pivot.unpivot:
+            continue
+        pivot.set("spark_pivot", True)
+        if len(pivot.expressions) > 1:
+            for aggregation in pivot.expressions:
+                if not aggregation.alias:
+                    if name := _count_name(aggregation):
+                        aggregation.set("spark_count_name", name)
+        for column in pivot.args.get("columns") or []:
+            # Spark's name for COUNT(*)
+            column.set("this", column.name.replace("_count(*)", "_count(1)"))
+
+
+def pivot_aggregates_query(pivot: exp.Pivot) -> t.Optional[exp.Select]:
+    """Build a SELECT computing a PIVOT's aggregate expressions in its lexical CTE scope."""
+    parent = pivot.parent
+    if not isinstance(parent, (exp.Table, exp.Subquery)):
+        return None
+    pivots = list(parent.args.get("pivots") or [])
+    if pivot not in pivots:
+        return None
+    source = parent.copy()
+    prior_pivots = [p.copy() for p in pivots[: pivots.index(pivot)]]
+    source.set("pivots", prior_pivots or None)
+    probe = exp.select(*(agg.copy() for agg in pivot.expressions)).from_(source)
+
+    layers: t.List[t.Tuple[t.List[exp.CTE], bool]] = []
+    node: t.Optional[exp.Expr] = parent
+    skip_with: t.Optional[exp.With] = None
+    while node is not None:
+        if isinstance(node, exp.CTE) and isinstance(node.parent, exp.With):
+            with_node = node.parent
+            ctes = list(with_node.expressions)
+            pos = ctes.index(node)
+            if pos > 0:
+                layers.append(
+                    ([c.copy() for c in ctes[:pos]], bool(with_node.args.get("recursive")))
+                )
+            skip_with = with_node
+        elif isinstance(node, exp.Query):
+            with_node = node.args.get("with_")
+            if (
+                isinstance(with_node, exp.With)
+                and with_node is not skip_with
+                and with_node.expressions
+            ):
+                layers.append(
+                    (
+                        [c.copy() for c in with_node.expressions],
+                        bool(with_node.args.get("recursive")),
+                    )
+                )
+        node = node.parent
+
+    for ctes, recursive in layers:
+        if probe.args.get("with_"):
+            probe = exp.select("*").from_(probe.subquery())
+        probe.set("with_", exp.With(expressions=ctes, recursive=recursive))
+    return probe
+
+
+def use_spark_nulls_in_pivots(
+    expression: exp.Expr,
+    get_types: t.Callable[[exp.Expr, exp.Pivot], t.Optional[t.List[t.Optional[exp.DataType]]]],
+    *,
+    rewrite: bool = True,
+) -> None:
+    """
+    Make the counts of a Spark PIVOT return NULL for missing groups only when Spark itself
+    selects PivotFirst (all aggregate result types are boolean, integer, float, or decimal).
+
+    Otherwise Spark uses conditional aggregation, where missing COUNTs return 0 as in DuckDB.
+    """
+    for pivot in reversed(list(expression.find_all(exp.Pivot))):
+        if pivot.unpivot or not pivot.args.get("spark_pivot"):
+            continue
+        types = get_types(expression, pivot)
+        if (
+            not types
+            or len(types) != len(pivot.expressions)
+            or any(dt is None or dt.is_type(exp.DataType.Type.UNKNOWN) for dt in types)
+        ):
+            pivot.set("has_other_values", True)
+            continue
+        if not all(dt is not None and dt.is_type(*_SPARK_PIVOT_FIRST_TYPES) for dt in types):
+            # Spark conditional-aggregate path: DuckDB's 0 matches Spark, only align COUNT(*) name.
+            if rewrite and len(pivot.expressions) > 1:
+                for aggregation in list(pivot.expressions):
+                    if (
+                        not aggregation.alias
+                        and isinstance(aggregation, exp.Count)
+                        and isinstance(aggregation.this, exp.Star)
+                    ):
+                        aggregation.replace(exp.alias_(aggregation.copy(), "count(1)", quoted=True))
             continue
         for aggregation in list(pivot.expressions):
             aggregate = aggregation.find(exp.AggFunc, exp.Anonymous)
@@ -318,21 +429,18 @@ def use_spark_nulls_in_pivots(expression: exp.Expr) -> None:
                 parent = parent.parent
             is_null = parent is pivot and not isinstance(aggregate, exp.ApproxDistinct)
             if isinstance(aggregate, (exp.Count, exp.CountIf)):
-                count = _count_or_null(aggregate)
+                count = _count_or_null(aggregate) if is_null else None
                 name = None
                 if len(pivot.expressions) > 1 and not aggregation.alias:
-                    name = _count_name(aggregation)
+                    name = aggregation.args.get("spark_count_name") or _count_name(aggregation)
                     count = count if name else None
-                if count:
+                if count and rewrite:
                     aggregate.replace(exp.alias_(count, name, quoted=True) if name else count)
                 is_null = is_null and count is not None
             elif isinstance(aggregate, exp.Anonymous) and aggregate.find(exp.AggFunc):
                 is_null = False
             if not is_null:
                 pivot.set("has_other_values", True)
-        for column in pivot.args.get("columns") or []:
-            # Spark's name for COUNT(*)
-            column.set("this", column.name.replace("_count(*)", "_count(1)"))
 
 
 def _count_or_null(count: exp.Expr) -> t.Optional[exp.Expr]:
@@ -363,7 +471,14 @@ def _count_name(aggregation: exp.Expr) -> t.Optional[str]:
         value, (exp.Column, exp.Literal, exp.Star)
     ):
         return None
-    return pivot_column_names([aggregation], dialect="spark")[0].replace("(*)", "(1)")
+    clean = aggregation.copy()
+    for column in clean.find_all(exp.Column):
+        column.set("table", None)
+        column.set("db", None)
+        column.set("catalog", None)
+        if isinstance(column.this, exp.Identifier):
+            column.this.set("quoted", False)
+    return pivot_column_names([clean], dialect="spark")[0].replace("(*)", "(1)")
 
 
 def rename_lambda_parameters(expression: exp.Expr, view_columns: t.Iterable[str]) -> None:
