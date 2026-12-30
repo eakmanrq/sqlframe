@@ -1,15 +1,16 @@
 """
 Sorts by the results of functions and by constants, checked by the rows.
 
-CI runs these with the oldest supported SQLGlot, too. More engines and cases are in
-`test_engine_function_columns.py`.
+CI runs these with the oldest supported SQLGlot, too, whose optimizer has bugs that a sort must not run into.
+More engines and cases are in `test_engine_function_columns.py`.
 """
 
 import duckdb
 import pytest
+from sqlglot.errors import OptimizeError
 
 from sqlframe.base.exceptions import UnsupportedOperationError
-from sqlframe.duckdb import DuckDBSession
+from sqlframe.duckdb import DuckDBSession, Window
 from sqlframe.duckdb import functions as F
 
 
@@ -49,6 +50,215 @@ def assert_called_once(df, calls, expected):
     for rows in get_results(df):
         assert (rows, calls) == (expected, [0, 1, 2, 3])
         calls.clear()
+
+
+def get_new_sorts(df, name):
+    """Every way to sort by a column that `orderBy` didn't accept or that replaces another sort"""
+    yield df.orderBy(F.abs(name))
+    yield df.orderBy(F.abs(df[name]))
+    yield df.orderBy([name])
+    yield df.orderBy(F.col(name).alias("key"))
+    yield df.orderBy(F.col(name).desc()).orderBy(name)
+
+
+def assert_new_sorts(df, name, expected):
+    for ordered in get_new_sorts(df, name):
+        assert_ordered_rows(ordered, expected)
+        assert_ordered_rows(ordered.limit(1), expected[:1])
+        assert ordered.count() == len(expected)
+    for column in ([F.abs(name).desc()], [F.col(name).desc()]):
+        assert_ordered_rows(df.orderBy(column), expected[::-1])
+
+
+def test_order_by_keeps_columns_that_swap_their_names():
+    source = DuckDBSession().createDataFrame([(2, 10), (1, 20), (3, 15)], "a int, b int")
+    swapped = source.select(F.col("a").alias("b"), F.col("b").alias("a"))
+    twice = swapped.select(F.col("a").alias("b"), F.col("b").alias("a"))
+    moved = source.select(
+        F.col("a").alias("b"), (F.col("b") + 0).alias("a"), (F.col("a") * 2).alias("c")
+    )
+
+    # SQLGlot before version 30.22 takes the second `b` for the new one
+    assert_new_sorts(swapped, "a", [(2, 10), (3, 15), (1, 20)])
+    assert_new_sorts(swapped.where("a > 10"), "a", [(3, 15), (1, 20)])
+    assert_new_sorts(swapped.where("a > 10 and b < 3"), "a", [(1, 20)])
+    assert_new_sorts(twice, "b", [(10, 2), (15, 3), (20, 1)])
+    assert_new_sorts(moved, "a", [(2, 10, 4), (3, 15, 6), (1, 20, 2)])
+    assert_new_sorts(
+        swapped.groupBy("a").agg(F.max("b").alias("b")), "a", [(10, 2), (15, 3), (20, 1)]
+    )
+
+
+def test_order_by_original_column_behind_swapped_names():
+    source = DuckDBSession().createDataFrame([(2, 10), (1, 20)], "a int, b int")
+    first = source.select((source.b + 0).alias("id"), F.col("a").alias("b"), F.col("b").alias("a"))
+    # `first.a` is still there as `k`, and it has the same values as the new `a`
+    last = first.select("id", F.col("a").alias("k"), F.col("id").alias("a")).select("a")
+    both = first.select(F.col("a").alias("k"), F.col("b").alias("a")).select("a")
+
+    for column in ("a", last.a, first.a, F.abs(first.a), [first.a], first.a + 1, F.abs("a")):
+        assert_ordered_rows(last.orderBy(column), [(10,), (20,)])
+        assert_ordered_rows(last.orderBy(column).limit(1), [(10,)])
+    for column in (first.a.desc(), F.abs(first.a).desc()):
+        assert_ordered_rows(last.orderBy(column), [(20,), (10,)])
+        assert_ordered_rows(last.orderBy(column).limit(1), [(20,)])
+    for column in (first.a, F.abs(first.a), [first.a]):
+        assert_ordered_rows(both.orderBy(column), [(2,), (1,)])
+        assert_ordered_rows(both.orderBy(column).limit(1), [(2,)])
+
+
+def test_order_by_keeps_a_filter_after_a_limit():
+    source = DuckDBSession().createDataFrame([(1,), (2,), (3,), (4,)], "id int")
+    by_function = source.orderBy(F.abs("id")).limit(2)
+
+    # SQLGlot before version 30.13 filters the rows before the limit, which returns others then
+    assert_ordered_rows(by_function.where("id > 1"), [(2,)])
+    assert_ordered_rows(by_function.where("id > 2"), [])
+    assert_ordered_rows(source.orderBy([F.col("id").desc()]).limit(3).where("id < 4"), [(3,), (2,)])
+    for limited in (by_function, source.orderBy("id").limit(2)):
+        assert_new_sorts(limited.where("id > 1"), "id", [(2,)])
+        assert_new_sorts(limited.where("id > 0").where("id < 5"), "id", [(1,), (2,)])
+
+
+def test_order_by_keeps_a_filter_after_a_join():
+    session = DuckDBSession()
+    left = session.createDataFrame([(1,), (2,)], "id int").alias("lhs")
+    right = session.createDataFrame([(1,), (2,), (3,)], "id int").alias("rhs")
+    other = session.createDataFrame([(2, 5), (3, 6), (4, 7)], "id int, n int").alias("other")
+
+    # SQLGlot before version 30.18 can move such a filter into the join, which keeps every row of one side
+    joined = left.join(right, left.id == right.id, "right").select(right.id)
+    assert_new_sorts(joined, "id", [(1,), (2,), (3,)])
+    assert_new_sorts(joined.where("id > 1"), "id", [(2,), (3,)])
+    assert_new_sorts(joined.where("id = 3"), "id", [(3,)])
+    for how, expected in (("full", [(3, 6), (4, 7)]), ("right", [(3, 6), (4, 7)])):
+        joined = right.join(other, right.id == other.id, how).select(other.id, "n")
+        assert_new_sorts(joined.where("id > 2"), "id", expected)
+        assert_new_sorts(joined.where("n = 7"), "id", [(4, 7)])
+    joined = left.join(right, left.id == right.id, "right")
+    joined = joined.join(other, right.id == other.id, "left").select(right.id, "n")
+    assert_new_sorts(joined.where("n is null"), "id", [(1, None)])
+    assert_new_sorts(joined.where("id > 1"), "id", [(2, 5), (3, 6)])
+
+
+def test_order_by_keeps_computed_values():
+    source = DuckDBSession().createDataFrame(
+        [(1, 20, 3), (2, 10, 5), (3, 5, 4), (4, None, 1)], "id int, a int, b int"
+    )
+    a = F.col("a")
+
+    for value, expected in (
+        # The last bugs in SQLGlot that this would run into were in version 30.33
+        (F.lit(30) - a <= 15, [True, False, False, None]),
+        ((a > 10) & (a < 5), [False, False, False, None]),
+        ((a + 1).cast("int") * 2, [42, 22, 12, None]),
+        (F.when(F.lit(True), a + 1).otherwise(0) * 2, [42, 22, 12, None]),
+        (F.when(a > 9, 1).when(F.lit(True), 2), [1, 1, 2, 2]),
+    ):
+        df = source.select("id", value.alias("x"))
+        assert_new_sorts(df, "id", list(zip([1, 2, 3, 4], expected)))
+    # The same with an operator that reads the result of another one in an earlier step
+    earlier = source.select("id", ((a > 9) | (F.col("b") > 4)).alias("x"), (a - 1).alias("y"))
+    for value, expected in (
+        (~F.col("x"), [False, False, True, None]),
+        (F.col("x") == F.lit(True), [True, True, False, None]),
+        (F.lit(30) - F.col("y"), [11, 21, 26, None]),
+        (F.col("y") * 2, [38, 18, 8, None]),
+    ):
+        df = earlier.select("id", value.alias("x"))
+        assert_new_sorts(df, "id", list(zip([1, 2, 3, 4], expected)))
+    assert_new_sorts(earlier.where("not x").select("id"), "id", [(3,)])
+    assert_new_sorts(earlier.where("30 - y > 20").select("id"), "id", [(2,), (3,)])
+
+
+def test_order_by_keeps_the_rows_of_an_earlier_step():
+    session = DuckDBSession()
+    source = session.createDataFrame([(1, 5), (2, 6), (2, 6)], "id int, a int")
+    other = session.createDataFrame([(2, 6), (3, 7)], "id int, a int")
+    exploded = source.select("id", F.explode(F.array("a", "id")).alias("x"))
+    found = other.select("id", F.lit(1).alias("found"), F.col("a").isNull().alias("is_empty"))
+    joined = source.distinct().join(found, "id", "left")
+    windowed = (
+        session.createDataFrame([(1, 10), (2, 20), (3, 30)], "id int, a int")
+        .withColumn("rn", F.row_number().over(Window.orderBy("id")))
+        .where("id > 1")
+    )
+
+    # The columns that a later step drops still decide about the rows
+    assert_new_sorts(source.exceptAll(other).select("id"), "id", [(1,), (2,)])
+    assert_new_sorts(source.intersectAll(other).select("id"), "id", [(2,)])
+    assert_new_sorts(exploded.select("id"), "id", [(1,), (1,), (2,), (2,), (2,), (2,)])
+    assert_new_sorts(exploded.where("x > 5").select("id"), "id", [(2,), (2,)])
+    # A row without a match doesn't have the constant
+    assert_new_sorts(joined, "id", [(1, 5, None, None), (2, 6, 1, False)])
+    assert_new_sorts(joined.where("found is null").select("id"), "id", [(1,)])
+    # A filter after a window must not run before the window
+    assert_new_sorts(windowed, "id", [(2, 20, 2), (3, 30, 3)])
+
+
+def test_order_by_keeps_swapped_columns_with_catalog_schema():
+    session = DuckDBSession()
+    session.catalog.add_table("other_tbl", {"x": "int"})
+    session.catalog.add_table("known_tbl", {"a": "int", "b": "int"})
+    session._execute(
+        "CREATE TABLE known_tbl AS SELECT 2 AS a, 10 AS b UNION ALL SELECT 1 AS a, 20 AS b"
+    )
+    session._execute(
+        "CREATE TABLE raw_tbl AS SELECT 2 AS a, 10 AS b UNION ALL SELECT 1 AS a, 20 AS b"
+    )
+    inline = session.createDataFrame([(2, 10), (1, 20)], "a int, b int")
+
+    # Works across SQLGlot 30.2..30.21 (with infer_schema) and 30.22+ (without it)
+    for src in (inline, session.table("known_tbl")):
+        swapped = src.select(F.col("a").alias("b"), F.col("b").alias("a"))
+        assert_new_sorts(swapped, "a", [(2, 10), (1, 20)])
+
+    # Unknown source schema: SQLGlot 30.2.0 optimizes it and must not leave dangling CTE aliases
+    raw_swapped = session.sql("SELECT * FROM raw_tbl").select(
+        F.col("a").alias("b"), F.col("b").alias("a")
+    )
+    ordered = raw_swapped.orderBy(F.abs("a"))
+    assert [tuple(r) for r in ordered.collect()] == [(2, 10), (1, 20)]
+    try:
+        raw_swapped.sql(dialect="duckdb")
+    except OptimizeError:
+        pass
+    else:
+        assert_ordered_rows(ordered, [(2, 10), (1, 20)])
+
+
+def test_order_by_after_a_join_of_function_results():
+    source, calls = get_source_and_calls([10, 20, 30, 40])
+    other = source.session.createDataFrame([(0, 2), (0, 1), (2, 3)], "id int, x int")
+    joined = source.select("id", F.expr("take(id)").alias("r")).join(other, "id")
+
+    # The join must not re-evaluate `take` per matched row
+    assert_called_once(joined.orderBy(F.abs("x")), calls, [(0, 10, 1), (0, 10, 2), (2, 30, 3)])
+    assert_called_once(joined.orderBy(["x"]).limit(1), calls, [(0, 10, 1)])
+
+
+@pytest.mark.parametrize("name", ["id", "value"])
+def test_order_by_after_a_filter_of_function_results(name):
+    source, calls = get_source_and_calls([3, 1, 2, 0, 0, 2, 3, 1])
+    taken = source.select(F.col("id").alias("n"), F.expr("take(id)").alias(name))
+    filtered = taken.where(F.col(name) > 1)
+
+    # The filter and the rows have to use the same call
+    for column in (F.abs("n"), ["n"], [F.col("n").asc()]):
+        assert_called_once(filtered.orderBy(column), calls, [(0, 3), (2, 2)])
+    for column in (F.abs(name), [name], F.abs(filtered[name])):
+        assert_called_once(filtered.orderBy(column), calls, [(2, 2), (0, 3)])
+        assert_called_once(filtered.orderBy(column).limit(1), calls, [(2, 2)])
+
+
+@pytest.mark.parametrize("function", ["rand()", "random()"])
+def test_order_by_after_a_filter_of_random_values(function):
+    source = DuckDBSession().createDataFrame([(i,) for i in range(200)], "id int")
+    df = source.select("id", F.expr(function).alias("value")).where("value > 0.5")
+
+    for ordered in (df.orderBy(F.abs("id")), df.orderBy(["id"]), df.orderBy(F.abs("value"))):
+        for rows in get_results(ordered):
+            assert rows and all(value > 0.5 for _, value in rows)
 
 
 @pytest.mark.parametrize("name", ["id", "value"])

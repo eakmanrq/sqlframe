@@ -113,6 +113,8 @@ class OrderResolver(t.Generic[DF]):
         self.replaces_order = replaces_order
         # Whether the sort can keep the SQL that it has without this class
         self.is_plain = True
+        # Whether it has another SQL than on its own, or a key that isn't the column with that name here
+        self.is_changed = False
         expression = df.expression
         self.tables = get_cte_names_from_from_clause(expression)
         # The tables that have a column of this name
@@ -134,10 +136,7 @@ class OrderResolver(t.Generic[DF]):
             isinstance(dialect, (DuckDB, Postgres))
             for dialect in (session.execution_dialect, session.output_dialect)
         )
-        # The user runs the SQL of a standalone session
-        self.engine = (
-            session.output_dialect if session._is_standalone else session.execution_dialect
-        )
+        self.engine = session._engine_dialect
 
     def _get_projection(self, query: exp.Query) -> exp.Select:
         """
@@ -192,6 +191,7 @@ class OrderResolver(t.Generic[DF]):
         if not needs_change:
             return self.df, self.df._ensure_and_normalize_cols(columns)
 
+        self.is_changed = True
         df = self.df.copy()
         # DISTINCT only leaves the columns of the projection, and grouping sets change the ones they group by
         needs_cte = (
@@ -200,7 +200,7 @@ class OrderResolver(t.Generic[DF]):
             or any(operand.is_replaced for operand in operands)
         )
         if needs_cte:
-            df, hidden_names = self._add_tables_to_inputs()._move_projection_to_cte(
+            df, hidden_names = df._move_projection_to_cte(
                 [operand.source for operand in operands if not operand.output]
             )
         for operand in operands:
@@ -248,6 +248,7 @@ class OrderResolver(t.Generic[DF]):
             earlier_column = self._find_earlier_column(column, lineage)
             if earlier_column:
                 column.replace(earlier_column)
+                self.is_changed = True
 
     def _find_earlier_column(self, column: exp.Column, lineage: Lineage) -> t.Optional[exp.Expr]:
         """The column of an earlier DataFrame here, or nothing if its name is enough to find it"""
@@ -298,36 +299,6 @@ class OrderResolver(t.Generic[DF]):
             f"Cannot sort by `{name.name}` of another DataFrame: this one doesn't come from it, or a later"
             " step left the column out. Keep it under another name to sort by it."
         )
-
-    def _add_tables_to_inputs(self) -> DF:
-        """
-        Add the table to each input of the projection that gets the name of an output in a CTE.
-
-        Names have no capital letters there, and SQLGlot before version 30.22 takes an earlier output for
-        the input. For example, it reads `b AS A, a AS z` as `b AS a, b AS z`. It also mixes up names that
-        are equal without the CTE. This leaves them as they are, because a sort must not change any value.
-        """
-        df = self.df.copy()
-        expression = df.expression
-        for key in ("expressions", "where", "group", "having", "qualify"):
-            for index, node in enumerate(ensure_list(expression.args.get(key))):
-                earlier_names = self.names[:index] if key == "expressions" else []
-                for column in list(find_columns(node)):
-                    name = column.name
-                    is_output = name in self.names and self._is_written_differently(name)
-                    if len(column.parts) > 1 or not is_output:
-                        continue
-                    input_column = self._add_table(column)
-                    if name in earlier_names and name not in self.column_tables:
-                        # This is a reference to the output, unless a source with unknown columns has this one
-                        column.meta["may_be_output"] = (
-                            self._has_table(input_column)
-                            and len(self.tables) == 1
-                            and column.parent_select is expression
-                        )
-                    else:
-                        column.replace(input_column)
-        return df
 
     def _find_operands(
         self, node: exp.Expr, variables: t.Optional[t.FrozenSet[str]] = None

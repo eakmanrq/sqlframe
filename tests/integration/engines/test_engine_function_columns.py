@@ -951,6 +951,95 @@ def test_order_by_list_finds_the_same_columns(get_engine_session_and_spark, get_
                 assert_ordered_rows(df.orderBy(*keys), [(1, 3, 1), (1, 1, 2), (1, 2, 3)])
 
 
+def test_order_by_original_column_behind_swapped_names(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source = session.createDataFrame([(2, 10), (1, 20)], "a int, b int")
+    first = source.select((source.b + 0).alias("id"), col("a").alias("b"), col("b").alias("a"))
+    # `first.a` is kept as `k` while `a` becomes `id` (both equal `source.b`)
+    last = first.select("id", col("a").alias("k"), col("id").alias("a")).select("a")
+
+    for column in ("a", last.a, first.a, abs(first.a), [first.a], abs("a")):
+        assert_ordered_rows(last.orderBy(column), [(10,), (20,)])
+        assert_ordered_rows(last.orderBy(column).limit(1), [(10,)])
+    for column in (first.a.desc(), abs(first.a).desc()):
+        assert_ordered_rows(last.orderBy(column), [(20,), (10,)])
+        assert_ordered_rows(last.orderBy(column).limit(1), [(20,)])
+
+
+def test_order_by_keeps_swapped_and_filtered_rows(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source = session.createDataFrame([(2, 10), (1, 20)], "a int, b int")
+    swapped = source.select(col("a").alias("b"), col("b").alias("a"))
+
+    for column in (abs("a"), ["a"]):
+        ordered = swapped.orderBy(column)
+        assert_ordered_rows(ordered, [(2, 10), (1, 20)])
+        assert_ordered_rows(ordered.limit(1), [(2, 10)])
+        assert ordered.count() == 2
+
+    ids = session.createDataFrame([(1,), (2,), (3,)], "id int")
+    for limited in (ids.orderBy(abs("id")).limit(2), ids.orderBy(["id"]).limit(2)):
+        filtered = limited.where("id > 1")
+        assert_ordered_rows(filtered, [(2,)])
+        assert filtered.count() == 1
+
+    left = session.createDataFrame([(1,), (2,)], "id int").alias("ll")
+    right = ids.alias("rr")
+    joined = left.join(right, left.id == right.id, "right").select(right.id).where("id > 1")
+    for column in (abs("id"), ["id"], abs(right.id)):
+        ordered = joined.orderBy(column)
+        assert_ordered_rows(ordered, [(2,), (3,)])
+        assert_ordered_rows(ordered.limit(1), [(2,)])
+        assert ordered.count() == 2
+
+
+def test_order_by_after_union(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    distinct = session.createDataFrame([(2,), (1,), (1,)], "id int").distinct()
+    unioned = distinct.union(distinct)
+
+    for ordered in (
+        unioned.orderBy("id"),
+        unioned.orderBy(["id"]),
+        unioned.orderBy(abs("id")),
+        unioned.orderBy("id").orderBy("id"),
+        unioned.orderBy(["id"]).orderBy("id"),
+        unioned.orderBy("id").orderBy(abs("id")),
+    ):
+        assert_ordered_rows(ordered, [(1,), (1,), (2,), (2,)])
+        assert_ordered_rows(ordered.limit(1), [(1,)])
+    for ordered in (
+        unioned.orderBy(col("id").desc()),
+        unioned.orderBy(abs("id").desc()),
+        unioned.orderBy("id").orderBy(col("id").desc()),
+        unioned.orderBy("id").orderBy(abs("id").desc()),
+    ):
+        assert_ordered_rows(ordered, [(2,), (2,), (1,), (1,)])
+        assert_ordered_rows(ordered.limit(1), [(2,)])
+
+
+def test_order_by_after_filter_of_spark_random_values(get_engine_session_and_spark, get_func):
+    session = get_engine_session_and_spark()
+    if not isinstance(session, (PySparkSession, SparkSession)):
+        pytest.skip("Spark-specific random functions")
+    abs, expr = (get_func(name, session) for name in ("abs", "expr"))
+    source = session.createDataFrame([(i,) for i in range(40)], "id int")
+
+    for expression, predicate, check in (
+        ("uniform(0, 7)", "r > 2", lambda value: value > 2),
+        ("randstr(3)", "r > 'N'", lambda value: value > "N"),
+        ("shuffle(array(1, 2, 3, 4))[0]", "r > 2", lambda value: value > 2),
+    ):
+        filtered = source.select("id", expr(expression).alias("r")).where(predicate)
+        for ordered in (filtered.orderBy(abs("id")), filtered.orderBy(["id"])):
+            for rows in get_results(ordered):
+                assert all(check(value) for _, value in rows)
+                assert [row[0] for row in rows] == sorted(row[0] for row in rows)
+
+
 def test_order_by_aggregate(get_engine_session_and_spark, get_func, aliased):
     session = get_engine_session_and_spark()
     abs, count, length, max = (

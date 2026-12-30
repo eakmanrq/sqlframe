@@ -33,7 +33,6 @@ from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
     parenthesize_bitwise_not,
     replace_id_value,
-    set_input_tables,
 )
 from sqlframe.base.util import (
     build_drop,
@@ -884,7 +883,6 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             ).assert_is(exp.Select)
             self._set_display_names(select_expression)
             if optimize:
-                set_input_tables(select_expression)
                 select_expression = t.cast(
                     exp.Select,
                     self.session._optimize(select_expression, quote_identifiers=quote_identifiers),
@@ -1601,8 +1599,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             return self.copy()
         expression = df.expression.order_by(*order_by_columns)
         expression.args["order"].meta["unsorted"] = Origin(unsorted_df.expression, ())
-        meta = {"is_plain": resolver.is_plain, "is_unsupported": is_unsupported}
-        expression.args["order"].meta.update(meta)
+        expression.args["order"].meta.update(
+            is_plain=resolver.is_plain,
+            is_unsupported=is_unsupported,
+            is_changed=resolver.is_changed and not is_unsupported,
+        )
         if df is not unsorted_df:
             # The changed sort can read the same column as the projection
             expression.meta["repeats_columns"] = True

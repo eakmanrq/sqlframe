@@ -4,6 +4,7 @@ import pytest
 import sqlglot
 from sqlglot import expressions as exp
 from sqlglot.errors import OptimizeError
+from sqlglot.optimizer.qualify_columns import quote_identifiers
 
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.function_alternatives import (
@@ -787,22 +788,56 @@ def test_order_by_keeps_the_inputs_of_the_projection(standalone_session: Standal
 def test_order_by_keeps_the_values_of_the_unsorted_query(dialect: str):
     session = StandaloneSession.builder.config("sqlframe.output.dialect", dialect).getOrCreate()
     source = session.createDataFrame([(1, 5, 7), (2, 3, 8)], "id int, value int, other int")
+    table = source.expression.args["from_"].alias_or_name
     first = source.select(
         F.col("other").alias("value"), F.col("value").alias("id"), source.value.alias("old")
     )
     # SQLGlot before version 30.22 takes both `value` above and `id` here for the output before them.
-    # The second mistake hides the first one, so a sort can't prevent only one of them.
+    # New sorts avoid that bug and return the right columns; plain sorts keep the unsorted SQL.
     second = first.select(
         F.col("old").alias("id"), F.col("old").alias("value"), (F.col("id") * -1).alias("key")
     )
+    expected_first = (
+        quote_identifiers(
+            sqlglot.parse_one(
+                f"SELECT {table}.other AS value, {table}.value AS id, {table}.value AS old",
+                read="spark",
+            ),
+            dialect=dialect,
+        )
+        .assert_is(exp.Select)
+        .selects
+    )
+    expected_second = (
+        quote_identifiers(
+            sqlglot.parse_one(
+                f"SELECT {table}.value AS id, {table}.value AS value, {table}.value * -1 AS key",
+                read="spark",
+            ),
+            dialect=dialect,
+        )
+        .assert_is(exp.Select)
+        .selects
+    )
 
-    for df in (first, first.where("old > 0"), second, second.where("key < 0")):
+    for df, expected in (
+        (first, expected_first),
+        (first.where("old > 0"), expected_first),
+        (second, expected_second),
+        (second.where("key < 0"), expected_second),
+    ):
         selects = sqlglot.parse_one(df.sql(), read=dialect).assert_is(exp.Select).selects
         for column in ("value", df.value, df.value + 1, F.abs("value"), F.abs("value").desc()):
-            query = sqlglot.parse_one(df.orderBy(column).sql(), read=dialect).assert_is(exp.Select)
+            ordered = df.orderBy(column)
+            query = sqlglot.parse_one(ordered.sql(), read=dialect).assert_is(exp.Select)
 
             assert query.args.get("order")
-            assert query.selects == selects
+            if ordered.expression.args["order"].meta["is_changed"]:
+                projection = query.ctes[-1].this if query.ctes else query
+                assert projection.selects == expected
+                assert query.named_selects == [select.alias for select in expected]
+            else:
+                assert query.selects == selects
 
 
 def test_order_by_keeps_a_reference_to_an_earlier_output(standalone_session: StandaloneSession):
@@ -843,6 +878,9 @@ def test_order_by_keeps_the_inputs_of_an_unknown_source_in_optimized_sql(
             query = sqlglot.parse_one(ordered.sql(), read="spark").assert_is(exp.Select)
 
             assert [select.unalias().name for select in query.selects] == ["value", "id"]
+            assert {select.unalias().assert_is(exp.Column).table for select in query.selects} == {
+                query.args["from_"].alias_or_name
+            }
 
 
 @pytest.mark.parametrize(
@@ -874,23 +912,69 @@ def test_order_by_keeps_sql_that_finds_a_replaced_column(dialect: str, finds_sou
 
 @pytest.mark.parametrize(
     "function",
-    ["OTHER(id)", "RAND()", "RANDN()", "SHUFFLE(value)", "UNIFORM(0, 3)", "UPPER(value)", "UUID()"],
+    [
+        "OTHER(id)",
+        "RAND()",
+        "RANDN()",
+        "RANDSTR(3)",
+        "SHUFFLE(value)",
+        "UNIFORM(0, 3)",
+        "UPPER(value)",
+        "UUID()",
+    ],
 )
 def test_order_by_repeats_no_function(standalone_session: StandaloneSession, function: str):
     source = standalone_session.createDataFrame([(1, 2)], "id int, value int")
     computed = source.select("id", F.expr(function).alias("value"))
     name = function.split("(")[0]
-
-    for df, column in (
+    cases = [
         (computed, F.abs("value")),
         (computed, F.abs(computed.value)),
         (computed.where("id > 0"), F.abs("value")),
         (computed.where("id > 0").select("id", F.col("value").alias("z")), F.abs("z")),
-    ):
+    ]
+    if name != "UPPER":
+        cases.extend(
+            [(computed.where("value > 0"), F.abs("id")), (computed.where("value > 0"), ["id"])]
+        )
+
+    for df, column in cases:
         ordered = df.orderBy(column)
         for sql in (ordered.sql().upper(), ordered.sql(optimize=False).upper()):
             # An engine can return another value for each time that the SQL calls the function
             assert sql.count(f"{name}(") == 1
+
+
+def test_order_by_sorts_spark_unions_by_name(standalone_session: StandaloneSession):
+    source = standalone_session.createDataFrame([(2, 5), (1, 6), (1, 6)], "id int, b int")
+    distinct = source.distinct()
+    unioned = distinct.union(distinct)
+
+    # Spark 4.3 rejects `SELECT u.id AS id FROM u ORDER BY u.id` when both union branches read a CTE
+    for ordered in (
+        unioned.orderBy("id").orderBy("id"),
+        unioned.orderBy("id").orderBy(F.col("id").desc()),
+        unioned.orderBy(F.abs("id")),
+        unioned.orderBy("id").orderBy(F.abs("id").desc()),
+        unioned.orderBy("id").orderBy("id").limit(1),
+    ):
+        query = sqlglot.parse_one(ordered.sql(), read="spark").assert_is(exp.Select)
+        order_columns = list(query.args["order"].find_all(exp.Column))
+        assert order_columns and all(not col.table for col in order_columns)
+
+    # Preserve qualified references when outputs are renamed or joined
+    renamed = unioned.select(F.col("id").alias("k")).orderBy(F.abs("k"))
+    renamed_query = sqlglot.parse_one(renamed.sql(), read="spark").assert_is(exp.Select)
+    assert all(col.table for col in renamed_query.args["order"].find_all(exp.Column))
+
+    joined = (
+        unioned.alias("x")
+        .join(distinct.select("id").alias("y"), F.col("x.id") == F.col("y.id"))
+        .select(F.col("x.id"))
+        .orderBy(F.abs("id"))
+    )
+    joined_query = sqlglot.parse_one(joined.sql(), read="spark").assert_is(exp.Select)
+    assert all(col.table for col in joined_query.args["order"].find_all(exp.Column))
 
 
 def test_order_by_keeps_the_optimized_sql_of_other_steps(standalone_session: StandaloneSession):

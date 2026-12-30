@@ -8,12 +8,10 @@ its ID, whatever they name it.
 from __future__ import annotations
 
 import typing as t
-from collections import Counter, defaultdict
+from collections import Counter
 from uuid import uuid4
 
 from sqlglot import expressions as exp
-from sqlglot.optimizer.merge_subqueries import merge_subqueries as merge_subqueries_func
-from sqlglot.optimizer.scope import Scope, traverse_scope
 
 if t.TYPE_CHECKING:
     from sqlglot.dialects.dialect import Dialect
@@ -91,108 +89,6 @@ def add_hidden_columns(
             query.meta["repeats_columns"] = True
         ctes.append(cte)
     with_expression.set("expressions", ctes)
-
-
-def _is_limited(query: exp.Query) -> bool:
-    return bool(query.args.get("limit") or query.args.get("offset"))
-
-
-def _find_unmergeable_queries(scopes: t.Collection[Scope]) -> t.Iterator[exp.Query]:
-    """
-    The queries that have to stay in a CTE, so that the names in every ORDER BY keep their meaning.
-
-    SQLGlot moves an `ORDER BY a` as it is into the query that reads this one, but that one may not return
-    `a`, or another column as `a`. In an expression, some engines look for `a` in the source first, so the
-    source has to return it. SQL without a changed sort stays the same.
-    """
-    if not any(scope.expression.meta.get("repeats_columns") for scope in scopes):
-        return
-    # The names of the outputs that a query sorts by, by its ID
-    order_names: t.Dict[int, t.Set[str]] = {}
-    # In this order, every query comes after the ones that it reads
-    for scope in scopes:
-        query = scope.expression
-        if not isinstance(query, exp.Select):
-            continue
-        sources = [
-            source.expression
-            for _, source in scope.selected_sources.values()
-            if isinstance(source, Scope)
-        ]
-        order = query.args.get("order")
-        if order:
-            columns = [column for column in order.find_all(exp.Column) if not column.table]
-            order_names[id(query)] = {column.name for column in columns}
-            if any(not isinstance(column.parent, exp.Ordered) for column in columns):
-                yield from sources
-        # SQLGlot only moves an ORDER BY if nothing in the query can change the rows
-        if (
-            len(scope.selected_sources) != 1
-            or any(query.args.get(key) for key in ("order", "group", "distinct", "having"))
-            or any(select.find(exp.AggFunc) for select in query.selects)
-        ):
-            continue
-        kept_names = {
-            name
-            for name, select in zip(query.named_selects, query.selects)
-            if isinstance(select.unalias(), exp.Column) and select.unalias().name == name
-        }
-        for source in sources:
-            names = order_names.get(id(source), set())
-            if names <= kept_names:
-                order_names[id(query)] = names
-            else:
-                yield source
-
-
-def merge_subqueries(expression: exp.Expr, *args: t.Any, **kwargs: t.Any) -> exp.Expr:
-    """
-    SQLGlot's rule with this name, but a column that `orderBy` reads in addition keeps its value.
-
-    To merge a CTE, SQLGlot copies the code of a column to every place that reads it. A function can
-    return another value in each of them, and then the order or the DISTINCT doesn't fit the rows. A
-    constant in an ORDER BY can be the position of another column. SQLGlot only knows some of these
-    cases, so this keeps every CTE that has a function or a constant for the column.
-    """
-    # The names of the columns that are read more than once, by the ID of their query
-    repeated_names: t.DefaultDict[int, t.Set[str]] = defaultdict(set)
-    offsets: t.List[exp.Offset] = []
-
-    def keep(query: exp.Query) -> None:
-        if not _is_limited(query):
-            # SQLGlot doesn't merge a query with an offset, and this one has no effect
-            offsets.append(exp.Offset(expression=exp.Literal.number(0)))
-            query.set("offset", offsets[-1])
-
-    scopes = traverse_scope(expression)
-    # In this order, every query comes before the ones that it reads
-    for scope in reversed(scopes):
-        query = scope.expression
-        if not isinstance(query, exp.Select):
-            continue
-        columns: t.List[exp.Column] = []
-        if query.meta.get("repeats_columns"):
-            counts = Counter((column.table, column.name) for column in scope.columns)
-            columns = [x for x in scope.columns if counts[(x.table, x.name)] > 1]
-        names = repeated_names[id(query)]
-        selects = [select for select in query.selects if select.alias_or_name in names]
-        functions = [x for select in selects for x in select.find_all(exp.Func)]
-        has_constant = any(not select.find(exp.Column) for select in selects)
-        # `createDataFrame` has a cast for every column
-        if not has_constant and all(isinstance(function, exp.Cast) for function in functions):
-            columns += [x for select in selects for x in select.find_all(exp.Column)]
-        else:
-            keep(query)
-        for column in columns:
-            source = scope.sources.get(column.table)
-            if isinstance(source, Scope):
-                repeated_names[id(source.expression)].add(column.name)
-    for query in list(_find_unmergeable_queries(scopes)):
-        keep(query)
-    expression = merge_subqueries_func(expression, *args, **kwargs)
-    for offset in offsets:
-        offset.pop()
-    return expression
 
 
 class Output(t.NamedTuple):
