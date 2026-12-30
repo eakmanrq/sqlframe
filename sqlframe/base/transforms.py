@@ -6,7 +6,7 @@ import typing as t
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
-from sqlglot.helper import seq_get
+from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 
 
@@ -32,6 +32,65 @@ def parse_preserving_bracket_offsets(
         # at parse time; recover source SQL once so original indices and offsets survive.
         return parse_preserving_bracket_offsets(query.sql(dialect=dialect), dialect)
     return query.copy() if copy_expr else query
+
+
+def name_pivots(
+    expression: exp.Expr, views: t.Mapping[str, t.Sequence[str]], qualify: bool
+) -> None:
+    """
+    Name the pivots whose columns a Spark SQL query finds by the name of the pivoted table.
+
+    DuckDB doesn't know this name after the pivot, or takes it for an outer table with the same
+    name. `views` has the columns of the temporary views that the query pivots.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    if not expression.find(exp.Pivot):
+        return
+    tables = list(expression.find_all(exp.Table, exp.Subquery, exp.UDTF))
+    names = {node.alias_or_name for node in (*tables, *expression.find_all(exp.CTE))}
+    for scope in traverse_scope(expression):
+        # A pivot after a join can't get a name: in Spark, it also has the columns of other tables
+        table = getattr(scope.expression.args.get("from_"), "this", None)
+        if not isinstance(table, exp.Table) or table.db or not table.args.get("pivots"):
+            continue
+        pivots, name = table.args["pivots"], table.alias_or_name
+        if pivots[-1].alias or [source for source, _ in scope.references].count(name) > 1:
+            continue
+        if qualify and pivots[-1].unpivot:
+            # SQLGlot gives it the name of the table
+            continue
+        if table.name in scope.cte_sources:
+            cte = scope.cte_sources[table.name]
+            table_columns = cte.outer_columns or cte.expression.named_selects  # type: ignore
+        elif table.name in views:
+            table_columns = views[table.name]
+        else:
+            continue
+        table_columns = table.alias_column_names or table_columns
+        others = [t for t in tables if t.alias_or_name == name and t.name != table.name]
+        if "*" in table_columns and others and (qualify or table.alias):
+            # Only with an alias, which `qualify` adds, the columns can also belong to these tables
+            continue
+        # Only an outer table still has the columns that a PIVOT uses
+        used = [c for pivot in pivots if not pivot.unpivot for c in pivot.find_all(exp.Column)]
+        used_names = {part.name for column in used for part in column.parts}
+        columns = [
+            column
+            for column in scope.columns
+            if len(column.parts) > 1
+            and column.parts[0].name == name
+            and column.parts[1].name not in used_names
+            and (column.parts[1].name in table_columns or "*" in table_columns)
+            # `src.s.z` in an inner query can also be a field of a table there
+            and (len(column.parts) == 2 or column.parent_select is scope.expression)
+        ]
+        if columns:
+            alias = exp.to_identifier(find_new_name(names, name))
+            names.add(alias.name)
+            pivots[-1].set("alias", exp.TableAlias(this=alias))
+            for column in columns:
+                column.parts[0].replace(alias.copy())
 
 
 def _extract_struct_field_type(
