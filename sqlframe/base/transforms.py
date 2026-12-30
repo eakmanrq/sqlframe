@@ -499,18 +499,42 @@ def pushdown_unambiguous_predicates(expression: exp.Expr, dialect: DialectType =
     Move conditions into the queries they filter, unless a subquery in them reuses a table name.
 
     SQLGlot only compares names. It would take the columns of a table in the subquery for those of
-    the outer table with the same name.
+    the outer table with the same name, or move a subquery above a CTE it reads.
     """
     from sqlglot.optimizer.pushdown_predicates import pushdown_predicates
     from sqlglot.optimizer.scope import traverse_scope
 
     scopes = traverse_scope(expression)
     references = scopes[-1].ref_count() if scopes else {}
+    with_ = expression.args.get("with_")
+    cte_order = {cte.alias: i for i, cte in enumerate(with_.expressions if with_ else ())}
     for scope in scopes:
+        source_positions = [
+            cte_order[node.name]
+            for node, source in scope.selected_sources.values()
+            if isinstance(node, exp.Table)
+            and not node.db
+            and not node.catalog
+            and node.name in cte_order
+            and isinstance(getattr(source, "expression", None), exp.Select)
+            and references[id(source)] == 1
+        ]
         for subquery in scope.subquery_scopes:
-            tables = subquery.expression.find_all(exp.Table, exp.Subquery, exp.UDTF, exp.Pivot)
+            tables = list(
+                subquery.expression.find_all(exp.Table, exp.Subquery, exp.UDTF, exp.Pivot)
+            )
             names = {table.alias_or_name for table in tables}
-            if any(_renames_columns(scope, name, references) for name in names):
+            cte_positions = [
+                cte_order[table.name]
+                for table in tables
+                if isinstance(table, exp.Table)
+                and not table.db
+                and not table.catalog
+                and table.name in cte_order
+            ]
+            if any(_renames_columns(scope, name, references) for name in names) or (
+                cte_positions and source_positions and max(cte_positions) >= min(source_positions)
+            ):
                 _keep_condition(subquery.expression)
         if sqlglot_version() < (30, 22):
             # These versions can move some parts of an OR and forget the others
@@ -599,7 +623,8 @@ def has_unclear_names(expression: exp.Expr, schema: Schema) -> bool:
     return (
         any(table.alias_or_name in lambda_names for table in tables)
         or has_repeated_aliases(expression)
-        or any(is_unclear for _, is_unclear in find_columns_of_outer_ctes(expression, schema))
+        or any(is_unclear for _, _, is_unclear in find_columns_of_outer_ctes(expression, schema))
+        or any(True for _ in find_columns_of_unclear_tables(expression, schema))
     )
 
 
@@ -618,14 +643,29 @@ def has_repeated_aliases(expression: exp.Expr) -> bool:
     return False
 
 
+def _column_root_and_parts(column: exp.Column) -> t.Tuple[exp.Expr, t.List[exp.Identifier]]:
+    """Get a column with any enclosing struct-field dots, and all of its identifier parts."""
+    parts = [part for part in column.parts if isinstance(part, exp.Identifier)]
+    if len(parts) != len(column.parts):
+        return column, []
+    node: exp.Expr = column
+    while isinstance(node.parent, exp.Dot) and node.arg_key == "this":
+        if not isinstance(node.parent.expression, exp.Identifier):
+            break
+        node = node.parent
+        parts.append(node.expression)
+    return node, parts
+
+
 def find_columns_of_outer_ctes(
     expression: exp.Expr, schema: Schema
-) -> t.Iterator[t.Tuple[exp.Column, bool]]:
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier], bool]]:
     """
-    Find columns of outer CTEs that SQLGlot can take for a field of a column in their own query.
+    Find columns of outer tables that SQLGlot can take for a field of a column in their own query.
 
-    This looks for CTEs with an alias that is their own name. The second value is whether the query
-    has a column with that name, too. Only DuckDB can tell then which one is meant.
+    This covers outer CTEs with an alias that is their own name, and dotted field accesses on any
+    outer table. The third value is whether the query has a column with that name, too. Only DuckDB
+    can tell then which one is meant.
     """
     from sqlglot.optimizer.resolver import Resolver
     from sqlglot.optimizer.scope import traverse_scope
@@ -633,59 +673,170 @@ def find_columns_of_outer_ctes(
     ctes = {cte.alias: cte for cte in expression.find_all(exp.CTE)}
     for scope in traverse_scope(expression):
         resolver = Resolver(scope, schema)
-        tables = [name for name, _ in scope.references if name in scope.sources]
-        has_unique_names = len(tables) == len(set(tables))
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        has_unique_names = len(own_tables) == len(set(own_tables))
         next_sources = scope.parent.sources if scope.parent else {}
         for column in scope.external_columns:
-            name = column.parts[0].name
-            outer_table = _find_outer_table(scope, name)
-            cte = ctes.get(outer_table.name) if outer_table else None
-            has_fields = bool(column.db) or isinstance(column.parent, exp.Dot)
-            if (
-                not column.table
-                or not cte
-                or cte.args.get("own_name") != name
+            node, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            table_scope, count, tables = next(_find_tables(scope, names), (scope, 0, []))
+            if table_scope is scope or count != 1:
+                continue
+            cte = ctes.get(tables[-1].name)
+            has_fields = len(names) > 2
+            if not has_fields and (
+                not cte
+                or cte.args.get("own_name") != names[0]
                 # SQLGlot always looks for `t.x` in the next outer query
-                or (not has_fields and name in next_sources)
+                or names[0] in next_sources
             ):
                 continue
             yield (
-                column,
+                node,
+                parts,
                 has_unique_names
-                and any(name in resolver.get_source_columns(table) for table in tables),
+                and any(names[0] in resolver.get_source_columns(table) for table in own_tables),
             )
 
 
-def hide_columns_of_outer_ctes(expression: exp.Expr, schema: Schema) -> exp.Expr:
+def find_columns_of_unclear_tables(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier], int, t.List[exp.Expr]]]:
     """
-    Rule that has to run before `qualify`, and `show_columns_of_outer_ctes` after it.
+    Find columns for which SQLGlot can choose the wrong table.
 
-    Before 30.22, SQLGlot only finds a CTE from all nested queries by its own name. With an alias, it
-    can take `t.x` for a field of a column `t` if a table there has unknown columns.
+    It takes `t.x` for a column of the query's own table `t`, even if only an outer one has it. For
+    `d.t.x`, it uses the next table `t`, even if that isn't in `d` or if `t` is a column of `d`. The
+    third value is how many of the names belong to the first possible table, and the fourth lists
+    any unaliased tables matched by full name.
     """
-    for column, _ in list(find_columns_of_outer_ctes(expression, schema)):
-        hidden = exp.Dot.build(column.parts)
-        hidden.meta["is_column"] = True
-        column.replace(hidden)
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen = set()
+    for scope in traverse_scope(expression):
+        # An outer query also has the columns of its subqueries, but not their tables
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        for column in columns:
+            node, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            guess = _guess_table(scope, [part.name for part in column.parts])
+            matches = list(_find_tables(scope, names))
+            if [match[:2] for match in matches] == [guess]:
+                continue
+            possible = []
+            for table_scope, count, tables in matches:
+                known = _get_known_columns(table_scope, names[count - 1], schema)
+                is_own = table_scope is scope
+                if not is_own or not known or names[count] in known:
+                    possible.append((table_scope, count, tables))
+                # DuckDB falls through when a field extraction hits a non-struct column; SQLGlot
+                # already compares the full names of the query's own tables.
+                if (names[count] in known and len(names) == count + 1) or (is_own and count > 1):
+                    break
+            if possible:
+                (table_scope, count, tables), *others = possible
+                # The same table would have the same columns
+                if guess != (table_scope, count) or any(other[2] != tables for other in others):
+                    full_tables = [table for _, c, ts in possible if c > 1 for table in ts]
+                    yield node, parts, count, full_tables
+
+
+def hide_columns_of_outer_tables(expression: exp.Expr, schema: Schema) -> exp.Expr:
+    """
+    Rule that has to run before `qualify`, and `show_columns_of_outer_tables` after it.
+
+    SQLGlot would raise an error for a column that only an outer table with the same name has. Before
+    30.22, it only finds a CTE from all nested queries by its own name. With an alias, it can take
+    `t.x` for a field of a column `t` if a table there has unknown columns.
+    """
+    columns = [
+        (node, parts, 1, []) for node, parts, _ in find_columns_of_outer_ctes(expression, schema)
+    ]
+    columns.extend(find_columns_of_unclear_tables(expression, schema))
+    for node, parts, count, full_tables in {
+        id(node): (node, parts, count, full_tables) for node, parts, count, full_tables in columns
+    }.values():
+        for table in full_tables:
+            table.meta["keep_full_name"] = True
+        hidden = exp.Dot.build(parts)
+        hidden.meta["table_names"] = count
+        node.replace(hidden)
     return expression
 
 
-def show_columns_of_outer_ctes(expression: exp.Expr) -> exp.Expr:
+def show_columns_of_outer_tables(expression: exp.Expr) -> exp.Expr:
+    for table in expression.find_all(exp.Table):
+        # The alias is from `qualify`
+        if table.meta.pop("keep_full_name", False) and table.alias == table.name:
+            table.set("alias", None)
     for hidden in list(expression.find_all(exp.Dot)):
-        if hidden.meta.get("is_column"):
-            table, column, *fields = t.cast(t.Iterator[exp.Identifier], hidden.flatten())
-            hidden.replace(exp.column(column, table=table, fields=fields))
+        count = hidden.meta.get("table_names")
+        if not count:
+            continue
+        parts = t.cast(t.List[exp.Identifier], list(hidden.flatten()))
+        hidden.replace(
+            exp.column(parts[count], *reversed(parts[:count]), fields=parts[count + 1 :])
+        )
     return expression
 
 
-def _find_outer_table(scope: t.Any, name: str) -> t.Optional[exp.Expr]:
-    while scope.parent:
-        tables = dict(scope.parent.references)
-        # A CTE or a derived table can't read the other tables of its query
-        if scope.is_subquery and name in tables:
-            return tables[name]
-        scope = scope.parent
+def _has_full_name(table: exp.Expr, names: t.List[str]) -> bool:
+    parts = table.parts if isinstance(table, exp.Table) else []
+    return [part.name for part in parts][-len(names) :] == names
+
+
+def _guess_table(scope: t.Any, names: t.List[str]) -> t.Optional[t.Tuple[t.Any, int]]:
+    """
+    Get the query with the table that SQLGlot uses for a column, and how many names belong to it.
+
+    SQLGlot only compares the name in front of the last one, and then the first one.
+    """
+    for start in (len(names) - 2, 0):
+        for table_scope, _, _ in _find_tables(scope, names[start : start + 2]):
+            return table_scope, start + 1
     return None
+
+
+def _find_tables(
+    scope: t.Any, names: t.List[str]
+) -> t.Iterator[t.Tuple[t.Any, int, t.List[exp.Expr]]]:
+    """
+    Find the tables that the names of a column can start with, in the order in which DuckDB looks.
+
+    For `d.t.x`, that is a table `d.t` or else a table `d` with a column `t`, first in the query
+    itself and then in its outer queries. The second value is how many names belong to the table.
+    """
+    can_read = True
+    while scope:
+        for count in range(len(names) - 1, 0, -1) if can_read else []:
+            tables = [
+                table
+                for name, table in scope.references
+                if name == names[count - 1]
+                # DuckDB only knows the full name of a table without an alias
+                and (count == 1 or (not table.alias and _has_full_name(table, names[:count])))
+            ]
+            if tables:
+                yield scope, count, tables
+        # A CTE or a derived table can't read the other tables of its query
+        can_read = scope.is_subquery
+        scope = scope.parent
+
+
+def _get_known_columns(scope: t.Any, name: str, schema: Schema) -> t.Sequence[str]:
+    """Get the columns of a table, or nothing if SQLGlot doesn't know all of them."""
+    from sqlglot.optimizer.resolver import Resolver
+
+    names = [name for name, _ in scope.references]
+    if name not in scope.sources or len(names) > len(set(names)):
+        return []
+    columns = Resolver(scope, schema).get_source_columns(name)
+    return [] if "*" in columns else columns
 
 
 def wrap_table_aliases(expression: exp.Expr) -> exp.Expr:

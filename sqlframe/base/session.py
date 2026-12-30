@@ -39,14 +39,14 @@ from sqlframe.base.transforms import (
     alias_pivoted_ctes,
     has_unclear_names,
     has_unknown_columns,
-    hide_columns_of_outer_ctes,
+    hide_columns_of_outer_tables,
     mark_stars_next_to_pivots,
     name_pivots,
     parse_preserving_bracket_offsets,
     pushdown_unambiguous_predicates,
     remove_temporary_limits,
     rename_lambda_parameters,
-    show_columns_of_outer_ctes,
+    show_columns_of_outer_tables,
     sqlglot_version,
     truncates_casts,
     unnest_subqueries_without_pivots,
@@ -605,8 +605,8 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             if own_names:
                 alias_pivoted_ctes(expression)
             schema = self._get_schema(expression)
-            if own_names:
-                hide_columns_of_outer_ctes(expression, schema)
+            if self._is_duckdb:
+                hide_columns_of_outer_tables(expression, schema)
             expression = qualify_func(
                 expression,
                 dialect=dialect,
@@ -614,8 +614,8 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 identify=False,
                 schema=schema,
             )
-            if own_names:
-                show_columns_of_outer_ctes(expression)
+            if self._is_duckdb:
+                show_columns_of_outer_tables(expression)
         if self._is_duckdb:
             expression = self._resolve_ctes_and_temp_views(expression)
         elif self.temp_views:
@@ -881,8 +881,8 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             rules.insert(position, wrap_table_aliases)
             if sqlglot_version() < (30, 22):
                 position = rules.index(qualify_func)
-                rules.insert(position + 1, show_columns_of_outer_ctes)
-                rules.insert(position, hide_columns_of_outer_ctes)
+                rules.insert(position + 1, show_columns_of_outer_tables)
+                rules.insert(position, hide_columns_of_outer_tables)
             if expression.find(exp.Pivot):
                 alias_pivoted_ctes(expression)
                 rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
