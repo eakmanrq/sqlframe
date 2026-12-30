@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import itertools
 import logging
 import sys
 import typing as t
@@ -20,10 +21,12 @@ from sqlglot.optimizer import RULES as OPTIMIZER_RULES
 from sqlglot.optimizer import optimize
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.pushdown_predicates import pushdown_predicates
 from sqlglot.optimizer.qualify import qualify as qualify_func
 from sqlglot.optimizer.qualify_columns import (
     quote_identifiers as quote_identifiers_func,
 )
+from sqlglot.optimizer.unnest_subqueries import unnest_subqueries
 from sqlglot.schema import MappingSchema
 
 from sqlframe.base.catalog import _BaseCatalog
@@ -34,10 +37,20 @@ from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parame
 from sqlframe.base.table import _BaseTable
 from sqlframe.base.transforms import (
     alias_pivoted_ctes,
+    has_unclear_names,
+    has_unknown_columns,
+    hide_columns_of_outer_ctes,
     mark_stars_next_to_pivots,
     name_pivots,
     parse_preserving_bracket_offsets,
+    pushdown_unambiguous_predicates,
+    remove_temporary_limits,
+    rename_lambda_parameters,
+    show_columns_of_outer_ctes,
+    sqlglot_version,
     truncates_casts,
+    unnest_subqueries_without_pivots,
+    use_spark_nulls_in_pivots,
     wrap_table_aliases,
 )
 from sqlframe.base.udf import _BaseUDFRegistration
@@ -577,24 +590,32 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 # SQLGlot ignores False when it compares expressions, but not 0
                 cast.set("truncates", truncates or 0)
         if self._is_duckdb:
+            views = {
+                table.name: self.temp_views[table.name].expression.named_selects
+                for table in expression.find_all(exp.Table)
+                if table.name in self.temp_views
+            }
             if isinstance(dialect, sqlglot.dialects.Hive):
-                pivoted_views = {
-                    table.name: self.temp_views[table.name].expression.named_selects
-                    for table in expression.find_all(exp.Table)
-                    if table.args.get("pivots") and table.name in self.temp_views
-                }
-                name_pivots(expression, pivoted_views, qualify)
+                name_pivots(expression, views, self.catalog.get_columns, qualify)
+                use_spark_nulls_in_pivots(expression)
+            if not isinstance(dialect, sqlglot.dialects.DuckDB):
+                rename_lambda_parameters(expression, itertools.chain(*views.values()))
             mark_stars_next_to_pivots(expression)
         if qualify:
             if own_names:
                 alias_pivoted_ctes(expression)
+            schema = self._get_schema(expression)
+            if own_names:
+                hide_columns_of_outer_ctes(expression, schema)
             expression = qualify_func(
                 expression,
                 dialect=dialect,
                 quote_identifiers=False,
                 identify=False,
-                schema=self.catalog._schema,
+                schema=schema,
             )
+            if own_names:
+                show_columns_of_outer_ctes(expression)
         if self._is_duckdb:
             expression = self._resolve_ctes_and_temp_views(expression)
         elif self.temp_views:
@@ -649,6 +670,54 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 if column.is_star:
                     column.set("has_all_columns", True)
         return df
+
+    def _get_schema(self, expression: exp.Expr) -> MappingSchema:
+        """
+        Get the known columns of the tables, for SQLGlot to use in a query.
+
+        SQLGlot would also use the columns of a temporary view `t` for the table `db.t`. If the
+        query reads such a table, this looks up the columns of all tables that aren't known.
+        """
+        known = self.catalog._schema
+        tables = list(expression.find_all(exp.Table)) if self._is_duckdb else []
+        if known.depth() != 1 or not any(t.db and t.name in self.temp_views for t in tables):
+            return known
+        names = {*known.mapping, *(cte.alias for cte in expression.find_all(exp.CTE))}
+        others = [t for t in tables if t.name and (t.db or t.name not in names)]
+
+        def is_field(column: exp.Column) -> bool:
+            # SQLGlot takes `a.b.c` for a column of a known table `b`, even if `b` is a column of
+            # `a`. It leaves that to DuckDB if it doesn't know the columns of the table.
+            same_name = [t for t in others if t.alias_or_name == column.table]
+            return bool(column.db and same_name) and not any(
+                not t.alias and t.db == column.db and column.catalog in ("", t.catalog)
+                for t in same_name
+            )
+
+        lookups = []
+        # The first name tells SQLGlot how many parts a full name has
+        for catalog, db, name in sorted({(t.catalog, t.db, t.name) for t in others}, reverse=True):
+            table = exp.table_(name, db=db or None, catalog=catalog or None)
+            lookups.append((table, self.catalog.get_columns(table)))
+            if db and not catalog:
+                # Keeps databases and views with the same name apart
+                table.set("catalog", exp.to_identifier(""))
+        # SQLGlot could take a column of an unknown table for one of the other tables
+        is_known = all(types for _, types in lookups) and not any(
+            is_field(column) for column in expression.find_all(exp.Column)
+        )
+        schema = MappingSchema(dialect=known.dialect, normalize=False)
+        for table, types in lookups:
+            schema.add_table(
+                table,
+                types if is_known else {},
+                dialect=self.input_dialect,
+                normalize=True,
+                match_depth=bool(table.db),
+            )
+        for name, types in known.mapping.items():
+            schema.add_table(exp.table_(name), types, match_depth=False)
+        return schema
 
     def _resolve_ctes_and_temp_views(self, expression: exp.Expr) -> exp.Expr:
         """
@@ -804,22 +873,38 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
     ) -> exp.Expr:
         dialect = dialect or self.input_dialect
         normalize_identifiers(expression, dialect=dialect)
-        rules: t.List[t.Callable] = list(OPTIMIZER_RULES)
+        rules: t.List[t.Any] = list(OPTIMIZER_RULES)
         if self._is_duckdb:
-            alias_pivoted_ctes(expression)
-            rules.insert(rules.index(merge_subqueries), wrap_table_aliases)
+            rules[rules.index(pushdown_predicates)] = pushdown_unambiguous_predicates
+            position = rules.index(merge_subqueries)
+            rules.insert(position + 1, remove_temporary_limits)
+            rules.insert(position, wrap_table_aliases)
+            if sqlglot_version() < (30, 22):
+                position = rules.index(qualify_func)
+                rules.insert(position + 1, show_columns_of_outer_ctes)
+                rules.insert(position, hide_columns_of_outer_ctes)
+            if expression.find(exp.Pivot):
+                alias_pivoted_ctes(expression)
+                rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
         if quote_identifiers:
             quote_identifiers_func(expression, dialect=dialect)
         else:
             rules = [rule for rule in rules if rule is not quote_identifiers_func]
-        return optimize(
+        schema = self._get_schema(expression)
+        if self._is_duckdb and has_unclear_names(expression, schema):
+            return expression
+        optimized = optimize(
             expression,
             dialect=dialect,
-            schema=self.catalog._schema,
+            schema=schema,
             infer_schema=True,
             quote_identifiers=quote_identifiers,
             rules=rules,
         )
+        if self._is_duckdb and has_unknown_columns(optimized):
+            # This query only works without the optimizer
+            return expression
+        return optimized
 
     def _execute(self, sql: str) -> None:
         self._cur.execute(sql)

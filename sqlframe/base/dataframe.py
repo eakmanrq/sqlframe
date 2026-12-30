@@ -24,11 +24,13 @@ from sqlglot import lineage as sqlglot_lineage
 from sqlglot.helper import ensure_list, flatten, seq_get
 from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.scope import find_all_in_scope
 
 from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
+    find_lambda_names,
     parenthesize_bitwise_not,
     replace_id_value,
 )
@@ -428,6 +430,15 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         view_columns = {name: cte.this.named_selects for name, cte in (views or {}).items()}
         tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF) if views else []
         aliases = {table.alias_or_name for table in tables if table.alias or table.args.get("db")}
+        if views:
+            aliases.update(find_lambda_names(expression))
+
+        def reads_outer_table(select: exp.Select, view: str) -> bool:
+            """Whether a query also reads columns of an outer table with the name of its view."""
+            columns = [column.parts for column in find_all_in_scope(select, exp.Column)]
+            names = {parts[:2][-1].name for parts in columns if parts[0].name == view}
+            known = {*view_columns[view]}
+            return not names <= known and not {"*", view} & (names | known)
 
         def hash_cte(cte: exp.CTE) -> str:
             columns = cte.args["alias"].args.get("columns") or []
@@ -489,6 +500,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         for name, new_name in qualifiers.items()
                         if views is None or new_name is None
                     }
+                    outer_tables = set(qualifiers)
                     sources = [node.args.get("from_"), *(node.args.get("joins") or [])]
                     for source in sources:
                         if source is None:
@@ -503,9 +515,21 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                                 pivots = table.args.get("pivots") or []
                                 if views is None or hashed_name is None:
                                     pass
-                                elif not is_view or old_name in aliases:
-                                    # Columns and hints can still use this name
-                                    table.set("alias", exp.TableAlias(this=table.this.copy()))
+                                elif not is_view or (
+                                    old_name in aliases
+                                    # SQLGlot looks for all columns with this alias in the view
+                                    and (
+                                        pivots
+                                        or old_name not in outer_tables
+                                        or not reads_outer_table(node, old_name)
+                                    )
+                                ):
+                                    named = pivots and pivots[-1].unpivot and pivots[-1].alias
+                                    columns = pivots[-1].find_all(exp.Column) if named else []
+                                    # Columns and hints can still use this name. SQLGlot can't
+                                    # optimize an UNPIVOT if both it and its table have an alias
+                                    if not named or any(column.table for column in columns):
+                                        table.set("alias", exp.TableAlias(this=table.this.copy()))
                                     hashed_name = None
                                 elif pivots and pivots[-1].alias == old_name:
                                     for pivot in pivots:
@@ -924,21 +948,24 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 replace_id_value, replacement_mapping
             ).assert_is(exp.Select)
             self._set_display_names(select_expression)
+            is_optimized = False
             if optimize:
-                select_expression = t.cast(
-                    exp.Select,
-                    self.session._optimize(select_expression, quote_identifiers=quote_identifiers),
+                optimized = self.session._optimize(
+                    select_expression, quote_identifiers=quote_identifiers
                 )
+                # Some queries only work without the optimizer
+                is_optimized = optimized is not select_expression
+                select_expression = t.cast(exp.Select, optimized)
             elif openai_config:
                 qualify(
                     select_expression,
                     dialect=self.session.input_dialect,
-                    schema=self.session.catalog._schema,
+                    schema=self.session._get_schema(select_expression),
                 )
                 # SQLGlot <30.21 needs the schema; newer versions rely on the prior qualify
                 pushdown_kwargs: t.Dict[str, t.Any] = {}
                 if "schema" in inspect.signature(pushdown_projections).parameters:
-                    pushdown_kwargs["schema"] = self.session.catalog._schema
+                    pushdown_kwargs["schema"] = self.session._get_schema(select_expression)
                 pushdown_projections(select_expression, **pushdown_kwargs)
 
             if select_expression.find(exp.BitwiseNot):
@@ -963,18 +990,18 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         typed_expression.find_all(exp.DPipe),
                     )
                 )
-                if not optimize:
+                if not is_optimized:
                     qualify(
                         typed_expression,
                         dialect=self.session.input_dialect,
-                        schema=self.session.catalog._schema,
+                        schema=self.session._get_schema(select_expression),
                         expand_alias_refs=False,
                         expand_stars=False,
                         validate_qualify_columns=False,
                         quote_identifiers=False,
                         identify=False,
                     )
-                ContainerTypeAnnotator(schema=self.session.catalog._schema).annotate(
+                ContainerTypeAnnotator(schema=self.session._get_schema(select_expression)).annotate(
                     typed_expression
                 )
                 # Keep index expressions and the original query structure unchanged.
