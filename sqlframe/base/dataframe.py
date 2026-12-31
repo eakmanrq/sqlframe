@@ -2052,8 +2052,24 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             num = min(num, int(limit_exp.expression.this))
         return self.copy(expression=self.expression.limit(num))
 
+    def _projection_width(self) -> t.Optional[int]:
+        """Return the declared output width, or None if any projection can expand."""
+        width = 0
+        for projection in self.expression.expressions:
+            value = projection.unalias().unnest()
+            if isinstance(value, exp.Aliases):
+                # An explicit list declares the outputs even for a generator.
+                width += len(value.expressions)
+            elif value.is_star or value.find(exp.Columns, exp.UDTF, exp.Inline, exp.Anonymous):
+                return None
+            else:
+                width += 1
+        return width
+
     def toDF(self, *cols: str) -> Self:
-        """Returns a new :class:`DataFrame` that with new specified column names
+        """Returns a new :class:`DataFrame` with the specified column names.
+
+        ``toDF`` cannot rename multi-column aliases.
 
         .. versionadded:: 1.6.0
 
@@ -2085,10 +2101,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         | 16|  Bob|
         +---+-----+
         """
-        if len(cols) != len(self._columns):
+        width = self._projection_width()
+        count = len(self._columns) if width is None else width
+        if len(cols) != count:
             raise ValueError(
-                f"Number of column names does not match number of columns: {len(cols)} != {len(self._columns)}"
+                f"Number of column names does not match number of columns: {len(cols)} != {count}"
             )
+        if any(isinstance(projection, exp.Aliases) for projection in self.expression.expressions):
+            raise ValueError("toDF cannot rename multi-column aliases")
         if len(cols) != len(self.expression.expressions):
             raise ValueError(
                 f"Number of column names does not match number of expressions: {len(cols)} != {len(self.expression.expressions)}"

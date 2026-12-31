@@ -1,10 +1,12 @@
 import datetime
+from unittest.mock import patch
 
 import pytest
 
 from sqlframe.base import types
 from sqlframe.spark import SparkDataFrame, SparkSession
 from sqlframe.spark import functions as F
+from sqlframe.spark.window import Window
 
 pytest_plugins = ["tests.integration.fixtures"]
 
@@ -180,3 +182,32 @@ def test_cast_aggregate_preserves_spark_label(spark_session: SparkSession):
     assert grouped.collect()[0]["CAST(sum(v) AS STRING)"] == "3"
     with pytest.raises(ValueError, match="Number of column names"):
         grouped.toDF(*grouped.columns)
+
+
+def test_to_df_counts_each_projection(spark_session: SparkSession):
+    df = spark_session.createDataFrame([(1, [7, 8])], "k int, a array<int>")
+    selected = df.select(F.col("k") + 1, F.posexplode("a").alias("i", "e"))
+    assert len(selected.columns) == 2
+    spark = spark_session.spark_session
+    with patch.object(spark, "sql", wraps=spark.sql) as sql:
+        with pytest.raises(ValueError, match="Number of column names.*2 != 3"):
+            selected.toDF(*selected.columns)
+        with pytest.raises(ValueError, match="toDF cannot rename multi-column aliases"):
+            selected.toDF("key", "pos", "value")
+        assert sql.call_count == 0
+
+
+@pytest.mark.parametrize("function", ["hash", "row_number"])
+def test_to_df_mixed_aliases(spark_session: SparkSession, function):
+    df = spark_session.createDataFrame([(1, [7, 8])], "k int, a array<int>")
+    middle = F.hash("k") if function == "hash" else F.row_number().over(Window.orderBy("k"))
+    selected = df.select(F.col("k") + 1, middle.alias("m"), F.posexplode("a").alias("i", "e"))
+    with pytest.raises(ValueError, match="toDF cannot rename multi-column aliases"):
+        selected.toDF(*selected.columns)
+
+
+def test_to_df_inline_has_unknown_width(spark_session: SparkSession):
+    df = spark_session.sql("SELECT 1 AS k, array(named_struct('x', 1, 'y', 2)) AS l")
+    selected = df.select("k", F.inline("l"))
+    with pytest.raises(ValueError, match="Number of column names.*2 != 1"):
+        selected.toDF("key", "value")
