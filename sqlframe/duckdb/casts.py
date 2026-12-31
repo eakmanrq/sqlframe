@@ -15,11 +15,8 @@ from itertools import chain
 
 from sqlglot import exp
 
-from sqlframe.base.transforms import (
-    _attach_filter_to_aggregates,
-    _top_level_aggregates,
-    desugar_pivot_to_group_by_all,
-)
+from sqlframe.base.exceptions import UnsupportedOperationError
+from sqlframe.base.transforms import _top_level_aggregates, wrap_pivot_preserving_native
 
 
 class _Kind(IntEnum):
@@ -143,6 +140,21 @@ def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp
                 continue
             if source is None or source[0] in (_Kind.DECIMAL, _Kind.DOUBLE) or source[1] != depth:
                 changes.append((position, source))
+    for position, source in changes:
+        if source is not None:
+            continue
+        cast = casts[position]
+        ancestor = cast.find_ancestor(exp.Pivot, exp.Query)
+        if (
+            isinstance(ancestor, exp.Pivot)
+            and not ancestor.unpivot
+            and _top_level_aggregates(cast.this)
+        ):
+            raise UnsupportedOperationError(
+                "Cannot safely apply Spark integer cast truncation to an unknown-type aggregate "
+                "inside this PIVOT expression. Alias the PIVOT IN values or move the CAST outside "
+                "the PIVOT."
+            )
     unknown = {id(casts[position]) for position, source in changes if source is None}
     aliases = _aliases_to_mention_once(expression, unknown)
     for position, source in reversed(changes):  # A cast inside of another one goes first
@@ -171,16 +183,17 @@ def _lift_unknown_pivot_casts(
     changes: t.Sequence[t.Tuple[int, _Type]],
 ) -> bool:
     """
-    Desugar PIVOTs containing unknown-type integer casts over aggregates into `GROUP BY ALL`
-    with `FILTER (WHERE ...)`.
+    Lift unknown-type integer casts over aggregates out of PIVOT expressions while preserving
+    native DuckDB PIVOT execution.
 
     DuckDB requires each PIVOT expression to contain a single aggregate and forbids column
-    references (such as list-comprehension variables) outside the aggregate, so a 5-branch TYPEOF
-    CASE cannot stay inside the PIVOT. Desugaring directly to `SELECT * EXCLUDE (...), <cells>
-    FROM <source> GROUP BY ALL` evaluates each bucket's aggregate once via `LIST_PACK` without
-    introducing any synthetic internal column aliases that could collide with grouping keys.
+    references outside the aggregate, so a 5-branch TYPEOF CASE cannot stay inside the PIVOT.
+    Wrapping the native PIVOT with collision-free grouping-column prefixing evaluates each
+    aggregate once inside native PIVOT (preserving key-type coercion, null-safe bucket matching,
+    and dynamic `pivot_filter_threshold` strategy selection) and applies Spark truncation in the
+    enclosing projection.
     """
-    pivots_to_lift: t.Dict[int, exp.Pivot] = {}
+    pivots_to_lift: t.Dict[int, t.Set[int]] = {}
     for position, source in changes:
         if source is not None:
             continue
@@ -190,26 +203,89 @@ def _lift_unknown_pivot_casts(
             continue
         if not _top_level_aggregates(cast.this):
             continue
-        pivots_to_lift[id(ancestor)] = ancestor
+        for agg in ancestor.expressions:
+            if cast is agg or any(c is cast for c in agg.find_all(exp.Cast)):
+                pivots_to_lift.setdefault(id(ancestor), set()).add(id(agg))
+                break
 
     if not pivots_to_lift:
         return False
 
     lifted_any = False
     for pivot in reversed(list(expression.find_all(exp.Pivot))):
-        if id(pivot) not in pivots_to_lift:
+        lifted_agg_ids = pivots_to_lift.get(id(pivot))
+        if not lifted_agg_ids:
             continue
 
-        def build_cell(
-            aggregation: exp.Expr,
-            prefix: str,
-            cond: exp.Expr,
-            _pivot: exp.Pivot = pivot,
-        ) -> t.Tuple[exp.Expr, str]:
-            public_name = _pivot_public_name(_pivot, aggregation, prefix)
-            return _attach_filter_to_aggregates(aggregation.unalias(), cond), public_name
+        inner_agg_exprs: t.List[exp.Expr] = []
+        # Each entry: (orig_agg, template_or_None, [(placeholder_name, inner_agg_index), ...])
+        agg_specs: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr], t.List[t.Tuple[str, int]]]] = []
+        placeholder_counter = 0
 
-        if desugar_pivot_to_group_by_all(pivot, build_cell):
+        for agg in pivot.expressions:
+            if id(agg) not in lifted_agg_ids:
+                idx = len(inner_agg_exprs)
+                inner_agg_exprs.append(agg.unalias().copy())
+                agg_specs.append((agg, None, [("", idx)]))
+                continue
+
+            template = agg.unalias().copy()
+            top_aggs = _top_level_aggregates(template)
+            if not top_aggs:
+                idx = len(inner_agg_exprs)
+                inner_agg_exprs.append(agg.unalias().copy())
+                agg_specs.append((agg, None, [("", idx)]))
+                continue
+
+            placeholders: t.List[t.Tuple[str, int]] = []
+            for agg_node in top_aggs:
+                idx = len(inner_agg_exprs)
+                inner_agg_exprs.append(agg_node.copy())
+                ph_name = f"__sqlframe_cast_ph_{placeholder_counter}"
+                placeholder_counter += 1
+                ph_col = exp.column(ph_name, quoted=True)
+                if agg_node is template:
+                    template = ph_col
+                else:
+                    agg_node.replace(ph_col)
+                placeholders.append((ph_name, idx))
+            agg_specs.append((agg, template, placeholders))
+
+        def build_post_projections(
+            buckets: t.Sequence[t.Tuple[str, str]],
+            agg_aliases: t.Sequence[str],
+            _pivot: exp.Pivot = pivot,
+            _agg_specs: t.Sequence[
+                t.Tuple[exp.Expr, t.Optional[exp.Expr], t.List[t.Tuple[str, int]]]
+            ] = agg_specs,
+        ) -> t.Sequence[t.Tuple[exp.Expr, str]]:
+            projections: t.List[t.Tuple[exp.Expr, str]] = []
+            for v_alias, pub_prefix in buckets:
+                for orig_agg, template, placeholders in _agg_specs:
+                    pub_name = _pivot_public_name(_pivot, orig_agg, pub_prefix)
+                    if template is None:
+                        idx = placeholders[0][1]
+                        expr: exp.Expr = exp.column(f"{v_alias}_{agg_aliases[idx]}", quoted=True)
+                    else:
+                        expr = template.copy()
+                        repl_map = {
+                            ph_name: exp.column(f"{v_alias}_{agg_aliases[idx]}", quoted=True)
+                            for ph_name, idx in placeholders
+                        }
+                        if (
+                            isinstance(expr, exp.Column)
+                            and not expr.table
+                            and expr.name in repl_map
+                        ):
+                            expr = repl_map[expr.name].copy()
+                        else:
+                            for col in list(expr.find_all(exp.Column)):
+                                if not col.table and col.name in repl_map:
+                                    col.replace(repl_map[col.name].copy())
+                    projections.append((expr, pub_name))
+            return projections
+
+        if wrap_pivot_preserving_native(pivot, inner_agg_exprs, build_post_projections):
             lifted_any = True
 
     return lifted_any

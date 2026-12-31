@@ -7,9 +7,13 @@ The expected values come from PySpark 4.3.0.
 import typing as t
 
 import pytest
+import sqlglot
+from packaging.version import Version
 
 from sqlframe.duckdb import DuckDBSession, Window
 from sqlframe.duckdb import functions as F
+
+SQLGLOT_VERSION = Version(sqlglot.__version__)  # type: ignore
 
 pytest_plugins = ["tests.common_fixtures"]
 
@@ -709,12 +713,8 @@ def test_cast_of_pivot_sum_truncates_after_aggregation(
             "WITH t AS (SELECT * FROM VALUES (0.6, 9), (0.6, 9), (0.6, 9) AS v(x, y)) "
             "SELECT * FROM t PIVOT (CAST(SUM(x) AS INT) FOR y IN (9 AS b))"
         )
-    if use_physical and qualify:
-        import sqlglot
-        from packaging.version import Version
-
-        if Version(sqlglot.__version__) >= Version("30.24"):
-            pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+    if use_physical and qualify and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
 
     # SUM = 1.8: Spark truncates after SUM -> 1 (not truncating inputs -> 0; DuckDB rounds -> 2)
     df_spark = duckdb_session.sql(query, qualify=qualify)
@@ -739,10 +739,7 @@ def test_cast_of_pivot_sum_truncates_after_aggregation(
 def test_cast_of_pivot_grouped_signed_null_missing_and_adjacent_count(
     duckdb_session: DuckDBSession, qualify, use_physical
 ):
-    import sqlglot
-    from packaging.version import Version
-
-    if use_physical and qualify and Version(sqlglot.__version__) >= Version("30.24"):
+    if use_physical and qualify and SQLGLOT_VERSION >= Version("30.24"):
         pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
 
     if use_physical:
@@ -765,7 +762,7 @@ def test_cast_of_pivot_grouped_signed_null_missing_and_adjacent_count(
     assert df_grp.collect()[0].__fields__ == ["g", "b"]
     check_opts = (
         (False,)
-        if use_physical and (qualify or Version(sqlglot.__version__) >= Version("30.24"))
+        if use_physical and (qualify or SQLGLOT_VERSION >= Version("30.24"))
         else (True, False)
     )
     for opt in check_opts:
@@ -811,7 +808,7 @@ def test_cast_of_pivot_grouped_signed_null_missing_and_adjacent_count(
         assert [tuple(r) for r in df_mix.collect()] == expected_mix
         assert df_mix.collect()[0].__fields__ == ["a_n", "a_m", "a_s", "b_n", "b_m", "b_s"]
         raw_mix = df_mix.sql(dialect="duckdb", optimize=False)
-        assert raw_mix.upper().count('MAX("X")') == 2, raw_mix  # 1 per pivot bucket (a, b)
+        assert raw_mix.upper().count('MAX("X")') == 1, raw_mix
         assert "_sqlframe_" not in raw_mix.lower(), raw_mix
         res_mix = duckdb_session._conn.execute(raw_mix)
         assert res_mix.fetchall() == expected_mix
@@ -834,9 +831,6 @@ def test_cast_of_pivot_grouped_signed_null_missing_and_adjacent_count(
 def test_pivot_integer_cast_immune_to_generated_name_collisions(
     duckdb_session: DuckDBSession, group_col, cast_kw, val_sql
 ):
-    import sqlglot
-    from packaging.version import Version
-
     conn = duckdb_session._conn
     conn.execute(
         f'CREATE OR REPLACE TABLE t_col AS SELECT {val_sql} AS x, 9 AS y, 57 AS "{group_col}"'
@@ -849,7 +843,7 @@ def test_pivot_integer_cast_immune_to_generated_name_collisions(
         f"PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (7 AS a, 9 AS b))"
     )
 
-    check_opts = (False,) if Version(sqlglot.__version__) >= Version("30.24") else (True, False)
+    check_opts = (False,) if SQLGLOT_VERSION >= Version("30.24") else (True, False)
     for query, exp_rows, exp_cols, case_insensitive_cols in (
         (q_proj, [(None, 1)], ["a", "b"], False),
         (q_star, [(57, None, 1)], [group_col, "a", "b"], False),
@@ -881,9 +875,6 @@ def test_pivot_integer_cast_immune_to_generated_name_collisions(
 def test_pivot_integer_cast_mixed_slots_and_sum_truncation_with_colliding_keys(
     duckdb_session: DuckDBSession, group_col
 ):
-    import sqlglot
-    from packaging.version import Version
-
     conn = duckdb_session._conn
     # Mixed COUNT + CAST(SUM(x) AS INT) (0.6*3 = 1.8 -> 1, not 0) + unknown text MAX(z)
     conn.execute(
@@ -899,7 +890,7 @@ def test_pivot_integer_cast_mixed_slots_and_sum_truncation_with_colliding_keys(
         f"SELECT `{group_col}`, a_n, b_n, b_m, b_s FROM t_mix_col "
         "PIVOT (COUNT(x) AS n, CAST(SUM(x) AS INT) AS m, MAX(z) AS s FOR y IN (7 AS a, 9 AS b))"
     )
-    check_opts = (False,) if Version(sqlglot.__version__) >= Version("30.24") else (True, False)
+    check_opts = (False,) if SQLGLOT_VERSION >= Version("30.24") else (True, False)
     for query, exp_rows, exp_cols in (
         (
             q_star,
@@ -981,3 +972,363 @@ def test_pivot_integer_cast_late_binding_derived_names_and_volatile_count(
     res_seq = conn.execute(sql_seq).fetchall()
     assert len(res_seq) == 1
     assert conn.execute("SELECT CURRVAL('s_cast_sf')").fetchone()[0] == nat_calls
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("mode", ["unregistered", "registered", "late_bound"])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize("label_sql", ["9 AS b", "'9' AS b"])
+@pytest.mark.parametrize("signed_val, expected_val", [("3.9", 3), ("-3.9", -3)])
+def test_pivot_integer_cast_preserves_key_type(
+    duckdb_session: DuckDBSession,
+    qualify,
+    mode,
+    cast_kw,
+    label_sql,
+    signed_val,
+    expected_val,
+):
+    if qualify and mode != "registered" and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    setup_sql = (
+        "CREATE OR REPLACE TABLE tk_cast AS SELECT * FROM "
+        f"(VALUES (8.9, '09'), ({signed_val}, '9'), (1.9, 'other'), (2.9, ' 9 '), (4.9, '9.0')) "
+        "AS v(x, y)"
+    )
+    if mode != "late_bound":
+        conn.execute(setup_sql)
+        if mode == "registered":
+            duckdb_session.catalog.add_table(
+                "tk_cast", duckdb_session.catalog.get_columns("tk_cast")
+            )
+
+    query = f"SELECT * FROM tk_cast PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({label_sql}))"
+    df = duckdb_session.sql(query, qualify=qualify)
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24") or (mode == "registered" and not qualify):
+        sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+
+    if mode == "late_bound":
+        conn.execute(setup_sql)
+
+    got = df.collect()
+    assert [tuple(r) for r in got] == [(expected_val,)]
+    assert list(got[0].__fields__) == ["b"]
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == [(expected_val,)]
+        assert [c[0] for c in res.description] == ["b"]
+    spark_sql = df.sql(dialect="spark", optimize=False)
+    assert "PIVOT" in spark_sql.upper() and "TYPEOF" not in spark_sql.upper()
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize(
+    "setup_sql, in_clause, expected_rows, expected_cols",
+    [
+        (
+            "CREATE OR REPLACE TABLE tn_c AS SELECT * FROM (VALUES (3.9, NULL::INT), (5.9, 9)) AS v(x, y)",
+            "CAST(NULL AS INT) AS z",
+            [(3,)],
+            ["z"],
+        ),
+        (
+            "CREATE OR REPLACE TABLE tn_c AS SELECT * FROM (VALUES (3.9, NULL::INT), (5.9, 9)) AS v(x, y)",
+            "NULL AS z",
+            [(3,)],
+            ["z"],
+        ),
+        (
+            "CREATE OR REPLACE TABLE tn_c AS SELECT * FROM (VALUES (5.9, 9)) AS v(x, y)",
+            "9 AS b, CAST(NULL AS INT) AS z",
+            [(5, None)],
+            ["b", "z"],
+        ),
+        (
+            "CREATE OR REPLACE TABLE tn_c AS SELECT * FROM (VALUES (NULL::DOUBLE, NULL::INT)) AS v(x, y)",
+            "9 AS b, CAST(NULL AS INT) AS z",
+            [(None, None)],
+            ["b", "z"],
+        ),
+        (
+            "CREATE OR REPLACE TABLE tn_c AS SELECT * FROM "
+            "(VALUES (8.9, '09'), (3.9, '9'), (-2.9, NULL), (1.9, 'other')) AS v(x, y)",
+            "9 AS b, CAST(NULL AS VARCHAR) AS z",
+            [(3, -2)],
+            ["b", "z"],
+        ),
+    ],
+)
+def test_pivot_integer_cast_typed_null_and_key_coercion(
+    duckdb_session: DuckDBSession,
+    qualify,
+    cast_kw,
+    setup_sql,
+    in_clause,
+    expected_rows,
+    expected_cols,
+):
+    if qualify and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(setup_sql)
+    query = f"SELECT * FROM tn_c PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({in_clause}))"
+    df = duckdb_session.sql(query, qualify=qualify)
+    got = df.collect()
+    assert [tuple(r) for r in got] == expected_rows
+    assert list(got[0].__fields__) == expected_cols
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24"):
+        sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_rows
+        assert [c[0] for c in res.description] == expected_cols
+
+
+@pytest.mark.parametrize("with_group", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize(
+    "threshold, num_buckets",
+    [
+        (None, 20),
+        (None, 21),
+        (1, 1),
+        (1, 2),
+    ],
+)
+def test_pivot_integer_cast_wide_and_threshold_matches_native_sequence_evaluations(
+    duckdb_session: DuckDBSession, with_group, cast_kw, threshold, num_buckets
+):
+    conn = duckdb_session._conn
+    if threshold is not None:
+        conn.execute(f"SET pivot_filter_threshold = {threshold}")
+    try:
+        if with_group:
+            conn.execute(
+                "CREATE OR REPLACE TABLE t_w_c AS SELECT * FROM "
+                '(VALUES (57, 1, 0.9), (57, 2, 0.9), (57, 3, 0.9)) AS v("b__sqlframe_c0", y, x)'
+            )
+            conn.execute(
+                "CREATE OR REPLACE TABLE t_w_c_nat AS SELECT * FROM "
+                '(VALUES (57, 1, 0), (57, 2, 0), (57, 3, 0)) AS v("b__sqlframe_c0", y, x)'
+            )
+        else:
+            conn.execute(
+                "CREATE OR REPLACE TABLE t_w_c AS SELECT * FROM "
+                "(VALUES (1, 0.9), (2, 0.9), (3, 0.9)) AS v(y, x)"
+            )
+            conn.execute(
+                "CREATE OR REPLACE TABLE t_w_c_nat AS SELECT * FROM "
+                "(VALUES (1, 0), (2, 0), (3, 0)) AS v(y, x)"
+            )
+        in_list = ", ".join(f"{i} AS k{i}" for i in range(1, num_buckets + 1))
+
+        def reset_seq(name: str) -> None:
+            conn.execute(f"DROP SEQUENCE IF EXISTS {name}")
+            conn.execute(f"CREATE SEQUENCE {name} START 1")
+
+        # Native baseline (x=0 so truncated Spark MAX(NEXTVAL + 0.9) matches native MAX(NEXTVAL + 0))
+        reset_seq("sq_cnat")
+        nat_sql = (
+            f"SELECT * FROM t_w_c_nat PIVOT (MAX(NEXTVAL('sq_cnat') + x) FOR y IN ({in_list}))"
+        )
+        nat_rows = conn.execute(nat_sql).fetchall()
+        nat_calls = conn.execute("SELECT CURRVAL('sq_cnat')").fetchone()[0]
+
+        query = (
+            f"SELECT * FROM t_w_c "
+            f"PIVOT ({cast_kw}(MAX(NEXTVAL('sq_csf') + x) AS INT) FOR y IN ({in_list}))"
+        )
+        reset_seq("sq_csf")
+        df = duckdb_session.sql(query, qualify=False)
+        raw_sql = df.sql(dialect="duckdb", optimize=False)
+        sqls = [raw_sql]
+        if SQLGLOT_VERSION < Version("30.24"):
+            sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+        # Zero sequence evaluation during render
+        with pytest.raises(Exception):
+            conn.execute("SELECT CURRVAL('sq_csf')")
+
+        reset_seq("sq_csf")
+        got = [tuple(r) for r in df.collect()]
+        assert got == nat_rows
+        assert conn.execute("SELECT CURRVAL('sq_csf')").fetchone()[0] == nat_calls
+        assert raw_sql.upper().count("MAX(") == 1, raw_sql
+
+        for sql in sqls:
+            reset_seq("sq_csf")
+            res = conn.execute(sql).fetchall()
+            assert res == nat_rows
+            assert conn.execute("SELECT CURRVAL('sq_csf')").fetchone()[0] == nat_calls
+    finally:
+        if threshold is not None:
+            conn.execute("RESET pivot_filter_threshold")
+
+
+def test_pivot_integer_cast_wide_mixed_count_and_typeof_composition(
+    duckdb_session: DuckDBSession,
+):
+    conn = duckdb_session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_w_mix AS SELECT * FROM "
+        "(VALUES (57, 1, 0.9, 'red'), (57, 2, 0.9, 'red'), (57, 3, 0.9, 'red')) "
+        'AS v("b__sqlframe_c0", y, x, z)'
+    )
+    in_list = ", ".join(f"{i} AS k{i}" for i in range(1, 22))
+    conn.execute("DROP SEQUENCE IF EXISTS sq_wmix; CREATE SEQUENCE sq_wmix START 1")
+    query = (
+        "SELECT * FROM t_w_mix PIVOT ("
+        "COUNT(x) AS n, CAST(MAX(NEXTVAL('sq_wmix') + x) AS INT) AS m, MAX(z) AS s "
+        f"FOR y IN ({in_list}))"
+    )
+    df = duckdb_session.sql(query, qualify=False)
+    raw_sql = df.sql(dialect="duckdb", optimize=False)
+    with pytest.raises(Exception):
+        conn.execute("SELECT CURRVAL('sq_wmix')")
+
+    # NEXTVAL produces 1, 2, 3 (3 total calls); + 0.9 truncates under Spark to 1, 2, 3 (not 2, 3, 4)
+    expected_head = (57, 1, 1, "red", 1, 2, "red", 1, 3, "red", 0, None, None)
+    conn.execute("DROP SEQUENCE IF EXISTS sq_wmix; CREATE SEQUENCE sq_wmix START 1")
+    got = [tuple(r) for r in df.collect()]
+    assert got[0][: len(expected_head)] == expected_head
+    assert conn.execute("SELECT CURRVAL('sq_wmix')").fetchone()[0] == 3
+
+    conn.execute("DROP SEQUENCE IF EXISTS sq_wmix; CREATE SEQUENCE sq_wmix START 1")
+    res = conn.execute(raw_sql).fetchall()
+    assert res[0][: len(expected_head)] == expected_head
+    assert conn.execute("SELECT CURRVAL('sq_wmix')").fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize(
+    "setup_sql, in_clause, expected_rows, expected_cols, explicit_col",
+    [
+        (
+            "CREATE OR REPLACE TABLE tb_c AS SELECT * FROM (VALUES (3.9, NULL::INT), (5.9, 9)) AS v(x, y)",
+            "NULL",
+            [(3,)],
+            ["null"],
+            "`null`",
+        ),
+        (
+            "CREATE OR REPLACE TABLE tb_c AS SELECT * FROM (VALUES (3.9, NULL::INT), (5.9, 9)) AS v(x, y)",
+            "9, NULL",
+            [(5, 3)],
+            ["9", "null"],
+            "`null`",
+        ),
+        (
+            "CREATE OR REPLACE TABLE tb_c AS SELECT * FROM (VALUES (3.9, TRUE), (5.9, FALSE)) AS v(x, y)",
+            "TRUE, FALSE",
+            [(3, 5)],
+            ["true", "false"],
+            "`true`",
+        ),
+        (
+            "CREATE OR REPLACE TABLE tb_c AS SELECT * FROM (VALUES (3.9, TRUE), (5.9, FALSE)) AS v(x, y)",
+            "TRUE AS t, FALSE AS f",
+            [(3, 5)],
+            ["t", "f"],
+            "t",
+        ),
+        (
+            "CREATE OR REPLACE TABLE tb_c AS SELECT * FROM (VALUES (3.9, DATE '2020-03-18')) AS v(x, y)",
+            "DATE '2020-03-18'",
+            [(3,)],
+            ["2020-03-18"],
+            "`2020-03-18`",
+        ),
+        (
+            "CREATE OR REPLACE TABLE tb_c AS SELECT * FROM (VALUES (3.9, DATE '2020-03-18')) AS v(x, y)",
+            "DATE '2020-03-18' AS d1, DATE '2020-03-19' AS d2",
+            [(3, None)],
+            ["d1", "d2"],
+            "d2",
+        ),
+        (
+            "CREATE OR REPLACE TABLE tb_c AS SELECT * FROM (VALUES (3.9, 9)) AS v(x, y)",
+            "CAST(9 AS INT)",
+            [(3,)],
+            ["9"],
+            "`9`",
+        ),
+        (
+            "CREATE OR REPLACE TABLE tb_c AS SELECT * FROM (VALUES (3.9, NULL::INT), (5.9, 9)) AS v(x, y)",
+            "CAST(NULL AS INT)",
+            [(3,)],
+            ["null"],
+            "`null`",
+        ),
+    ],
+)
+def test_pivot_integer_cast_unaliased_standard_constant_buckets(
+    duckdb_session: DuckDBSession,
+    qualify,
+    registered,
+    cast_kw,
+    setup_sql,
+    in_clause,
+    expected_rows,
+    expected_cols,
+    explicit_col,
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+    is_unaliased_bool = in_clause == "TRUE, FALSE"
+    if registered and is_unaliased_bool and qualify:
+        pytest.skip("SQLGlot expands registered unaliased boolean PIVOT names as _n/_m on qualify")
+    if registered and qualify and "null" in expected_cols:
+        pytest.skip(
+            "Pre-existing main behavior: qualify=True expands bare 'null' column as SQL NULL literal"
+        )
+
+    conn = duckdb_session._conn
+    conn.execute(setup_sql)
+    if registered:
+        duckdb_session.catalog.add_table("tb_c", duckdb_session.catalog.get_columns("tb_c"))
+
+    q_star = f"SELECT * FROM tb_c PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({in_clause}))"
+    df = duckdb_session.sql(q_star, qualify=qualify)
+    got = df.collect()
+    assert [tuple(r) for r in got] == expected_rows
+    assert [c.lower() for c in got[0].__fields__] == [c.lower() for c in expected_cols]
+
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if (SQLGLOT_VERSION < Version("30.24") and not (registered and is_unaliased_bool)) or (
+        registered and not qualify and not is_unaliased_bool
+    ):
+        sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_rows
+        assert [c[0].lower() for c in res.description] == [c.lower() for c in expected_cols]
+
+    # Explicit projection of a generated column (aliased so qualify=True avoids main's bare-null
+    # outer-CTE projection bug; also check bare projection whenever not hitting that main bug)
+    exp_idx = [c.lower() for c in expected_cols].index(explicit_col.strip("`").lower())
+    proj_queries = [
+        f"SELECT {explicit_col} AS picked FROM tb_c PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({in_clause}))"
+    ]
+    if not (qualify and explicit_col.strip("`").lower() == "null"):
+        proj_queries.append(
+            f"SELECT {explicit_col} FROM tb_c PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({in_clause}))"
+        )
+    for q_proj in proj_queries:
+        df_p = duckdb_session.sql(q_proj, qualify=qualify)
+        assert [tuple(r) for r in df_p.collect()] == [(expected_rows[0][exp_idx],)]
+        p_sqls = [df_p.sql(dialect="duckdb", optimize=False)]
+        if (
+            SQLGLOT_VERSION < Version("30.24")
+            and not qualify
+            and not (registered and is_unaliased_bool)
+        ) or (registered and not qualify and not is_unaliased_bool):
+            p_sqls.extend([df_p.sql(dialect="duckdb"), df_p.sql(dialect="duckdb", optimize=True)])
+        for sql in p_sqls:
+            assert conn.execute(sql).fetchall() == [(expected_rows[0][exp_idx],)]

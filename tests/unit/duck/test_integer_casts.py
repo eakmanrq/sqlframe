@@ -212,7 +212,21 @@ def test_pivot_integer_cast_with_adjacent_count_evaluates_aggregate_once(session
         "PIVOT (CAST(MAX(x) AS INT) AS m, COUNT(x) AS n FOR y IN (7 AS a, 9 AS b))"
     )
     sql = session._to_sql(parse_one(query, read="spark"), quote_identifiers=False)
-    # 1 filtered aggregate per pivot bucket (a and b), never 5 per bucket, and no synthetic aliases
-    assert sql.upper().count("MAX(") == 2, sql
-    assert sql.upper().count("COUNT(") == 2, sql
+    # Preserves native PIVOT with 1 aggregate per expression (never 5) and no synthetic _sqlframe_c
+    assert "PIVOT(" in sql.upper() or "PIVOT (" in sql.upper(), sql
+    assert sql.upper().count("MAX(") == 1, sql
+    assert sql.upper().count("COUNT(") == 1, sql
     assert "_sqlframe_c" not in sql.lower(), sql
+
+
+def test_pivot_integer_cast_declined_expression_never_emits_multiple_aggregates(session):
+    from sqlframe.base.exceptions import UnsupportedOperationError
+
+    # Exotic unaliased computed buckets cannot be lifted safely; must raise rather than
+    # falling through and emitting 5 aggregates inside exp.Pivot.
+    for query in (
+        "SELECT * FROM physical_t PIVOT (CAST(MAX(x) AS INT) FOR y IN (1 + 2))",
+        "SELECT * FROM physical_t PIVOT (TRY_CAST(SUM(x) AS INT) FOR y IN (1 + 2))",
+    ):
+        with pytest.raises(UnsupportedOperationError):
+            session._to_sql(parse_one(query, read="spark"), quote_identifiers=False)
