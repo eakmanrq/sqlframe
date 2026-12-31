@@ -2833,10 +2833,10 @@ def test_pg_unverified_stored_values(session, sent, function_table):
         ("nvl2", "x", F.nvl2(t.v, F.lit(1), F.lit(2))),
         ("same", "x", F.call_function("same", t.id)),
         ("testing", "x", F.call_function("testing", t.id, F.lit(1))),
-        ("unknown_fn", "x", F.expr(f"unknown_fn({t.id.expression.sql()})")),
+        ("unknown_fn", "x", F.expr("unknown_fn(id)")),
         ("unix_seconds", "x", F.unix_seconds(t.ts)),
-        ("unix_seconds", "x", F.expr(f"unix_seconds({t.ts.expression.sql()})")),
-        ("md5", "txt", F.expr(f"concat('!', md5({t.txt.expression.sql()}))")),
+        ("unix_seconds", "x", F.expr("unix_seconds(ts)")),
+        ("md5", "txt", F.expr("concat('!', md5(txt))")),
         ("second", "x", F.floor(F.second(t.tz))),
     ]:
         sent.clear()
@@ -2859,9 +2859,7 @@ def test_pg_unverified_stored_values(session, sent, function_table):
         t.update(
             {
                 "x": F.lit(5),
-                "out_d": F.expr(
-                    f"abs(sin({t.a.expression.sql()}[0] + length(cast({t.j.expression.sql()}[0] as string))))"
-                ),
+                "out_d": F.expr("abs(sin(a[0] + length(cast(j[0] as string))))"),
             },
             where=t.id == 1,
         ).execute()

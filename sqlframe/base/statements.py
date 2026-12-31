@@ -423,6 +423,10 @@ def _set_type(lookup: exp.Bracket, typed: exp.Bracket, session: _BaseSession) ->
     if not _has_number(typed):
         return None
     function = lookup.find_ancestor(*PARSED_TWICE) if session._is_duckdb else None
+    # element_at already counts from one. It must not hide an unverified unix_seconds
+    # behind the double index shift in older SQLGlot versions.
+    if isinstance(function, exp.UnixSeconds) and lookup.args.get("offset") == 1:
+        return None
     if function and not (isinstance(function, exp.Distinct) and len(function.expressions) < 2):
         if SQLGLOT_VERSION < (30, 41):
             return (
