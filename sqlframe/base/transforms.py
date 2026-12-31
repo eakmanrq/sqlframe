@@ -1,7 +1,6 @@
 # This code is based on code from Apache Spark under the license found in the LICENSE file located in the 'sqlframe' folder.
 
 import copy
-import datetime
 import math
 import re
 import struct
@@ -462,10 +461,43 @@ _PIVOT_STR_TYPES = {
     exp.DataType.Type.NVARCHAR,
 }
 _PIVOT_INT_STR_RE = re.compile(r"^[+-]?[0-9]+$")
+_PIVOT_DEC_STR_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+_PIVOT_FLOAT_SUFFIX_RE = re.compile(
+    r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[dDfF]$"
+)
+_PIVOT_NONFINITE_STRS = frozenset(
+    {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
+)
 _PIVOT_DATE_YMD_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$")
 _PIVOT_DATE_YM_RE = re.compile(r"^(\d{4})-(\d{1,2})$")
 _PIVOT_DATE_COMPACT_RE = re.compile(r"^\d{8}$")
 _SPARK_MAX_DEC_PRECISION = 38
+_DUCKDB_EXACT_INT_TYPEOF_NAMES = (
+    "TINYINT",
+    "SMALLINT",
+    "INTEGER",
+    "BIGINT",
+    "HUGEINT",
+    "UTINYINT",
+    "USMALLINT",
+    "UINTEGER",
+    "UBIGINT",
+    "UHUGEINT",
+)
+
+
+def _format_proleptic_date(year: int, month: int, day: int) -> t.Optional[str]:
+    if year < 0 or year > 9999 or month < 1 or month > 12 or day < 1:
+        return None
+    is_leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    days_in_month = (31, 29 if is_leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[month - 1]
+    if day > days_in_month:
+        return None
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def _is_safe_try_cast(node: exp.Expr) -> bool:
+    return type(node) is exp.TryCast and bool(node.args.get("safe"))
 
 
 def _spark_decimal_ps(dec: Decimal) -> t.Tuple[int, int]:
@@ -571,8 +603,19 @@ class _PivotConst:
         if self.kind in ("float32", "float64"):
             return str(self.value)
         if self.kind == "date":
-            return self.value.isoformat()
+            return str(self.value)
         return str(self.value)
+
+    @property
+    def canonical_num(self) -> t.Optional[str]:
+        if self.kind == "int":
+            return str(self.value)
+        if self.kind == "decimal":
+            text = format(self.value, "f")
+            if "." in text:
+                text = text.rstrip("0").rstrip(".")
+            return "0" if text in ("", "-0") else text
+        return None
 
     def to_duckdb_expr(self) -> exp.Expr:
         if self.kind == "null":
@@ -595,7 +638,7 @@ class _PivotConst:
             base = exp.Neg(this=exp.Literal.number(text)) if fv < 0 else exp.Literal.number(text)
         elif self.kind == "date":
             return exp.cast(
-                exp.Literal.string(self.value.isoformat()),
+                exp.Literal.string(str(self.value)),
                 self.dtype.copy() if self.dtype is not None else exp.DataType.build("DATE"),
             )
         else:
@@ -905,7 +948,7 @@ def eval_pivot_constant(
         return _PivotConst("int", res_i, exp.DataType(this=res_type))
 
     if isinstance(node, exp.Cast):
-        is_try = type(node) is exp.TryCast
+        is_try = _is_safe_try_cast(node)
         to = node.to
         inner = eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
         if inner is None:
@@ -1000,7 +1043,12 @@ def eval_pivot_constant(
                         return None
                     dec = Decimal(int(fv))
                 elif inner.kind == "str":
-                    dec = Decimal(inner.value.strip())
+                    s = inner.value.strip()
+                    if not _PIVOT_DEC_STR_RE.match(s):
+                        return (
+                            _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+                        )
+                    dec = Decimal(s)
                     if not dec.is_finite():
                         return (
                             _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
@@ -1018,7 +1066,14 @@ def eval_pivot_constant(
                 if inner.kind in ("int", "decimal", "float32", "float64"):
                     fv = float(inner.value)
                 elif inner.kind == "str":
-                    fv = float(inner.value.strip())
+                    s = inner.value.strip()
+                    if s.lower() in _PIVOT_NONFINITE_STRS or _PIVOT_FLOAT_SUFFIX_RE.match(s):
+                        return None
+                    if not _PIVOT_DEC_STR_RE.match(s):
+                        return (
+                            _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+                        )
+                    fv = float(s)
                 else:
                     return None
             except ValueError:
@@ -1054,17 +1109,15 @@ def eval_pivot_constant(
             if inner.kind == "str":
                 s = inner.value.strip()
                 if m := _PIVOT_DATE_YMD_RE.match(s):
-                    try:
-                        dv = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-                    except ValueError:
+                    dv = _format_proleptic_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                    if dv is None:
                         return (
                             _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
                         )
                     return _PivotConst("date", dv, to, explicit_dtype=True)
                 if m := _PIVOT_DATE_YM_RE.match(s):
-                    try:
-                        dv = datetime.date(int(m.group(1)), int(m.group(2)), 1)
-                    except ValueError:
+                    dv = _format_proleptic_date(int(m.group(1)), int(m.group(2)), 1)
+                    if dv is None:
                         return (
                             _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
                         )
@@ -1179,7 +1232,20 @@ def fold_pivot_in_constants(
 
             const = eval_pivot_constant(inner, truncate_int_casts=truncate_int_casts)
             if const is None:
-                new_exprs.append(val)
+                # Preserve strict Spark CAST(...) semantics on DuckDB output instead of letting
+                # SQLGlot render Spark's TryCast(safe=None) as TRY_CAST(...).
+                if any(
+                    type(c) is exp.TryCast and not c.args.get("safe")
+                    for c in inner.find_all(exp.TryCast)
+                ):
+                    strict_val = val.copy()
+                    for c in list(strict_val.find_all(exp.TryCast)):
+                        if type(c) is exp.TryCast and not c.args.get("safe"):
+                            c.replace(exp.Cast(this=c.this.copy(), to=c.to.copy()))
+                    new_exprs.append(strict_val)
+                    changed = True
+                else:
+                    new_exprs.append(val)
                 continue
 
             folded = const.to_duckdb_expr()
@@ -1259,6 +1325,83 @@ _LEGACY_DUCKDB_NULL_IGNORING_AGGS = (
 )
 
 
+def lower_spark_pivot_first_ignore_nulls(expression: exp.Expr, *, legacy_filter: bool) -> None:
+    """
+    Lower Spark `FIRST(x) [FILTER (WHERE p)] IGNORE NULLS` inside PIVOT to DuckDB `ANY_VALUE(...)`
+    across all DuckDB versions. DuckDB does not support `IGNORE NULLS` on non-window `FIRST`, and
+    SQLGlot strips the `IGNORE NULLS` modifier when generating DuckDB SQL.
+    """
+    for pivot in expression.find_all(exp.Pivot):
+        if pivot.unpivot or not pivot.args.get("spark_pivot"):
+            continue
+        for ign in list(pivot.find_all(exp.IgnoreNulls)):
+            if ign.find_ancestor(exp.Pivot, exp.Query) is not pivot:
+                continue
+            target = ign.this
+            if (
+                isinstance(target, exp.Filter)
+                and isinstance(target.this, exp.First)
+                and not target.this.expressions
+                and target.this.this is not None
+                and not isinstance(target.this.this, exp.Star)
+            ):
+                where = target.expression
+                pred = where.this if isinstance(where, exp.Where) else where
+                if pred is None:
+                    continue
+                if legacy_filter:
+                    ign.replace(
+                        exp.AnyValue(this=exp.case().when(pred.copy(), target.this.this.copy()))
+                    )
+                else:
+                    ign.replace(
+                        exp.Filter(
+                            this=exp.AnyValue(this=target.this.this.copy()),
+                            expression=exp.Where(this=pred.copy()),
+                        )
+                    )
+                continue
+            if (
+                isinstance(target, exp.First)
+                and not target.expressions
+                and target.this is not None
+                and not isinstance(target.this, exp.Star)
+            ):
+                parent_flt = ign.parent
+                if isinstance(parent_flt, exp.Filter) and parent_flt.this is ign:
+                    where = parent_flt.expression
+                    pred = where.this if isinstance(where, exp.Where) else where
+                    if pred is not None:
+                        if legacy_filter:
+                            parent_flt.replace(
+                                exp.AnyValue(this=exp.case().when(pred.copy(), target.this.copy()))
+                            )
+                        else:
+                            parent_flt.replace(
+                                exp.Filter(
+                                    this=exp.AnyValue(this=target.this.copy()),
+                                    expression=exp.Where(this=pred.copy()),
+                                )
+                            )
+                        continue
+                ign.replace(exp.AnyValue(this=target.this.copy()))
+
+
+def _is_legacy_first_filter(node: exp.Expr, pivot: exp.Pivot) -> bool:
+    if not isinstance(node, exp.Filter) or node.find_ancestor(exp.Pivot, exp.Query) is not pivot:
+        return False
+    where = node.expression
+    pred = where.this if isinstance(where, exp.Where) else where
+    agg = node.this
+    return (
+        pred is not None
+        and isinstance(agg, exp.First)
+        and not agg.expressions
+        and agg.this is not None
+        and not isinstance(agg.this, exp.Star)
+    )
+
+
 def lower_pivot_filters_for_legacy_duckdb(
     expression: exp.Expr, *, only_spark_pivots: bool = True
 ) -> None:
@@ -1266,11 +1409,12 @@ def lower_pivot_filters_for_legacy_duckdb(
     DuckDB versions prior to 2.0.1 (including 1.2.0 and 2.0.0) silently ignore `FILTER (WHERE ...)`
     clauses on aggregates inside native PIVOT. Lower `FILTER` to a conditional input
     `CASE WHEN <pred> THEN <arg> END` for supported null-ignoring aggregates, and lower
-    `FIRST(x) FILTER (WHERE p)` via `ANY_VALUE(CASE WHEN p THEN {'v': x} END)."v"` so NULL values
-    on matching rows are still respected, while `FIRST(x) IGNORE NULLS FILTER (WHERE p)` lowers to
-    `ANY_VALUE(CASE WHEN p THEN x END)`.
+    `FIRST(x) FILTER (WHERE p)` via `ANY_VALUE(CASE WHEN p THEN {'v': x} END)` inside native PIVOT
+    with `."v"` extracted outside the PIVOT via `wrap_pivot_preserving_native` so NULL values on
+    matching rows are respected and scalar column schemas hold across both narrow and wide
+    `pivot_filter_threshold` strategies on DuckDB 1.2.0+.
     """
-    for pivot in expression.find_all(exp.Pivot):
+    for pivot in reversed(list(expression.find_all(exp.Pivot))):
         if pivot.unpivot:
             continue
         if only_spark_pivots and not pivot.args.get("spark_pivot"):
@@ -1283,32 +1427,7 @@ def lower_pivot_filters_for_legacy_duckdb(
             if pred is None:
                 continue
             agg = flt.this
-            if (
-                isinstance(agg, exp.IgnoreNulls)
-                and isinstance(agg.this, exp.First)
-                and not agg.this.expressions
-                and agg.this.this is not None
-                and not isinstance(agg.this.this, exp.Star)
-            ):
-                flt.replace(exp.AnyValue(this=exp.case().when(pred.copy(), agg.this.this.copy())))
-                continue
-            if (
-                isinstance(agg, exp.First)
-                and not agg.expressions
-                and agg.this is not None
-                and not isinstance(agg.this, exp.Star)
-            ):
-                wrapped_val = exp.Struct(
-                    expressions=[
-                        exp.PropertyEQ(this=exp.to_identifier("v"), expression=agg.this.copy())
-                    ]
-                )
-                flt.replace(
-                    exp.Dot(
-                        this=exp.AnyValue(this=exp.case().when(pred.copy(), wrapped_val)),
-                        expression=exp.to_identifier("v", quoted=True),
-                    )
-                )
+            if isinstance(agg, exp.First):
                 continue
             if not isinstance(agg, _LEGACY_DUCKDB_NULL_IGNORING_AGGS) or agg.expressions:
                 continue
@@ -1331,6 +1450,87 @@ def lower_pivot_filters_for_legacy_duckdb(
             new_agg = agg.copy()
             new_agg.set("this", new_arg)
             flt.replace(new_agg)
+
+        # Pass 2: lift `FIRST(x) FILTER (WHERE p)` struct extraction outside native PIVOT.
+        if not any(_is_legacy_first_filter(flt, pivot) for flt in pivot.find_all(exp.Filter)):
+            continue
+
+        inner_agg_exprs: t.List[exp.Expr] = []
+        agg_specs: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr], t.List[t.Tuple[str, int]]]] = []
+        ph_counter = 0
+        for agg_expr in pivot.expressions:
+            flts_in_agg = [
+                f for f in agg_expr.find_all(exp.Filter) if _is_legacy_first_filter(f, pivot)
+            ]
+            if not flts_in_agg:
+                idx = len(inner_agg_exprs)
+                inner_agg_exprs.append(agg_expr.unalias().copy())
+                agg_specs.append((agg_expr, None, [("", idx)]))
+                continue
+            template = agg_expr.unalias().copy()
+            placeholders: t.List[t.Tuple[str, int]] = []
+            for flt in list(template.find_all(exp.Filter)):
+                where = flt.expression
+                pred = where.this if isinstance(where, exp.Where) else where
+                first_agg = flt.this
+                if (
+                    pred is None
+                    or not isinstance(first_agg, exp.First)
+                    or first_agg.expressions
+                    or first_agg.this is None
+                    or isinstance(first_agg.this, exp.Star)
+                ):
+                    continue
+                wrapped_val = exp.Struct(
+                    expressions=[
+                        exp.PropertyEQ(
+                            this=exp.to_identifier("v"), expression=first_agg.this.copy()
+                        )
+                    ]
+                )
+                idx = len(inner_agg_exprs)
+                inner_agg_exprs.append(exp.AnyValue(this=exp.case().when(pred.copy(), wrapped_val)))
+                ph_name = f"__sqlframe_first_ph_{ph_counter}"
+                ph_counter += 1
+                dot_expr = exp.Dot(
+                    this=exp.column(ph_name, quoted=True),
+                    expression=exp.to_identifier("v", quoted=True),
+                )
+                if flt is template:
+                    template = dot_expr
+                else:
+                    flt.replace(dot_expr)
+                placeholders.append((ph_name, idx))
+            agg_specs.append((agg_expr, template, placeholders))
+
+        def build_post_projections(
+            buckets: t.Sequence[t.Tuple[str, str]],
+            agg_aliases: t.Sequence[str],
+            _pivot: exp.Pivot = pivot,
+            _agg_specs: t.Sequence[
+                t.Tuple[exp.Expr, t.Optional[exp.Expr], t.List[t.Tuple[str, int]]]
+            ] = agg_specs,
+        ) -> t.Sequence[t.Tuple[exp.Expr, str]]:
+            projs: t.List[t.Tuple[exp.Expr, str]] = []
+            for v_alias, pub_prefix in buckets:
+                for orig_agg, template, placeholders in _agg_specs:
+                    pub_name = _pivot_public_name(_pivot, orig_agg, pub_prefix)
+                    if template is None:
+                        idx = placeholders[0][1]
+                        expr: exp.Expr = exp.column(f"{v_alias}_{agg_aliases[idx]}", quoted=True)
+                    else:
+                        expr = template.copy()
+                        repl_map = {
+                            ph_name: exp.column(f"{v_alias}_{agg_aliases[idx]}", quoted=True)
+                            for ph_name, idx in placeholders
+                        }
+                        for col in list(expr.find_all(exp.Column)):
+                            if not col.table and col.name in repl_map:
+                                col.replace(repl_map[col.name].copy())
+                    projs.append((expr, pub_name))
+            return projs
+
+        wrap_pivot_preserving_native(pivot, inner_agg_exprs, build_post_projections)
 
 
 def _is_count_aggregate(agg: t.Optional[exp.Expr]) -> bool:
@@ -1359,15 +1559,15 @@ def _aggregate_is_null_preserving(
     return aggregate, is_null
 
 
-def _pivot_value_entries(
+def _pivot_value_entries_with_consts(
     pivot: exp.Pivot, *, truncate_int_casts: t.Optional[bool] = False
-) -> t.Optional[t.Tuple[exp.Expr, t.List[t.Tuple[exp.Expr, str]]]]:
+) -> t.Optional[t.Tuple[exp.Expr, t.List[t.Tuple[exp.Expr, str, t.Optional[_PivotConst]]]]]:
     if len(pivot.fields) != 1:
         return None
     field = pivot.fields[0]
     if not isinstance(field, exp.In) or not field.expressions:
         return None
-    entries: t.List[t.Tuple[exp.Expr, str]] = []
+    entries: t.List[t.Tuple[exp.Expr, str, t.Optional[_PivotConst]]] = []
     for val in field.expressions:
         if isinstance(val, exp.PivotAlias):
             label = val.alias
@@ -1381,8 +1581,137 @@ def _pivot_value_entries(
                 return None
             label = const.label
             val_expr = const.to_duckdb_expr()
-        entries.append((val_expr, label))
+        entries.append((val_expr, label, const))
     return field.this, entries
+
+
+def _pivot_value_entries(
+    pivot: exp.Pivot, *, truncate_int_casts: t.Optional[bool] = False
+) -> t.Optional[t.Tuple[exp.Expr, t.List[t.Tuple[exp.Expr, str]]]]:
+    parsed = _pivot_value_entries_with_consts(pivot, truncate_int_casts=truncate_int_casts)
+    if parsed is None:
+        return None
+    key_expr, entries = parsed
+    return key_expr, [(val_expr, label) for val_expr, label, _ in entries]
+
+
+def _pivot_public_name(pivot: exp.Pivot, aggregation: exp.Expr, prefix: str) -> str:
+    if len(pivot.expressions) == 1 and not aggregation.alias:
+        return prefix
+    if aggregation.alias:
+        return f"{prefix}_{aggregation.alias}"
+    if saved := (
+        aggregation.meta.get("spark_agg_name")
+        or aggregation.args.get("spark_count_name")
+        or aggregation.meta.get("spark_known_agg_name")
+    ):
+        return f"{prefix}_{saved}"
+    if simple := _simple_agg_name(aggregation):
+        return f"{prefix}_{simple}"
+    if count_n := _count_name(aggregation):
+        return f"{prefix}_{count_n}"
+    return f"{prefix}_{_duckdb_known_agg_suffix(aggregation)}"
+
+
+def _build_decimal_pivot_key_expr(key_col: exp.Expr, consts: t.Sequence[_PivotConst]) -> exp.Expr:
+    """
+    Build a runtime-type-aware DuckDB VARCHAR comparison key for Spark PIVOTs containing DECIMAL
+    buckets so numeric keys (DECIMAL of any scale, INT/BIGINT, FLOAT, DOUBLE) compare by Spark
+    numeric equality while VARCHAR keys remain exact string matches and NULL stays NULL.
+    """
+    cast_str = exp.cast(key_col.copy(), exp.DataType.Type.VARCHAR)
+    typeof_k = exp.Anonymous(this="TYPEOF", expressions=[key_col.copy()])
+    is_exact_num = exp.or_(
+        exp.Like(this=typeof_k.copy(), expression=exp.Literal.string("DECIMAL(%")),
+        exp.In(
+            this=typeof_k.copy(),
+            expressions=[exp.Literal.string(name) for name in _DUCKDB_EXACT_INT_TYPEOF_NAMES],
+        ),
+    )
+
+    trimmed = exp.Anonymous(
+        this="RTRIM",
+        expressions=[
+            exp.Anonymous(this="RTRIM", expressions=[cast_str.copy(), exp.Literal.string("0")]),
+            exp.Literal.string("."),
+        ],
+    )
+    norm_exact: exp.Expr = (
+        exp.case()
+        .when(
+            exp.Anonymous(this="CONTAINS", expressions=[cast_str.copy(), exp.Literal.string(".")]),
+            exp.case()
+            .when(trimmed.copy().eq(exp.Literal.string("-0")), exp.Literal.string("0"))
+            .else_(trimmed),
+        )
+        .else_(cast_str.copy())
+    )
+
+    canon_to_label: t.Dict[str, str] = {}
+    float_targets: t.List[t.Tuple[float, str]] = []
+    seen_float: t.Set[float] = set()
+    for const in consts:
+        if const.kind in ("int", "decimal"):
+            canon = const.canonical_num
+            if canon is not None and canon != const.label and canon not in canon_to_label:
+                canon_to_label[canon] = const.label
+            fv = float(const.value)
+            if math.isfinite(fv) and fv not in seen_float:
+                seen_float.add(fv)
+                float_targets.append((fv, const.label))
+        elif const.kind in ("float32", "float64"):
+            fv = float(const.value)
+            if math.isfinite(fv) and fv not in seen_float:
+                seen_float.add(fv)
+                float_targets.append((fv, const.label))
+
+    exact_branch: exp.Expr = (
+        exp.Case(
+            this=norm_exact,
+            ifs=[
+                exp.If(this=exp.Literal.string(canon), true=exp.Literal.string(lbl))
+                for canon, lbl in canon_to_label.items()
+            ],
+            default=norm_exact.copy(),
+        )
+        if canon_to_label
+        else norm_exact
+    )
+
+    def _double_lit(fv: float) -> exp.Expr:
+        if fv == 0.0:
+            return exp.cast(exp.Literal.number("0.0"), exp.DataType.Type.DOUBLE)
+        text = repr(abs(fv))
+        lit: exp.Expr = (
+            exp.Neg(this=exp.Literal.number(text)) if fv < 0 else exp.Literal.number(text)
+        )
+        return exp.cast(lit, exp.DataType.Type.DOUBLE)
+
+    dbl_branch: exp.Expr = cast_str.copy()
+    flt_branch: exp.Expr = cast_str.copy()
+    if float_targets:
+        dbl_val = exp.TryCast(this=cast_str.copy(), to=exp.DataType.build("DOUBLE"), safe=True)
+        flt_val = exp.cast(
+            exp.TryCast(this=cast_str.copy(), to=exp.DataType.build("FLOAT"), safe=True),
+            exp.DataType.Type.DOUBLE,
+        )
+        dbl_case = exp.case()
+        flt_case = exp.case()
+        for fv, lbl in float_targets:
+            target_lit = _double_lit(fv)
+            dbl_case = dbl_case.when(dbl_val.copy().eq(target_lit.copy()), exp.Literal.string(lbl))
+            flt_case = flt_case.when(flt_val.copy().eq(target_lit), exp.Literal.string(lbl))
+        dbl_branch = dbl_case.else_(cast_str.copy())
+        flt_branch = flt_case.else_(cast_str.copy())
+
+    return (
+        exp.case()
+        .when(key_col.copy().is_(exp.null()), exp.null())
+        .when(is_exact_num, exact_branch)
+        .when(typeof_k.copy().eq(exp.Literal.string("DOUBLE")), dbl_branch)
+        .when(typeof_k.copy().eq(exp.Literal.string("FLOAT")), flt_branch)
+        .else_(cast_str)
+    )
 
 
 def _top_level_aggregates(node: exp.Expr) -> t.List[exp.Expr]:
@@ -1446,18 +1775,16 @@ def _strip_parent_qualifier(node: exp.Expr, parent_name: str) -> exp.Expr:
     return copy_node
 
 
-def _pivot_excluded_columns(pivot: exp.Pivot, parent: exp.Expr) -> t.List[exp.Column]:
+def _collect_excluded_columns(
+    roots: t.Sequence[exp.Expr], scope_root: exp.Expr, parent: exp.Expr
+) -> t.List[exp.Column]:
     parent_name = parent.alias_or_name.lower()
     parent_db = parent.db.lower() if isinstance(parent, exp.Table) and parent.db else ""
     seen: t.Set[str] = set()
     excluded: t.List[exp.Column] = []
-    roots: t.List[exp.Expr] = [
-        *[field.this for field in pivot.fields if field.this is not None],
-        *pivot.expressions,
-    ]
     for root in roots:
         for col in root.find_all(exp.Column):
-            if _column_inside_pivot_subquery_or_lambda(col, pivot):
+            if _column_inside_pivot_subquery_or_lambda(col, scope_root):
                 continue
             if not col.table and not col.db and not col.catalog:
                 ident = col.this
@@ -1481,6 +1808,14 @@ def _pivot_excluded_columns(pivot: exp.Pivot, parent: exp.Expr) -> t.List[exp.Co
                 seen.add(lname)
                 excluded.append(exp.column(ident.name, quoted=True))
     return excluded
+
+
+def _pivot_excluded_columns(pivot: exp.Pivot, parent: exp.Expr) -> t.List[exp.Column]:
+    roots: t.List[exp.Expr] = [
+        *[field.this for field in pivot.fields if field.this is not None],
+        *pivot.expressions,
+    ]
+    return _collect_excluded_columns(roots, pivot, parent)
 
 
 def wrap_pivot_preserving_native(
@@ -1510,23 +1845,51 @@ def wrap_pivot_preserving_native(
     pivots = list(parent.args.get("pivots") or [])
     if pivot not in pivots:
         return False
-    parsed = _pivot_value_entries(pivot)
+    parsed = _pivot_value_entries_with_consts(pivot)
     if parsed is None:
         return False
     key_expr, entries = parsed
 
     bucket_aliases = [f"_v{i}" for i in range(len(entries))]
     agg_aliases = [f"_p{i}" for i in range(len(inner_agg_exprs))]
-    buckets = [(v_alias, pub_prefix) for v_alias, (_, pub_prefix) in zip(bucket_aliases, entries)]
+    buckets = [
+        (v_alias, pub_prefix) for v_alias, (_, pub_prefix, _) in zip(bucket_aliases, entries)
+    ]
     post_specs = list(build_post_projections(buckets, agg_aliases))
     if not post_specs:
         return False
 
+    consts_all = [c for _, _, c in entries]
+    needs_decimal_norm = bool(
+        pivot.args.get("spark_pivot")
+        and all(c is not None for c in consts_all)
+        and any(c is not None and c.kind == "decimal" for c in consts_all)
+    )
+
     used_cols = _pivot_excluded_columns(pivot, parent)
+    used_names_lower = {c.name.lower() for c in used_cols}
+    key_col_name: t.Optional[str] = None
+    raw_key_name: t.Optional[str] = None
+    if needs_decimal_norm:
+        base_reserved = {
+            *(f"{v}_{a}".lower() for v in bucket_aliases for a in agg_aliases),
+            *(pub_name.lower() for _, pub_name in post_specs),
+            *used_names_lower,
+        }
+        key_col_name = "__sqlframe_pk"
+        k_idx = 0
+        while (
+            key_col_name.lower() in base_reserved or f"{key_col_name}_raw".lower() in base_reserved
+        ):
+            key_col_name = f"__sqlframe_pk{k_idx}"
+            k_idx += 1
+        raw_key_name = f"{key_col_name}_raw"
+
     reserved_names_lower = [
         *(f"{v}_{a}".lower() for v in bucket_aliases for a in agg_aliases),
         *(pub_name.lower() for _, pub_name in post_specs),
-        *(c.name.lower() for c in used_cols),
+        *used_names_lower,
+        *([key_col_name.lower(), raw_key_name.lower()] if key_col_name and raw_key_name else []),
     ]
     group_prefix = "__g_"
     suffix_idx = 0
@@ -1561,9 +1924,7 @@ def wrap_pivot_preserving_native(
             g_id = exp.to_identifier(g_name, quoted=True)
             prefixed_group_projs.append(exp.alias_(g_expr.copy(), g_id))
             inner_group_refs.append(exp.column(g_name, quoted=True))
-        inner_select = exp.select(*prefixed_group_projs, *[c.copy() for c in used_cols]).from_(
-            inner_parent
-        )
+        group_select_items: t.List[exp.Expr] = prefixed_group_projs
         inner_group = exp.Group(expressions=inner_group_refs)
     else:
         star_expr = exp.Star(except_=used_cols) if used_cols else exp.Star()
@@ -1571,9 +1932,53 @@ def wrap_pivot_preserving_native(
             exp.Anonymous(this="COLUMNS", expressions=[star_expr]),
             exp.to_identifier(f"{group_prefix}\\0", quoted=True),
         )
-        inner_select = exp.select(prefixed_groups, *[c.copy() for c in used_cols]).from_(
+        group_select_items = [prefixed_groups]
+
+    if needs_decimal_norm:
+        assert key_col_name is not None and raw_key_name is not None
+        typed_consts = [c for c in consts_all if c is not None]
+        agg_used_cols = _collect_excluded_columns(inner_agg_exprs, pivot, parent)
+        stripped_key = _strip_parent_qualifier(key_expr, parent_name)
+        if isinstance(stripped_key, exp.Column):
+            norm_key_expr = _build_decimal_pivot_key_expr(stripped_key, typed_consts)
+            inner_select = exp.select(
+                *group_select_items,
+                *[c.copy() for c in agg_used_cols],
+                exp.alias_(norm_key_expr, exp.to_identifier(key_col_name, quoted=True)),
+            ).from_(inner_parent)
+        else:
+            # Evaluate non-column (potentially volatile) pivot key expression exactly once per row.
+            raw_select = exp.select(
+                *group_select_items,
+                *[c.copy() for c in agg_used_cols],
+                exp.alias_(stripped_key, exp.to_identifier(raw_key_name, quoted=True)),
+            ).from_(inner_parent)
+            raw_col = exp.column(raw_key_name, quoted=True)
+            norm_key_expr = _build_decimal_pivot_key_expr(raw_col, typed_consts)
+            inner_select = exp.select(
+                exp.Star(except_=[raw_col.copy()]),
+                exp.alias_(norm_key_expr, exp.to_identifier(key_col_name, quoted=True)),
+            ).from_(exp.Subquery(this=raw_select))
+        inner_key_for_pivot: exp.Expr = exp.column(key_col_name, quoted=True)
+        pivot_in_vals = [
+            exp.PivotAlias(
+                this=exp.null() if const.kind == "null" else exp.Literal.string(const.label),
+                alias=exp.to_identifier(v_alias, quoted=True),
+            )
+            for v_alias, const in zip(bucket_aliases, typed_consts)
+        ]
+    else:
+        inner_select = exp.select(*group_select_items, *[c.copy() for c in used_cols]).from_(
             inner_parent
         )
+        inner_key_for_pivot = _strip_parent_qualifier(key_expr, parent_name)
+        pivot_in_vals = [
+            exp.PivotAlias(
+                this=val_expr.copy(),
+                alias=exp.to_identifier(v_alias, quoted=True),
+            )
+            for v_alias, (val_expr, _, _) in zip(bucket_aliases, entries)
+        ]
 
     pivot_aggs = [
         exp.alias_(
@@ -1582,18 +1987,9 @@ def wrap_pivot_preserving_native(
         )
         for agg_expr, a_alias in zip(inner_agg_exprs, agg_aliases)
     ]
-    pivot_in_vals = [
-        exp.PivotAlias(
-            this=val_expr.copy(),
-            alias=exp.to_identifier(v_alias, quoted=True),
-        )
-        for v_alias, (val_expr, _) in zip(bucket_aliases, entries)
-    ]
     inner_pivot = exp.Pivot(
         expressions=pivot_aggs,
-        fields=[
-            exp.In(this=_strip_parent_qualifier(key_expr, parent_name), expressions=pivot_in_vals)
-        ],
+        fields=[exp.In(this=inner_key_for_pivot, expressions=pivot_in_vals)],
         group=inner_group,
     )
     if pivot.args.get("spark_pivot"):
@@ -1624,6 +2020,43 @@ def wrap_pivot_preserving_native(
     wrapper = exp.Subquery(this=outer_select, alias=outer_alias, pivots=after_pivots or None)
     parent.replace(wrapper)
     return True
+
+
+def normalize_decimal_pivot_keys(expression: exp.Expr) -> None:
+    """
+    Wrap any remaining Spark PIVOT containing DECIMAL buckets so DuckDB matches numeric keys by
+    Spark numeric equality rather than DuckDB's scale-sensitive VARCHAR comparison while keeping
+    VARCHAR keys distinct, NULL exact, and volatile expressions single-evaluated.
+    """
+    for pivot in reversed(list(expression.find_all(exp.Pivot))):
+        if pivot.unpivot or not pivot.args.get("spark_pivot"):
+            continue
+        parsed = _pivot_value_entries_with_consts(pivot)
+        if parsed is None:
+            continue
+        _, entries = parsed
+        if not (
+            all(c is not None for _, _, c in entries)
+            and any(c is not None and c.kind == "decimal" for _, _, c in entries)
+        ):
+            continue
+        orig_aggs = list(pivot.expressions)
+        inner_agg_exprs = [agg.unalias().copy() for agg in orig_aggs]
+
+        def build_post_projections(
+            buckets: t.Sequence[t.Tuple[str, str]],
+            agg_aliases: t.Sequence[str],
+            _pivot: exp.Pivot = pivot,
+            _orig_aggs: t.Sequence[exp.Expr] = orig_aggs,
+        ) -> t.Sequence[t.Tuple[exp.Expr, str]]:
+            projs: t.List[t.Tuple[exp.Expr, str]] = []
+            for v_alias, pub_prefix in buckets:
+                for orig_agg, a_alias in zip(_orig_aggs, agg_aliases):
+                    pub_name = _pivot_public_name(_pivot, orig_agg, pub_prefix)
+                    projs.append((exp.column(f"{v_alias}_{a_alias}", quoted=True), pub_name))
+            return projs
+
+        wrap_pivot_preserving_native(pivot, inner_agg_exprs, build_post_projections)
 
 
 def _simple_agg_name(aggregation: exp.Expr) -> t.Optional[str]:
@@ -1957,8 +2390,24 @@ def _count_or_null(count: exp.Expr) -> t.Optional[exp.Expr]:
             cond: exp.Expr = exp.and_(pred.copy(), inner.this.copy())
         elif isinstance(inner, exp.Count):
             val = inner.this
-            if isinstance(val, exp.Distinct) or (val.is_star and not isinstance(val, exp.Star)):
+            if val.is_star and not isinstance(val, exp.Star):
                 return None
+            if isinstance(val, exp.Distinct):
+                if len(val.expressions) != 1 or isinstance(val.expressions[0], exp.Star):
+                    return None
+                return exp.cast(
+                    exp.Anonymous(
+                        this="LIST_COUNT",
+                        expressions=[
+                            exp.ArrayDistinct(
+                                this=exp.ArrayAgg(
+                                    this=exp.case().when(pred.copy(), val.expressions[0].copy())
+                                )
+                            )
+                        ],
+                    ),
+                    exp.DataType.Type.BIGINT,
+                )
             if isinstance(val, (exp.Literal, exp.Star)):
                 cond = pred.copy()
             else:
