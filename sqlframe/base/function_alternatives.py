@@ -1529,6 +1529,28 @@ def unix_millis_multiply_epoch(col: ColumnOrName) -> Column:
     )
 
 
+def unix_millis_floor_epoch(col: ColumnOrName) -> Column:
+    lit = get_func_from_session("lit")
+    typeof = get_func_from_session("typeof")
+    when = get_func_from_session("when")
+
+    # Truncate first because DuckDB's EPOCH_MS can round up, even before the epoch.
+    millis = Column.invoke_expression_over_column(
+        Column.invoke_anonymous_function(lit("millisecond"), "DATE_TRUNC", col),
+        expression.UnixMillis,
+    )
+    # DATE_TRUNC rounds TIMESTAMP_NS to microseconds, so floor its nanoseconds instead.
+    nanos = Column.invoke_anonymous_function(col, "EPOCH_NS")
+    floored_nanos = nanos.binary_op(expression.IntDiv, 1000000) - (nanos % 1000000 < 0).cast(
+        "bigint"
+    )
+    # Infinite timestamps stay NULL; EPOCH_NS returns a number for them before DuckDB 2.0.
+    use_nanos = (typeof(col) == "TIMESTAMP_NS") & millis.isNotNull()
+    # DuckDB before 1.4.4 assumes DATE_TRUNC never returns NULL, so check the input instead.
+    not_null = Column.ensure_col(col).isNotNull()
+    return Column(when(use_nanos, floored_nanos).when(not_null, millis).column_expression)
+
+
 def unix_micros_multiply_epoch(col: ColumnOrName) -> Column:
     unix_seconds = get_func_from_session("unix_seconds")
 

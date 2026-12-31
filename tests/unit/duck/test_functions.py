@@ -1,3 +1,4 @@
+import datetime
 import math
 
 import pytest
@@ -10,6 +11,53 @@ from sqlframe.duckdb import functions as F
 @pytest.fixture
 def session():
     return DuckDBSession()
+
+
+def test_unix_millis_truncates_to_millisecond_boundaries(session):
+    df = session.createDataFrame(
+        [
+            (1, "2024-01-01 00:00:00.125+00:00"),
+            (2, "1970-01-01 00:00:00.999999+00:00"),
+            (3, "1969-12-31 23:59:59.999999+00:00"),
+            (4, "1969-12-31 23:59:59.998999+00:00"),
+            (5, None),
+        ],
+        ["id", "t"],
+    )
+    rows = df.orderBy("id").select(F.unix_millis(F.to_timestamp("t")).alias("ms")).collect()
+
+    assert [row.ms for row in rows] == [1704067200125, 999, -1, -2, None]
+
+
+def test_unix_millis_floors_nanosecond_timestamps(session):
+    session._conn.execute(
+        """
+        CREATE TABLE nanos AS
+        SELECT id, make_timestamp_ns(ns) AS t
+        FROM (VALUES (1, 999999), (2, -1), (3, -1000000), (4, -1000001), (5, NULL)) AS v(id, ns)
+        UNION ALL
+        SELECT 6, TIMESTAMP_NS 'infinity'
+        """
+    )
+    df = session.table("nanos").orderBy("id").select(F.unix_millis("t").alias("ms"))
+
+    assert [row.ms for row in df.collect()] == [0, -1, -1, -2, None, None]
+
+
+def test_unix_millis_supports_dates_outside_nanosecond_range(session):
+    df = session.createDataFrame([(datetime.datetime(3000, 1, 1, 0, 0, 0, 1999),)], ["t"])
+
+    result = df.select(F.unix_millis("t"))
+
+    assert result.columns == ["unix_millis__t__"]
+    assert result.collect()[0][0] == 32503680000001
+
+
+def test_unix_millis_renders_optimized_sql(session):
+    value = F.lit(datetime.datetime(1970, 1, 1, 0, 0, 1))
+    sql = session.range(1).select(F.unix_millis(value)).sql(dialect="duckdb")
+
+    assert session._conn.execute(sql).fetchall() == [(1000,)]
 
 
 def test_dayofweek_uses_spark_numbering(session):
