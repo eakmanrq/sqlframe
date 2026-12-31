@@ -201,9 +201,9 @@ KNOWN = {
         ),
         [2],
     ),
-    # The way out if the type is unknown
-    "cast to array": ("orders", lambda t: F.expr("CAST(same(a) AS TEXT[])[1] = 'one'"), [2]),
-    "cast to json": ("orders", lambda t: F.expr("CAST(same(j) AS JSONB)[1] = '\"one\"'"), [2]),
+    # Explicit casts to array and JSON
+    "cast to array": ("orders", lambda t: F.expr("CAST(a AS TEXT[])[1] = 'one'"), [2]),
+    "cast to json": ("orders", lambda t: F.expr("CAST(j AS JSONB)[1] = '\"one\"'"), [2]),
 }
 
 
@@ -1207,14 +1207,18 @@ def test_types_are_only_read_if_needed(session, sent, condition, tables):
     "condition",
     ["a[1] = 'one'", "j[0] = '\"one\"'", "(same(a))[1] = 'one'", "(same(j))[0] = '\"one\"'"],
 )
-def test_condition_in_sql_of_postgres(session, condition):
+def test_condition_in_sql_of_postgres(session, monkeypatch, condition):
+    sent = record_sql(session, monkeypatch)
     session.input_dialect = Dialect.get_or_raise("postgres")
     session._cur.execute(f"SELECT id FROM orders WHERE {condition}")
     assert session._cur.fetchall() == [(1,)]
     check(session, "orders", lambda t: F.expr(condition), [1])
     # Next to lookups in Python, which are the same as in Spark for every dialect
     lookups = lambda t: (t["a"][0] != "three") & (t["j"][0] != '"three"')
-    check(session, "unread", lambda t: lookups(t) & F.expr(condition), [1])
+    if "same(" in condition:
+        check_refused(session, sent, "unread", lambda t: lookups(t) & F.expr(condition), "same")
+    else:
+        check(session, "unread", lambda t: lookups(t) & F.expr(condition), [1])
 
 
 def _create_unreliable_2d_table(session: PostgresSession, name: str, kind: str) -> None:
@@ -2145,3 +2149,126 @@ def test_pg_safe_and_normalized_regex_patterns_run(postgres_session, pattern, ex
         lambda t: changed_lookups(t) & (F.size(F.split(t["txt"], pattern)) == expected_size),
         expected_ids,
     )
+
+
+def _create_pg_fn_policy_table(session, name="pg_fn"):
+    session._execute(
+        "CREATE OR REPLACE FUNCTION my_pg_udf(v INT) RETURNS INT LANGUAGE SQL AS $$ SELECT v + 1 $$"
+    )
+    session._execute(
+        f"DROP TABLE IF EXISTS {name}; CREATE TABLE {name} ("
+        "id INT, x INT, a INT[], j JSONB, k DOUBLE PRECISION, v DOUBLE PRECISION, "
+        "dec DECIMAL(10, 2), s TEXT, dt DATE, d1 DATE, d2 DATE)"
+    )
+    session._cur.executemany(
+        f"INSERT INTO {name} VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        [
+            (1, 0, [30], '["one"]', 2.0, 2.5, 5.75, "a", "2024-01-07", "2024-01-15", "2024-02-10"),
+            (2, 0, [30], '["one"]', 3.0, 3.0, 6.25, "b", "2024-01-08", "2024-01-01", "2024-03-01"),
+            (3, 0, [30], '["one"]', 4.0, 1.0, 2.00, "B", "2024-01-09", "2024-01-01", "2024-02-01"),
+            (4, 0, [30], '["one"]', 5.0, 1.0, 2.00, "Z", "2024-01-10", "2024-01-01", "2024-02-01"),
+            (9, 0, [7], '["two"]', 2.0, 2.5, 1.00, "z", "2024-01-07", "2024-01-15", "2024-02-10"),
+        ],
+    )
+
+
+UNVERIFIED_PG_CONDITIONS = {
+    "ln": (lambda t: F.ln(t["k"]) > 0, "ln"),
+    "log": (lambda t: F.log(t["k"]) > 0, "ln"),
+    "log(2, k)": (lambda t: F.log(2.0, t["k"]) > 0, "log"),
+    "log2": (lambda t: F.log2(t["k"]) > 0, "log"),
+    "log10": (lambda t: F.log10(t["k"]) > 0, "log"),
+    "dayofweek Sunday": (lambda t: F.dayofweek(t["dt"]) > 1, "extract(isodow)"),
+    "months_between": (lambda t: F.months_between(t["d2"], t["d1"]) < 1, "age"),
+    "rint(2.5)": (lambda t: F.rint(t["v"]) == 3, "`rint`"),
+    "typeof": (lambda t: F.typeof(t["id"]) != "int", "pg_typeof"),
+    "hashtext": (lambda t: F.expr("hashtext(s) != 0"), "hashtext"),
+    "md5": (lambda t: F.md5(t["s"]) != "", "md5"),
+    "custom UDF": (lambda t: F.expr("my_pg_udf(id) > 0"), "my_pg_udf"),
+    "nested unverified": (lambda t: F.abs(F.ln(t["k"])) > 0, "ln"),
+    "SQL text ln": (lambda t: F.expr("ln(k) + 1 > 0"), "ln"),
+}
+
+
+@pytest.mark.parametrize(
+    "condition, reason",
+    UNVERIFIED_PG_CONDITIONS.values(),
+    ids=UNVERIFIED_PG_CONDITIONS,
+)
+def test_pg_unverified_function_in_affected_write_condition_is_refused(
+    postgres_session, monkeypatch, condition, reason
+):
+    sent = record_sql(postgres_session, monkeypatch)
+    _create_pg_fn_policy_table(postgres_session)
+    check_refused(
+        postgres_session, sent, "pg_fn", lambda t: changed_lookups(t) & condition(t), reason
+    )
+
+
+def test_pg_unverified_function_in_merge_source_is_refused(postgres_session, monkeypatch):
+    sent = record_sql(postgres_session, monkeypatch)
+    _create_pg_fn_policy_table(postgres_session, "pg_fn_t")
+    _create_pg_fn_policy_table(postgres_session, "pg_fn_s")
+    target, src = postgres_session.table("pg_fn_t"), postgres_session.table("pg_fn_s")
+    before = stored(postgres_session, "pg_fn_t", "*")
+    filtered_src = src.where(changed_lookups(src) & (F.dayofweek(src["dt"]) > 1))
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*isodow"):
+        target.merge(
+            filtered_src,
+            target["id"] == filtered_src["id"],
+            [WhenMatched().update({"x": F.lit(5)})],
+        ).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(postgres_session, "pg_fn_t", "*") == before
+
+
+def test_pg_text_order_follows_database_locale_and_keeps_function_guards(
+    postgres_session, monkeypatch
+):
+    sent = record_sql(postgres_session, monkeypatch)
+    _create_pg_fn_policy_table(postgres_session, "pg_ord")
+    # Native PostgreSQL defines the expected text order for the active database locale.
+    postgres_session._cur.execute(
+        "SELECT id FROM pg_ord WHERE a[1] = 30 AND j[0] = '\"one\"' AND s > 'a' ORDER BY id"
+    )
+    native_ids = [r[0] for r in postgres_session._cur.fetchall()]
+    check(postgres_session, "pg_ord", lambda t: changed_lookups(t) & (t["s"] > "a"), native_ids)
+
+    # Text ordering exception does NOT waive unverified-function safeguards in the same statement.
+    _create_pg_fn_policy_table(postgres_session, "pg_ord_guard")
+    for cond, reason in [
+        (lambda t: (t["s"] > "a") & (F.dayofweek(t["dt"]) > 1), "extract(isodow)"),
+        (lambda t: (t["s"] > "a") & F.expr("my_pg_udf(id) > 0"), "my_pg_udf"),
+    ]:
+        check_refused(
+            postgres_session,
+            sent,
+            "pg_ord_guard",
+            lambda t, c=cond: changed_lookups(t) & c(t),
+            reason,
+        )
+
+
+def test_pg_verified_controls_and_unaffected_writes_still_run(postgres_session):
+    for cond, expected in [
+        (lambda t: F.abs(t["v"]) > 2.6, [2]),
+        (lambda t: F.floor(t["v"]) == 2, [1]),
+        (lambda t: F.round(t["v"]) == 3, [1, 2]),
+        (lambda t: F.upper(F.trim(t["s"])) == "B", [2, 3]),
+        (lambda t: F.ascii(t["s"]) == ord("a"), [1]),
+        (lambda t: F.year(t["dt"]) == 2024, [1, 2, 3, 4]),
+    ]:
+        _create_pg_fn_policy_table(postgres_session, "pg_ok")
+        check(postgres_session, "pg_ok", lambda t, c=cond: changed_lookups(t) & c(t), expected)
+
+    # Reads and unaffected writes (no lookup / element_at) still run with unverified functions.
+    _create_pg_fn_policy_table(postgres_session, "pg_unaff")
+    t = postgres_session.table("pg_unaff")
+    assert len(t.where(F.dayofweek(t["dt"]) > 1).select("id").collect()) >= 1
+    t.update({"x": F.lit(5)}, where=(t["id"] == 1) & (F.dayofweek(t["dt"]) > 1)).execute()
+    t.update(
+        {"x": F.lit(7)},
+        where=(F.element_at(t["a"], 1) == 30) & (F.rint(t["v"]) == 3) & (t["id"] == 1),
+    ).execute()
+    assert stored(postgres_session, "pg_unaff") == [(1, 7), (2, 0), (3, 0), (4, 0), (9, 0)]
