@@ -213,3 +213,95 @@ def check_floor_ceil(session, sent, F, overflow):
     df.delete(changing(df) & (F.ceil(df["v"]) < -9223372036854775808.0)).execute()
     assert stored(session, "fc", "id") == [(i,) for i in (3, 4, 5, 7, 11, 12, 99)]
     assert sum(sql.startswith("DELETE") for sql in sent) == 2
+
+
+def check_stopped(session, sent, table, build, reason):
+    """Verify the whole statement, including later clauses, stopped before any DML."""
+    before = stored(session, table, "*")
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed") as error:
+        build().execute()
+    assert reason in str(error.value), error.value
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, table, "*") == before
+
+
+def check_sibling_functions(session, sent, F):
+    # Only the assignment to x needs a correction. An ordinary id selector doesn't
+    # make a second unverified assignment safe, even in a later MERGE clause.
+    duck = session._is_duckdb
+    tag, val = ("m MAP(INT, INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE siblings (id INT, a INT[], {tag}, n INT, d DATE, x INT, v DOUBLE PRECISION);
+        INSERT INTO siblings VALUES (1, ARRAY[30,10], {val}, 4, '2024-01-07', -1, -1),
+            (2, ARRAY[7,10], {val}, 9, '2024-01-08', -1, -1);
+        CREATE TABLE more_siblings AS SELECT * FROM siblings;
+        UPDATE more_siblings SET id = 3 WHERE id = 2
+    """)
+    target, src = session.table("siblings"), session.table("more_siblings")
+
+    def corrected(t):
+        return t.a[0] + (t.m[1] if duck else t.j[0].cast("int"))
+
+    def stop(build, name):
+        check_stopped(session, sent, "siblings", build, name)
+
+    for name, fn in [
+        ("sqrt", lambda t: F.abs(F.sqrt(t.n)) + 0),
+        ("ln", lambda t: F.ln(t.n - 4) + 0)
+        if duck
+        else ("dayofweek", lambda t: F.dayofweek(t.d) + 0),
+    ]:
+        for values in [
+            {"x": corrected(target), "v": fn(target)},
+            {"v": fn(target), "x": corrected(target)},
+        ]:
+            stop(lambda: target.update(values, where=target.id == 1), name)
+        if isinstance(target, MergeSupportMixin):
+            for last in [
+                WhenMatched().update({"v": fn(src)}),
+                WhenNotMatched().insert({"id": src.id, "v": fn(src)}),
+            ]:
+                first = WhenMatched(target.id == 1).update({"x": corrected(src)})
+                stop(lambda: target.merge(src, target.id == src.id, [first, last]), name)
+    stop(
+        lambda: target.update(
+            {"v": F.expr("sqrt(n) + 0"), "x": corrected(target)}, where=target.id == 1
+        ),
+        "sqrt",
+    )
+    target.update({"v": F.sqrt(target.n) + 0}, where=target.id == 1).execute()
+    assert stored(session, "siblings", "id,x,v") == [(1, -1, 2.0), (2, -1, -1.0)]
+    target.update({"x": corrected(target), "v": F.abs(target.n)}, where=target.id == 1).execute()
+    assert stored(session, "siblings", "id,x,v") == [(1, 31, 4.0), (2, -1, -1.0)]
+
+
+def check_unicode_like(session, sent, F):
+    duck = session._is_duckdb
+    tag, val = ("m MAP(INT, INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"CREATE TABLE patterns (id INT, a INT[], {tag}, s TEXT, x BOOLEAN)")
+    for i, s in enumerate(
+        ["İstanbul", "istanbul", "ΟΔΟΣ", "axb", "a_b", "a%b", "ab", "İstanbul"], 1
+    ):
+        session._execute(
+            f"INSERT INTO patterns VALUES ({i}, ARRAY[{7 if i == 8 else 30}], {val}, '{s}', NULL)"
+        )
+    t = session.table("patterns")
+    w = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+    for pat in ("_stanbul", "i%", "istanbul", "οδοσ"):
+        check_stopped(session, sent, "patterns", lambda: t.delete(w & t.s.ilike(pat)), "ILIKE")
+        check_stopped(
+            session, sent, "patterns", lambda: t.update({"x": t.s.ilike(pat)}, where=w), "ILIKE"
+        )
+    for pat in (r"a\xb", "a\\"):
+        check_stopped(session, sent, "patterns", lambda: t.delete(w & t.s.like(pat)), "escape")
+    safe = [(t.s.ilike("ab"), 7), (F.expr("s LIKE 'a!_%' ESCAPE '!'"), 5)]
+    if not duck:
+        safe += [(t.s.like(r"a\_b"), 5), (t.s.like(r"a\%b"), 6)]
+    for like, want in safe:
+        sent.clear()
+        t.update({"x": like}, where=w).execute()
+        assert sum(q.startswith("UPDATE") for q in sent) == 1
+        assert stored(session, "patterns") == [
+            (i, i == want if i < 8 else None) for i in range(1, 9)
+        ]

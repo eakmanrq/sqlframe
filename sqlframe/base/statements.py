@@ -663,15 +663,11 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     def is_changed(part: t.Tuple[exp.Expr, exp.Expr, exp.Expr]) -> bool:
         return to_sql(part[0]) != to_sql(part[1])
 
-    # Values that are the same as before can still be wrong for the rows that a statement selects now.
-    selects_new_rows = is_new or any(map(is_changed, conditions))
-    checked_value_entries = [
-        (col_name, part)
-        for col_name, part in zip(value_targets, values)
-        if selects_new_rows or is_changed(part)
-    ]
-    checked_values = [part for _, part in checked_value_entries]
-    checks = [(part, part) for *_, part in conditions if selects_new_rows or checked_values]
+    # A write is atomic. A corrected lookup in one assignment or clause requires
+    # checking the functions in every other assignment before submitting any of it.
+    affected = is_new or any(map(is_changed, conditions)) or any(map(is_changed, values))
+    checked_values = values if affected else []
+    checks = [(part, part) for *_, part in conditions if affected]
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
@@ -736,11 +732,24 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     )
     if target_types:
         has_unknown_lookup = bool(problem)
-        for col_name, (_, prepared_val, typed_val) in checked_value_entries:
+        for col_name, (_, prepared_val, typed_val) in zip(value_targets, checked_values):
             if col_name is not None:
+                target_type = target_types.get(_normalize(col_name, engine))
+                # DuckDB rounds the exact literal 1.005 to 1.01 for DECIMAL. Forcing
+                # it through binary DOUBLE first would store 1.00 instead.
+                if (
+                    session._is_duckdb
+                    and target_type
+                    and target_type.is_type(exp.DataType.Type.DECIMAL)
+                ):
+                    literal = prepared_val.unalias().unnest()
+                    if isinstance(literal, exp.Neg):
+                        literal = literal.this
+                    if literal.is_number:
+                        float_rewrites.pop(id(literal), None)
                 _check_destination_type(
                     col_name,
-                    target_types.get(_normalize(col_name, engine)),
+                    target_type,
                     typed_val,
                     prepared_val,
                     session,
@@ -748,7 +757,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     has_unknown_lookup,
                 )
         has_update_all, has_insert_all = _get_star_assignments(statement)
-        if selects_new_rows and (has_update_all or has_insert_all):
+        if affected and (has_update_all or has_insert_all):
             src_cols = _get_source_columns(typed_using, schema, engine)
             if has_update_all:
                 for src_name, src_expr in src_cols:
