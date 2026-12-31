@@ -1003,25 +1003,6 @@ def element_at_using_brackets(col: ColumnOrName, value: ColumnOrLiteral) -> Colu
     )
 
 
-def array_union_using_list_concat(col1: ColumnOrName, col2: ColumnOrName) -> Column:
-    col_func = get_func_from_session("col")
-
-    return Column(
-        expression.Anonymous(
-            this="LIST_DISTINCT",
-            expressions=[
-                expression.Anonymous(
-                    this="LIST_CONCAT",
-                    expressions=[
-                        col_func(col1).column_expression,
-                        col_func(col2).column_expression,
-                    ],
-                )
-            ],
-        )
-    )
-
-
 def array_union_using_array_concat(col1: ColumnOrName, col2: ColumnOrName) -> Column:
     array_distinct = get_func_from_session("array_distinct")
     col_func = get_func_from_session("col")

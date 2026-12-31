@@ -1,4 +1,5 @@
 import math
+from collections import Counter
 
 import pytest
 from sqlglot import exp
@@ -10,6 +11,153 @@ from sqlframe.duckdb import functions as F
 @pytest.fixture
 def session():
     return DuckDBSession()
+
+
+@pytest.mark.parametrize(
+    "left, right, expected",
+    [
+        (None, [1], None),
+        ([1], None, None),
+        (None, None, None),
+        ([1, None, 2], [None, 2], [1, None, 2]),
+        ([None], [None], [None]),
+        ([1], [], [1]),
+        ([], [], []),
+    ],
+)
+def test_array_union_nulls(session, left, right, expected):
+    df = session.createDataFrame([(left, right)], "a array<int>, b array<int>")
+    union = df.select(F.array_union("a", "b"))
+    assert union.columns == ["array_union__a__"]
+    result = union.first()[0]
+    if expected is None:
+        assert result is None
+    else:
+        assert Counter(result) == Counter(expected)
+
+
+def test_array_union_sql_and_explain(session, capsys):
+    df = session.createDataFrame([([1], [2])], "a array<int>, b array<int>")
+    union = df.select(F.array_union("a", "b").alias("u"))
+
+    sql = union.sql()
+    assert "AS `u`" in sql
+    assert union.sql(optimize=True) == sql
+    union.explain()
+    assert capsys.readouterr().out.strip()
+
+
+def test_array_distinct_preserves_null_and_name(session):
+    df = session.createDataFrame([([1, None, 1, None],)], "a array<int>")
+    result = df.select(F.array_distinct("a"))
+
+    assert result.columns == ["when__a__"]
+    assert Counter(result.first()[0]) == Counter([1, None])
+
+
+def test_array_distinct_generates_spark_functions(session):
+    df = session.createDataFrame([([1, None],)], "a array<int>")
+    result = df.select(F.array_distinct("a"))
+    sql = result.sql(pretty=False)
+
+    assert "LIST_" not in sql
+    assert "\n" in result.sql()  # The DuckDB lambda rewrite must not touch Spark SQL.
+    # Spark's ARRAY_DISTINCT keeps NULL, so appending to ARRAY_DISTINCT(items) would duplicate it.
+    assert "ARRAY_APPEND(ARRAY_DISTINCT(ARRAY_COMPACT(items)), NULL)" in sql
+
+
+def test_array_distinct_evaluates_input_once(session):
+    calls = 0
+
+    def tracked() -> list[int]:
+        nonlocal calls
+        calls += 1
+        return [1, 2] if calls % 2 else [1]
+
+    session._conn.create_function("tracked", tracked, return_type="INTEGER[]", side_effects=True)
+    rows = session.range(3).select(F.array_distinct(F.expr("tracked()"))).collect()
+
+    assert calls == 3
+    assert all(None not in row[0] for row in rows)
+
+
+def test_array_union_evaluates_each_input_once(session):
+    calls = Counter()
+
+    def tracked(value: int) -> list[int | None]:
+        calls[value] += 1
+        return [value, None]
+
+    session._conn.create_function("tracked", tracked, return_type="INTEGER[]", side_effects=True)
+    union = F.array_union(F.expr("tracked(1)"), F.expr("tracked(2)"))
+    rows = session.range(3).select(union).collect()
+
+    assert calls == {1: 3, 2: 3}
+    assert all(Counter(row[0]) == Counter([1, 2, None]) for row in rows)
+
+
+@pytest.mark.parametrize(
+    "outer, distinct, union",
+    [
+        ("size", 1, 3),
+        ("array_size", 1, 3),
+        ("array_min", 7, 8),
+        ("array_compact", [7], [8, 9, 10]),
+    ],
+)
+def test_array_set_functions_keep_outer_names(session, outer, distinct, union):
+    func = getattr(F, outer)
+    df = session.range(2).select(
+        "id",
+        func(F.array_distinct(F.lit([7, 7]))),
+        func(F.array_union(F.lit([8]), F.lit([9, 10]))),
+    )
+    assert df.columns == ["id", f"{outer}__0__", f"{outer}__8__"]
+
+    def values(result):
+        return [
+            tuple(sorted(v) if isinstance(v, list) else v for v in row) for row in result.collect()
+        ]
+
+    expected = [(0, distinct, union), (1, distinct, union)]
+    assert values(df.select("*")) == expected
+    assert values(df.withColumn("marker", F.lit(1))) == [(*row, 1) for row in expected]
+    df.select("*").write.saveAsTable("audit_result")
+    assert values(session.table("audit_result").orderBy("id")) == expected
+
+
+@pytest.mark.parametrize(
+    "build, expected",
+    [
+        (lambda: F.array_distinct(F.lit([7, 7])), "when__0__"),
+        (lambda: F.array_union(F.lit([8]), F.lit([9])), "array_union__8__"),
+        (lambda: F.size(F.array_distinct("a")), "size__a__"),
+        (lambda: F.size(F.array_union(F.lit([8]), F.col("b"))), "size__b__"),
+        (lambda: F.size(F.array_distinct(F.array_union("b", "a"))), "size__b__"),
+        (lambda: F.array_union(F.lit([8]), F.array_distinct(F.lit([7]))), "array_union__8__"),
+        (lambda: F.coalesce(F.array_distinct("a"), F.col("b")), "coalesce__b__"),
+        (lambda: F.coalesce(F.array_union("a", "a"), F.sort_array("b")), "coalesce__b__"),
+        (lambda: F.array_union("a", "b").cast("array<string>"), "list_distinct"),
+    ],
+)
+def test_array_set_functions_keep_automatic_names(session, build, expected):
+    df = session.createDataFrame([([1], [2])], "a array<int>, b array<int>")
+    assert df.select(build()).columns == [expected]
+
+
+@pytest.mark.parametrize(
+    "func", [lambda: F.array_distinct("a"), lambda: F.array_union("a", F.lit([1]))]
+)
+def test_array_set_functions_next_to_other_operations(session, func):
+    df = session.createDataFrame([(1, "alice", [1, 1])], "id int, name string, a array<int>")
+
+    # A subscript on an untyped expression would run type inference, which fails on these queries.
+    total = F.aggregate("a", F.lit(0), lambda x, y: x + y)
+    result = df.select(F.initcap("name"), total, func())
+    assert [tuple(row) for row in result.collect()] == [("Alice", 2, [1])]
+
+    sizes = df.withColumn("n", F.size(func()))
+    assert sizes.groupBy("id").pivot("n", [1, 2]).agg(F.count("name")).collect() == [(1, 1, 0)]
 
 
 def test_dayofweek_uses_spark_numbering(session):

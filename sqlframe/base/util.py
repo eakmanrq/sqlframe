@@ -298,6 +298,7 @@ def verify_openai_installed():
 
 
 def quote_preserving_alias_or_name(col: t.Union[exp.Column, exp.Alias]) -> str:
+    from sqlframe.base.decorators import _auto_alias_source
     from sqlframe.base.session import _BaseSession
 
     if isinstance(col, exp.Alias):
@@ -307,6 +308,13 @@ def quote_preserving_alias_or_name(col: t.Union[exp.Column, exp.Alias]) -> str:
         col.set("table", None)
     if isinstance(col, (exp.Identifier, exp.Column)):
         return col.sql(dialect=_BaseSession().input_dialect)
+    # A cast is named after its operand, which may have been rewritten.
+    operand = col
+    while isinstance(operand, exp.Cast):
+        operand = operand.this
+    source = _auto_alias_source(operand)
+    if source is not operand:
+        return source.name
     # We may get things like `Null()` expression or maybe literals so we just return the alias or name in those cases
     return col.alias_or_name
 
