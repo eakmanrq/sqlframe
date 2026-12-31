@@ -4940,6 +4940,21 @@ def test_pivot_spark_numeric_grammar_and_proleptic_year_zero_dates(
             "TRY_CAST('_1' AS DECIMAL(38, 0))",
         ),
         (
+            "(3, NULL), (7, 1000)",
+            "CAST('1_000' AS DECIMAL(38, 0))",
+            "TRY_CAST('1_000' AS DECIMAL(38, 0))",
+        ),
+        (
+            "(3, NULL), (7, 1000)",
+            "CAST('1_000' AS INT)",
+            "TRY_CAST('1_000' AS INT)",
+        ),
+        (
+            "(3, NULL), (7, 1000.0::DOUBLE)",
+            "CAST('1_000' AS DOUBLE)",
+            "TRY_CAST('1_000' AS DOUBLE)",
+        ),
+        (
             "(3, NULL::DATE), (7, DATE '2020-01-01')",
             "CAST('bad' AS DATE)",
             "TRY_CAST('bad' AS DATE)",
@@ -5184,3 +5199,542 @@ def test_pivot_count_distinct_filter_missing_bucket_and_all_filtered_controls(
         qualify=qualify,
     )
     assert [tuple(r) for r in df_txt.collect()] == [(0, None, 1, "r")]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+def test_pivot_decimal_key_coerces_string_and_equivalent_aliases(
+    duckdb_output_session, qualify, registered
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_dec_str AS SELECT * FROM "
+        "(VALUES (3, CAST(0.50 AS DECIMAL(3, 2))), (7, CAST(0.20 AS DECIMAL(3, 2)))) AS v(x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_dec_str", session.catalog.get_columns("t_dec_str"))
+
+    # String literal '0.50' alongside decimal 0.20 (both orders)
+    for in_clause, expected, cols in (
+        ("'0.50' AS a, 0.20 AS b", [(3, 7)], [("a", "INTEGER"), ("b", "INTEGER")]),
+        ("0.20 AS b, '0.50' AS a", [(7, 3)], [("b", "INTEGER"), ("a", "INTEGER")]),
+        (
+            "'0.5' AS a, '0.50' AS b, 0.20 AS c",
+            [(3, 3, 7)],
+            [("a", "INTEGER"), ("b", "INTEGER"), ("c", "INTEGER")],
+        ),
+        (
+            "' 0.50 ' AS a, '5e-1' AS b, 0.20 AS c",
+            [(3, 3, 7)],
+            [("a", "INTEGER"), ("b", "INTEGER"), ("c", "INTEGER")],
+        ),
+    ):
+        q = f"SELECT * FROM t_dec_str PIVOT (MAX(x) FOR y IN ({in_clause}))"
+        df = session.sql(q, qualify=qualify)
+        assert [tuple(r) for r in df.collect()] == expected
+        sqls = [df.sql(dialect="duckdb", optimize=False)]
+        if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+            sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+        for sql in sqls:
+            assert conn.execute(sql).fetchall() == expected
+            assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql}").fetchall()] == cols
+
+    # Explicit output reference and mixed COUNT/MAX
+    df_ref = session.sql(
+        "SELECT a AS id FROM t_dec_str PIVOT (MAX(x) FOR y IN ('0.50' AS a, 0.20 AS b))",
+        qualify=qualify,
+    )
+    assert [tuple(r) for r in df_ref.collect()] == [(3,)]
+
+    df_mix = session.sql(
+        "SELECT * FROM t_dec_str PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ('0.50' AS a, 0.20 AS b))",
+        qualify=qualify,
+    )
+    assert [tuple(r) for r in df_mix.collect()] == [(1, 3, 1, 7)]
+
+    # Negative decimal keys with string and numeric buckets
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_dec_neg AS SELECT * FROM "
+        "(VALUES (3, CAST(-0.50 AS DECIMAL(3, 2))), (7, CAST(-0.20 AS DECIMAL(3, 2)))) AS v(x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_dec_neg", session.catalog.get_columns("t_dec_neg"))
+    df_neg = session.sql(
+        "SELECT * FROM t_dec_neg PIVOT (MAX(x) FOR y IN ('-0.50' AS a, -0.20 AS b))",
+        qualify=qualify,
+    )
+    assert [tuple(r) for r in df_neg.collect()] == [(3, 7)]
+
+    # Numerically equivalent aliases (0.5 AS a, 0.50 AS b) return (3, 3) on decimal keys
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_dec_eq AS SELECT * FROM (VALUES (3, 0.5), (7, 0.4)) AS v(x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_dec_eq", session.catalog.get_columns("t_dec_eq"))
+    for in_clause in ("0.5 AS a, 0.50 AS b", "0.50 AS a, 0.5 AS b", "'0.50' AS a, 0.5 AS b"):
+        df_eq = session.sql(
+            f"SELECT * FROM t_dec_eq PIVOT (MAX(x) FOR y IN ({in_clause}))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df_eq.collect()] == [(3, 3)]
+
+    # Grouped inputs with equivalent aliases and mixed COUNT/MAX
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_dec_grp AS SELECT * FROM "
+        "(VALUES (1, 3, CAST(0.50 AS DECIMAL(3, 2))), (1, 7, CAST(0.20 AS DECIMAL(3, 2))), "
+        "(2, 9, CAST(0.50 AS DECIMAL(3, 2)))) AS v(g, x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_dec_grp", session.catalog.get_columns("t_dec_grp"))
+    df_grp = session.sql(
+        "SELECT * FROM t_dec_grp PIVOT ("
+        "COUNT(x) AS n, MAX(x) AS m FOR y IN ('0.50' AS a, 0.5 AS b, 0.20 AS c)) ORDER BY g",
+        qualify=qualify,
+    )
+    assert [tuple(r) for r in df_grp.collect()] == [
+        (1, 1, 3, 1, 3, 1, 7),
+        (2, 1, 9, 1, 9, None, None),
+    ]
+
+    # Text keys MUST stay distinct: '0.5' vs '0.50' and '09' vs '9' vs 'other'
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_txt_dist AS SELECT * FROM "
+        "(VALUES (3, '0.5'), (7, '0.50'), (11, 'other')) AS v(x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_txt_dist", session.catalog.get_columns("t_txt_dist"))
+    for in_clause in ("'0.5' AS a, '0.50' AS b", "0.5 AS a, 0.50 AS b", "'0.5' AS a, 0.50 AS b"):
+        df_td = session.sql(
+            f"SELECT * FROM t_txt_dist PIVOT (MAX(x) FOR y IN ({in_clause}))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df_td.collect()] == [(3, 7)]
+
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_txt_09 AS SELECT * FROM "
+        "(VALUES (3, '09'), (7, '9'), (11, 'other')) AS v(x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_txt_09", session.catalog.get_columns("t_txt_09"))
+    df_09 = session.sql(
+        "SELECT * FROM t_txt_09 PIVOT (MAX(x) FOR y IN (9 AS a, '09' AS b))",
+        qualify=qualify,
+    )
+    assert [tuple(r) for r in df_09.collect()] == [(7, 3)]
+
+
+def test_pivot_equivalent_aliases_do_not_duplicate_aggregate_calls(duckdb_output_session):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_dup_vol AS SELECT * FROM (VALUES (3, 0.5), (7, 0.4)) AS v(x, y)"
+    )
+    conn.execute("CREATE OR REPLACE SEQUENCE sq_dup_vol START 1")
+    df = session.sql(
+        "SELECT * FROM t_dup_vol PIVOT (MAX(x + NEXTVAL('sq_dup_vol')) FOR y IN (0.5 AS a, 0.50 AS b))",
+        qualify=False,
+    )
+    sql = df.sql(dialect="duckdb", optimize=False)
+    # Zero calls during rendering
+    assert conn.execute("SELECT NEXTVAL('sq_dup_vol')").fetchall() == [(1,)]
+    # Wide strategy evaluates once per row (2 rows -> 2 calls), and both a and b get the same value
+    try:
+        conn.execute("SET pivot_filter_threshold=1")
+        conn.execute("CREATE OR REPLACE SEQUENCE sq_dup_vol START 1")
+        res = conn.execute(sql).fetchall()
+        calls = conn.execute("SELECT CURRVAL('sq_dup_vol')").fetchall()[0][0]
+        assert len(res) == 1 and res[0][0] == res[0][1] and res[0][0] is not None
+        assert calls == 2
+    finally:
+        conn.execute("SET pivot_filter_threshold=20")
+
+    # Late-bound single SQL handles BOTH DECIMAL (3, 3) and VARCHAR (3, 7)
+    df_late = session.sql(
+        "SELECT * FROM t_dup_late PIVOT (MAX(x) FOR y IN (0.5 AS a, 0.50 AS b))",
+        qualify=False,
+    )
+    sql_late = df_late.sql(dialect="duckdb", optimize=False)
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_dup_late AS SELECT * FROM "
+        "(VALUES (3, CAST(0.50 AS DECIMAL(3, 2))), (7, CAST(0.40 AS DECIMAL(3, 2)))) AS v(x, y)"
+    )
+    assert conn.execute(sql_late).fetchall() == [(3, 3)]
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_dup_late AS SELECT * FROM "
+        "(VALUES (3, '0.5'), (7, '0.50')) AS v(x, y)"
+    )
+    assert conn.execute(sql_late).fetchall() == [(3, 7)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+def test_pivot_float32_key_precision_and_double_distinction(
+    duckdb_output_session, qualify, registered
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_flt AS SELECT * FROM "
+        "(VALUES (3, CAST(0.1 AS FLOAT)), (7, CAST(0.2 AS FLOAT))) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_dbl AS SELECT * FROM "
+        "(VALUES (3, CAST(0.1 AS DOUBLE)), (7, CAST(0.2 AS DOUBLE))) AS v(x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_flt", session.catalog.get_columns("t_flt"))
+        session.catalog.add_table("t_dbl", session.catalog.get_columns("t_dbl"))
+
+    # Core finding 2: FLOAT 0.1 matches 1.0 / 10.0, 0.1, 0.10, 1/10, CAST(0.1 AS DOUBLE), '0.1'
+    for in_clause, expected, cols in (
+        ("1.0 / 10.0 AS b", [(3,)], [("b", "INTEGER")]),
+        (
+            "0.1 AS a, 0.10 AS b, 1.0 / 10.0 AS c",
+            [(3, 3, 3)],
+            [("a", "INTEGER"), ("b", "INTEGER"), ("c", "INTEGER")],
+        ),
+        ("1 / 10 AS b", [(3,)], [("b", "INTEGER")]),
+        ("CAST(0.1 AS DOUBLE) AS b", [(3,)], [("b", "INTEGER")]),
+        ("'0.1' AS a, '0.10' AS b", [(3, 3)], [("a", "INTEGER"), ("b", "INTEGER")]),
+        # Adjacent float32 values: exact float32(0.1), midpoint rounding to float32(0.1), next ULP
+        (
+            "0.10000000149011612 AS exact32, 0.100000005 AS mid, 0.10000000894069672 AS next_ulp",
+            [(3, 3, None)],
+            [("exact32", "INTEGER"), ("mid", "INTEGER"), ("next_ulp", "INTEGER")],
+        ),
+    ):
+        df = session.sql(
+            f"SELECT * FROM t_flt PIVOT (MAX(x) FOR y IN ({in_clause}))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df.collect()] == expected
+        sqls = [df.sql(dialect="duckdb", optimize=False)]
+        if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+            sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+        for sql in sqls:
+            assert conn.execute(sql).fetchall() == expected
+            assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql}").fetchall()] == cols
+
+    # DOUBLE key keeps binary64 precision: 0.1 != float32(0.1)
+    df_dbl = session.sql(
+        "SELECT * FROM t_dbl PIVOT (MAX(x) FOR y IN ("
+        "CAST(0.1 AS FLOAT) AS f, 0.10000000149011612 AS d32, 1.0 / 10.0 AS dec10))",
+        qualify=qualify,
+    )
+    assert [tuple(r) for r in df_dbl.collect()] == [(None, None, 3)]
+
+    # Signs (-0.1 vs +0.1, -0.0 vs +0.0), 1.0/3.0 vs 1/3 on FLOAT, and grouped mixed COUNT/MAX
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_flts AS SELECT * FROM "
+        "(VALUES (1, 3, CAST(-0.1 AS FLOAT)), (1, 7, CAST(0.1 AS FLOAT)), "
+        "(2, 9, CAST(-0.0 AS FLOAT)), (2, 11, CAST(NULL AS FLOAT))) AS v(g, x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_flts", session.catalog.get_columns("t_flts"))
+    df_s = session.sql(
+        "SELECT * FROM t_flts PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN "
+        "(-1.0 / 10.0 AS neg, 1.0 / 10.0 AS pos, 0.0 AS zero, NULL AS nul)) ORDER BY g",
+        qualify=qualify,
+    )
+    assert [tuple(r) for r in df_s.collect()] == [
+        (1, 1, 3, 1, 7, None, None, None, None),
+        (2, None, None, None, None, 1, 9, 1, 11),
+    ]
+
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_flt3 AS SELECT * FROM "
+        "(VALUES (3, CAST(0.33333334 AS FLOAT)), (7, CAST(0.5 AS FLOAT))) AS v(x, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_flt3", session.catalog.get_columns("t_flt3"))
+    df_3 = session.sql(
+        "SELECT * FROM t_flt3 PIVOT (MAX(x) FOR y IN (1.0 / 3.0 AS dec3, 1 / 3 AS dbl3))",
+        qualify=qualify,
+    )
+    assert [tuple(r) for r in df_3.collect()] == [(None, 3)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("threshold", [20, 1])
+def test_pivot_count_distinct_filter_repeated_nan_and_special_floats(
+    duckdb_output_session, qualify, registered, threshold
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    session = duckdb_output_session
+    conn = session._conn
+    try:
+        conn.execute(f"SET pivot_filter_threshold={threshold}")
+        for dtype in ("DOUBLE", "FLOAT"):
+            tbl = f"t_nan_{dtype.lower()}"
+            conn.execute(
+                f"CREATE OR REPLACE TABLE {tbl} AS SELECT * FROM "
+                f"(VALUES (CAST('NaN' AS {dtype}), 9), (CAST('NaN' AS {dtype}), 9), "
+                f"(CAST(0.0 AS {dtype}), 7), (CAST(-0.0 AS {dtype}), 7), "
+                f"(CAST(1.5 AS {dtype}), 8), (CAST(1.5 AS {dtype}), 8), "
+                f"(CAST(NULL AS {dtype}), 8)) AS v(x, y)"
+            )
+            if registered:
+                session.catalog.add_table(tbl, session.catalog.get_columns(tbl))
+
+            # Single-label filtered COUNT(DISTINCT) with repeated NaN
+            df1 = session.sql(
+                f"SELECT * FROM {tbl} PIVOT ("
+                "COUNT(DISTINCT x) FILTER (WHERE y = 9) FOR y IN (9 AS b))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df1.collect()] == [(1,)]
+            sqls1 = [df1.sql(dialect="duckdb", optimize=False)]
+            if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+                sqls1.extend([df1.sql(), df1.sql(dialect="duckdb", optimize=True)])
+            for sql in sqls1:
+                assert conn.execute(sql).fetchall() == [(1,)]
+                assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql}").fetchall()] == [
+                    ("b", "BIGINT")
+                ]
+
+            # Multi-bucket: ±0 (1), duplicates+NULL (1), repeated NaN (1), all-filtered (0), missing (None)
+            df2 = session.sql(
+                f"SELECT * FROM {tbl} PIVOT ("
+                "COUNT(DISTINCT x) FILTER (WHERE y IN (7, 8, 9)) FOR y IN "
+                "(7 AS z, 8 AS d, 9 AS n, 10 AS m))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df2.collect()] == [(1, 1, 1, None)]
+
+            df_af = session.sql(
+                f"SELECT * FROM {tbl} PIVOT ("
+                "COUNT(DISTINCT x) FILTER (WHERE y < 0) FOR y IN (9 AS n, 10 AS m))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df_af.collect()] == [(0, None)]
+
+            # Unfiltered COUNT(DISTINCT x) also counts repeated NaNs once
+            df_u = session.sql(
+                f"SELECT * FROM {tbl} PIVOT (COUNT(DISTINCT x) FOR y IN (7 AS z, 9 AS n, 10 AS m))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df_u.collect()] == [(1, 1, None)]
+
+        # Mixed unresolved sibling (MAX(x)) with filtered COUNT(DISTINCT) on repeated NaNs
+        df_mix = session.sql(
+            "SELECT * FROM t_nan_double PIVOT ("
+            "COUNT(DISTINCT x) FILTER (WHERE y = 9) AS n, MAX(x) AS m FOR y IN (9 AS b, 10 AS c))",
+            qualify=qualify,
+        )
+        rows_mix = [tuple(r) for r in df_mix.collect()]
+        assert len(rows_mix) == 1
+        assert rows_mix[0][0] == 1 and rows_mix[0][2] is None and rows_mix[0][3] is None
+    finally:
+        conn.execute("SET pivot_filter_threshold=20")
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+def test_pivot_coalesce_first_filter_wide_and_presence_separation(
+    duckdb_output_session, qualify, registered
+):
+    import duckdb
+
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    duckdb_ver = tuple(int(p) for p in duckdb.__version__.split(".")[:3])
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE OR REPLACE TABLE t_cf AS SELECT * FROM (VALUES (2, 9), (3, 9)) AS v(x, y)")
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cf3 AS SELECT * FROM "
+        "(VALUES (CAST(NULL AS INT), 9), (6, 10)) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cfg AS SELECT * FROM "
+        "(VALUES (1, 2, 9), (1, 3, 9), (2, CAST(NULL AS INT), 9), (2, 6, 10)) AS v(g, x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cfs AS SELECT * FROM "
+        "(VALUES (2, 'a', 9), (3, 'b', 9)) AS v(x, s, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cfi AS SELECT * FROM "
+        "(VALUES (CAST(NULL AS INT), 1, 9), (5, 2, 9), (7, 6, 10)) AS v(x, z, y)"
+    )
+    if registered:
+        for tbl in ("t_cf", "t_cf3", "t_cfg", "t_cfs", "t_cfi"):
+            session.catalog.add_table(tbl, session.catalog.get_columns(tbl))
+
+    if duckdb_ver < (2, 0, 1):
+        # 1. Threshold=1 (wide strategy): absent bucket k10 MUST be NULL, NOT -1
+        try:
+            conn.execute("SET pivot_filter_threshold=1")
+            df = session.sql(
+                "SELECT * FROM t_cf PIVOT ("
+                "COALESCE(FIRST(x) FILTER (WHERE x < 4), -1) FOR y IN (9 AS k9, 10 AS k10))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df.collect()] == [(2, None)]
+            sqls = [df.sql(dialect="duckdb", optimize=False)]
+            if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+                sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+            for sql in sqls:
+                assert conn.execute(sql).fetchall() == [(2, None)]
+                assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql}").fetchall()] == [
+                    ("k9", "INTEGER"),
+                    ("k10", "INTEGER"),
+                ]
+
+            # Labels 9, 10, 11: present NULL (-1), filtered-out (-1), absent (NULL)
+            df3 = session.sql(
+                "SELECT * FROM t_cf3 PIVOT ("
+                "COALESCE(FIRST(x) FILTER (WHERE x < 4), -1) FOR y IN (9 AS k9, 10 AS k10, 11 AS k11))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df3.collect()] == [(-1, -1, None)]
+
+            # Neighboring outer expression + mixed COUNT (BIGINT!) + grouped keys
+            df_nbr = session.sql(
+                "SELECT * FROM t_cf PIVOT ("
+                "COALESCE(FIRST(x) FILTER (WHERE x < 4), -1) AS c1, "
+                "(MAX(x) + 1) AS c2, COUNT(x) AS n FOR y IN (9 AS k9, 10 AS k10))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df_nbr.collect()] == [(2, 4, 2, None, None, None)]
+            sql_nbr = df_nbr.sql(dialect="duckdb", optimize=False)
+            assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_nbr}").fetchall()] == [
+                ("k9_c1", "INTEGER"),
+                ("k9_c2", "INTEGER"),
+                ("k9_n", "BIGINT"),
+                ("k10_c1", "INTEGER"),
+                ("k10_c2", "INTEGER"),
+                ("k10_n", "BIGINT"),
+            ]
+
+            df_nbr_co = session.sql(
+                "SELECT * FROM t_cf PIVOT ("
+                "COALESCE(FIRST(x) FILTER (WHERE x < 4), -1) AS c1, "
+                "COALESCE(MAX(x), -2) AS c2 FOR y IN (9 AS k9, 10 AS k10))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df_nbr_co.collect()] == [(2, 3, None, None)]
+
+            # Grouped keys
+            df_g = session.sql(
+                "SELECT * FROM t_cfg PIVOT ("
+                "COALESCE(FIRST(x) FILTER (WHERE x < 4), -1) "
+                "FOR y IN (9 AS k9, 10 AS k10, 11 AS k11)) ORDER BY g",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df_g.collect()] == [(1, 2, None, None), (2, -1, -1, None)]
+
+            # Mixed with STRING sibling (Spark conditional agg): absent gets -1 and 0
+            df_s = session.sql(
+                "SELECT * FROM t_cfs PIVOT ("
+                "COALESCE(FIRST(x) FILTER (WHERE x < 4), -1) AS c1, "
+                "COUNT(x) AS n, MAX(s) AS m FOR y IN (9 AS k9, 10 AS k10))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df_s.collect()] == [(2, 2, "b", -1, 0, None)]
+
+            # IGNORE NULLS variant on wide DuckDB 1.2.0
+            if duckdb_ver < (2, 0, 0):
+                df_i = session.sql(
+                    "SELECT * FROM t_cfi PIVOT ("
+                    "COALESCE(FIRST(x) FILTER (WHERE z < 5) IGNORE NULLS, -1) "
+                    "FOR y IN (9 AS k9, 10 AS k10, 11 AS k11))",
+                    qualify=qualify,
+                )
+                assert [tuple(r) for r in df_i.collect()] == [(5, -1, None)]
+        finally:
+            conn.execute("SET pivot_filter_threshold=20")
+
+        # 2. Default threshold=20 at widths 20 and 21
+        for width in (20, 21):
+            in_list = ", ".join(f"{i} AS k{i}" for i in range(9, 9 + width))
+            expected = [(2,) + (None,) * (width - 1)]
+            expected_schema = [(f"k{i}", "INTEGER") for i in range(9, 9 + width)]
+            df_w = session.sql(
+                f"SELECT * FROM t_cf PIVOT ("
+                f"COALESCE(FIRST(x) FILTER (WHERE x < 4), -1) FOR y IN ({in_list}))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df_w.collect()] == expected
+            sql_w = df_w.sql(dialect="duckdb", optimize=False)
+            assert conn.execute(sql_w).fetchall() == expected
+            assert [
+                (d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_w}").fetchall()
+            ] == expected_schema
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("threshold", [20, 1])
+@pytest.mark.parametrize(
+    "in_clause, native_in, expected_null_tail",
+    [
+        ("9 AS b", "9 AS b", ()),
+        ("9 AS b, 10 AS c", "9 AS b, 10 AS c", (None,)),
+    ],
+)
+def test_pivot_count_distinct_filter_volatile_sequence_parity(
+    duckdb_output_session, registered, threshold, in_clause, native_in, expected_null_tail
+):
+    import duckdb
+
+    duckdb_ver = tuple(int(p) for p in duckdb.__version__.split(".")[:3])
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_seq_cd AS SELECT * FROM (VALUES (1, 9), (0, 9), (1, 9)) AS v(z, y)"
+    )
+    if registered:
+        session.catalog.add_table("t_seq_cd", session.catalog.get_columns("t_seq_cd"))
+
+    query = (
+        f"SELECT * FROM t_seq_cd PIVOT ("
+        f"COUNT(DISTINCT (NEXTVAL('sq_cd_vol') % 2)) FILTER (WHERE z = 1) FOR y IN ({in_clause}))"
+    )
+    try:
+        conn.execute(f"SET pivot_filter_threshold={threshold}")
+        # 0 calls during SQL generation/rendering across all export modes
+        conn.execute("CREATE OR REPLACE SEQUENCE sq_cd_vol START 1")
+        df = session.sql(query, qualify=False)
+        _ = df.sql(dialect="spark", optimize=False)
+        sql_raw = df.sql(dialect="duckdb", optimize=False)
+        sql_list = [sql_raw]
+        if SQLGLOT_VERSION < Version("30.24") or registered:
+            sql_list.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+        assert conn.execute("SELECT NEXTVAL('sq_cd_vol')").fetchall() == [(1,)]
+
+        if duckdb_ver >= (2, 0, 1):
+            # Compare directly against native DuckDB execution + exact NEXTVAL call count
+            conn.execute("CREATE OR REPLACE SEQUENCE sq_cd_vol START 1")
+            nat_res = conn.execute(
+                f"SELECT * FROM t_seq_cd PIVOT ("
+                f"COUNT(DISTINCT (NEXTVAL('sq_cd_vol') % 2)) FILTER (WHERE z = 1) FOR y IN ({native_in}))"
+            ).fetchall()
+            nat_calls = conn.execute("SELECT CURRVAL('sq_cd_vol')").fetchall()[0][0]
+            expected_res = [(nat_res[0][0], *expected_null_tail)]
+            assert nat_res[0][0] == 1
+
+            conn.execute("CREATE OR REPLACE SEQUENCE sq_cd_vol START 1")
+            got_collect = [tuple(r) for r in df.collect()]
+            got_calls = conn.execute("SELECT CURRVAL('sq_cd_vol')").fetchall()[0][0]
+            assert got_collect == expected_res
+            assert got_calls == nat_calls
+
+            for sql in sql_list:
+                conn.execute("CREATE OR REPLACE SEQUENCE sq_cd_vol START 1")
+                got = conn.execute(sql).fetchall()
+                calls = conn.execute("SELECT CURRVAL('sq_cd_vol')").fetchall()[0][0]
+                assert got == expected_res
+                assert calls == nat_calls
+    finally:
+        conn.execute("SET pivot_filter_threshold=20")
