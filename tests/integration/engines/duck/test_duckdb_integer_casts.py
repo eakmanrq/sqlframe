@@ -2349,3 +2349,128 @@ def test_pivot_integer_cast_float_labels_and_wide_count_bigint(
         )
     finally:
         conn.execute("SET pivot_filter_threshold=20")
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+def test_pivot_integer_cast_scientific_notation_and_negative_zero(
+    duckdb_session: DuckDBSession, qualify, registered, cast_kw
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_r12_f_decoy AS "
+        "SELECT * FROM (VALUES (7.9::DOUBLE, '1.2345679E8')) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_r12_f AS "
+        "SELECT * FROM (VALUES (3.9::DOUBLE, '1.23456792E8'), (7.9::DOUBLE, '1.2345679E8')) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_r12_min AS "
+        "SELECT * FROM (VALUES (3.9::DOUBLE, '1.17549435E-38'), (7.9::DOUBLE, '1.1754944E-38')) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_r12_d AS "
+        "SELECT * FROM (VALUES (3.9::DOUBLE, '9.999999999999999E22'), (7.9::DOUBLE, '1.0E23')) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_r12_dec38 AS SELECT * FROM (VALUES "
+        "(3.9::DOUBLE, CAST(99999999999999990000000 AS DECIMAL(38, 0))), "
+        "(7.9::DOUBLE, CAST(100000000000000000000000 AS DECIMAL(38, 0)))) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_r12_z_txt AS "
+        "SELECT * FROM (VALUES (3.9::DOUBLE, '-0.0'), (7.9::DOUBLE, '0.0')) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_r12_z_flt AS "
+        "SELECT * FROM (VALUES (3.9::DOUBLE, CAST('-0.0' AS FLOAT)), (7.9::DOUBLE, CAST('0.0' AS FLOAT))) AS v(x, y)"
+    )
+    if registered:
+        for tbl in (
+            "t_r12_f_decoy",
+            "t_r12_f",
+            "t_r12_min",
+            "t_r12_d",
+            "t_r12_dec38",
+            "t_r12_z_txt",
+            "t_r12_z_flt",
+        ):
+            duckdb_session.catalog.add_table(tbl, duckdb_session.catalog.get_columns(tbl))
+
+    def _assert_all(q, expected, cols):
+        df = duckdb_session.sql(q, qualify=qualify)
+        assert [tuple(r) for r in df.collect()] == expected
+        sqls = [df.sql(dialect="duckdb", optimize=False)]
+        if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+            sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+        for sql in sqls:
+            assert conn.execute(sql).fetchall() == expected
+            assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql}").fetchall()] == cols
+
+    # Issue A with lifted truncating integer casts
+    _assert_all(
+        f"SELECT * FROM t_r12_f_decoy PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(123456789 AS FLOAT) AS a))",
+        [(None,)],
+        [("a", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_f PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(123456789 AS FLOAT) AS a, '1.2345679E8' AS b))",
+        [(3, 7)],
+        [("a", "INTEGER"), ("b", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_min PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(1.17549435e-38 AS FLOAT) AS a, '1.1754944E-38' AS b))",
+        [(3, 7)],
+        [("a", "INTEGER"), ("b", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_d PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(1e23 AS DOUBLE) AS a, '1.0E23' AS b))",
+        [(3, 7)],
+        [("a", "INTEGER"), ("b", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_dec38 PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ("
+        "CAST(1e23 AS DOUBLE) AS d, CAST(100000000000000000000000 AS DECIMAL(38, 0)) AS exact_dec))",
+        [(3, 7)],
+        [("d", "INTEGER"), ("exact_dec", "INTEGER")],
+    )
+
+    # Issue B with lifted truncating integer casts
+    _assert_all(
+        f"SELECT * FROM t_r12_z_txt PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({cast_kw}('-0.0' AS FLOAT) AS a))",
+        [(3,)],
+        [("a", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_z_txt PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({cast_kw}('-0.0' AS DOUBLE) AS a))",
+        [(3,)],
+        [("a", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_z_txt PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ("
+        f"{cast_kw}('-0.0' AS FLOAT) AS neg, {cast_kw}('0.0' AS FLOAT) AS pos))",
+        [(3, 7)],
+        [("neg", "INTEGER"), ("pos", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_z_txt PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ("
+        f"{cast_kw}('0.0' AS FLOAT) AS pos, {cast_kw}('-0.0' AS FLOAT) AS neg))",
+        [(7, 3)],
+        [("pos", "INTEGER"), ("neg", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_z_txt PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(-0.0 AS FLOAT) AS a))",
+        [(7,)],
+        [("a", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_r12_z_flt PIVOT (COUNT(x) AS n, {cast_kw}(MAX(x) AS INT) AS m "
+        f"FOR y IN ({cast_kw}('-0.0' AS FLOAT) AS neg, {cast_kw}('0.0' AS FLOAT) AS pos))",
+        [(2, 7, 2, 7)],
+        [("neg_n", "BIGINT"), ("neg_m", "INTEGER"), ("pos_n", "BIGINT"), ("pos_m", "INTEGER")],
+    )
