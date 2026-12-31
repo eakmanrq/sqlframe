@@ -12,6 +12,7 @@ from sqlglot.optimizer.qualify import qualify as qualify_func
 
 from sqlframe.base.session import _BaseSession
 from sqlframe.base.transforms import (
+    fold_pivot_in_constants,
     lower_pivot_filters_for_legacy_duckdb,
     pivot_aggregates_query,
     use_spark_nulls_in_pivots,
@@ -193,6 +194,7 @@ class DuckDBSession(
         target_dialect = Dialect.get_or_raise(target)
         if isinstance(sql, exp.Expr) and isinstance(target_dialect, DuckDB) and sql.find(exp.Pivot):
             sql = sql.copy()
+            fold_pivot_in_constants(sql, truncate_int_casts=None)
             use_spark_nulls_in_pivots(sql, self._get_pivot_aggregate_types)
             if _duckdb_version_tuple(target_dialect) < _DUCKDB_PIVOT_FILTER_FIXED:
                 lower_pivot_filters_for_legacy_duckdb(sql)
