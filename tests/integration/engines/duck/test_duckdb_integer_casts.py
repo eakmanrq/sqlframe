@@ -2259,3 +2259,93 @@ def test_pivot_integer_cast_coalesce_first_filter_presence_separation(
         assert [tuple(r) for r in df_s.collect()] == [(2, "b", -1, None)]
     finally:
         conn.execute("SET pivot_filter_threshold=20")
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+def test_pivot_integer_cast_float_labels_and_wide_count_bigint(
+    duckdb_session: DuckDBSession, qualify, registered, cast_kw
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cfd21 AS SELECT * FROM "
+        "(VALUES (3.9::DOUBLE, CAST(0.1 AS DECIMAL(2, 1))), (7.9::DOUBLE, CAST(0.2 AS DECIMAL(2, 1)))) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cfd2018 AS SELECT * FROM "
+        "(VALUES (3.9::DOUBLE, CAST(0.100000000000000000 AS DECIMAL(20, 18))), "
+        "(7.9::DOUBLE, CAST(0.100000001490116120 AS DECIMAL(20, 18)))) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cftxt AS SELECT * FROM "
+        "(VALUES (3.9::DOUBLE, '0.1'), (7.9::DOUBLE, '0.10000000149011612')) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cfwc AS SELECT * FROM "
+        "(VALUES (2.9::DOUBLE, 9), (3.9::DOUBLE, 10), (CAST(NULL AS DOUBLE), 11)) AS v(x, y)"
+    )
+    if registered:
+        for tbl in ("t_cfd21", "t_cfd2018", "t_cftxt", "t_cfwc"):
+            duckdb_session.catalog.add_table(tbl, duckdb_session.catalog.get_columns(tbl))
+
+    def _assert_all(q, expected, cols):
+        df = duckdb_session.sql(q, qualify=qualify)
+        assert [tuple(r) for r in df.collect()] == expected
+        sqls = [df.sql(dialect="duckdb", optimize=False)]
+        if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+            sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+        for sql in sqls:
+            assert conn.execute(sql).fetchall() == expected
+            assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql}").fetchall()] == cols
+
+    # FLOAT label on DECIMAL(2,1) and DECIMAL(20,18) with lifted truncating integer cast
+    _assert_all(
+        f"SELECT * FROM t_cfd21 PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(0.1 AS FLOAT) AS b))",
+        [(3,)],
+        [("b", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_cfd21 PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (TRY_CAST(0.1 AS FLOAT) AS b))",
+        [(3,)],
+        [("b", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_cfd2018 PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(0.1 AS FLOAT) AS f, CAST(0.1 AS DOUBLE) AS d))",
+        [(7, 3)],
+        [("f", "INTEGER"), ("d", "INTEGER")],
+    )
+    # FLOAT label vs long text key + unaliased '0.1' name with lifted truncating integer cast
+    _assert_all(
+        f"SELECT * FROM t_cftxt PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(0.1 AS FLOAT) AS b, '0.10000000149011612' AS c))",
+        [(3, 7)],
+        [("b", "INTEGER"), ("c", "INTEGER")],
+    )
+    _assert_all(
+        f"SELECT * FROM t_cftxt PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (CAST(0.1 AS FLOAT)))",
+        [(3,)],
+        [("0.1", "INTEGER")],
+    )
+    # Wide COUNT + lifted truncating integer cast preserves BIGINT for COUNT and INTEGER for CAST
+    try:
+        conn.execute("SET pivot_filter_threshold=1")
+        _assert_all(
+            f"SELECT * FROM t_cfwc PIVOT (COUNT(x) AS n, {cast_kw}(MAX(x) AS INT) AS m "
+            "FOR y IN (9 AS a, 10 AS b, 11 AS c, 12 AS d))",
+            [(1, 2, 1, 3, 0, None, None, None)],
+            [
+                ("a_n", "BIGINT"),
+                ("a_m", "INTEGER"),
+                ("b_n", "BIGINT"),
+                ("b_m", "INTEGER"),
+                ("c_n", "BIGINT"),
+                ("c_m", "INTEGER"),
+                ("d_n", "BIGINT"),
+                ("d_m", "INTEGER"),
+            ],
+        )
+    finally:
+        conn.execute("SET pivot_filter_threshold=20")
