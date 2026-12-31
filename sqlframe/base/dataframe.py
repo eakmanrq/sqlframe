@@ -1001,6 +1001,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         from sqlframe.base.session import _BaseSession
 
         sql = expression.sql(dialect=_BaseSession().input_dialect)
+        truncates = [cast.args.get("truncates") for cast in expression.find_all(exp.Cast)]
+        if any(value is not None for value in truncates):
+            sql = f"{sql}\0{truncates!r}"
         bracket_offsets = tuple(
             bracket.args.get("offset") or 0 for bracket in expression.find_all(exp.Bracket)
         )

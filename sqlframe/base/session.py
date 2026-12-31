@@ -51,6 +51,7 @@ from sqlframe.base.transforms import (
     rename_lambda_parameters,
     show_columns_of_outer_tables,
     sqlglot_version,
+    truncates_casts,
     unnest_subqueries_without_pivots,
     use_spark_nulls_in_pivots,
     wrap_table_aliases,
@@ -512,6 +513,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         sqlQuery: t.Union[str, exp.Expr],
         dialect: DialectType = None,
         qualify: bool = True,
+        truncates: t.Optional[bool] = None,
     ) -> DF:
         dialect = Dialect.get_or_raise(dialect or self.input_dialect)
         expression = parse_preserving_bracket_offsets(sqlQuery, dialect)
@@ -591,6 +593,12 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             )
             for cte in expression.find_all(exp.CTE):
                 cte.set("own_name", own_names.get(cte.alias))
+        if truncates is None:
+            truncates = truncates_casts(dialect)
+        if self._is_duckdb and truncates != truncates_casts(self.input_dialect):
+            for cast in expression.find_all(exp.Cast):
+                # SQLGlot ignores False when it compares expressions, but not 0
+                cast.set("truncates", truncates or 0)
         if self._is_duckdb:
             views = {
                 table.name: self.temp_views[table.name].expression.named_selects
@@ -599,7 +607,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             }
             if isinstance(dialect, sqlglot.dialects.Hive):
                 name_pivots(expression, views, self.catalog.get_columns, qualify)
-                mark_spark_pivots(expression)
+                mark_spark_pivots(expression, truncate_int_casts=bool(truncates))
             if not isinstance(dialect, sqlglot.dialects.DuckDB):
                 rename_lambda_parameters(expression, itertools.chain(*views.values()))
             mark_stars_next_to_pivots(expression)

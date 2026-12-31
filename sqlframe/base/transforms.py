@@ -43,6 +43,11 @@ def parse_preserving_bracket_offsets(
     return query.copy() if copy_expr else query
 
 
+def truncates_casts(dialect: Dialect) -> bool:
+    """Whether a cast to a whole number cuts off the fraction in SQL of this dialect, as in Spark."""
+    return isinstance(dialect, sqlglot.dialects.Hive)
+
+
 def sqlglot_version() -> t.Tuple[int, ...]:
     return tuple(map(int, sqlglot.__version__.split(".")[:2]))  # type: ignore
 

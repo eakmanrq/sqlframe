@@ -32,6 +32,7 @@ class TrinoSession(StandaloneSession):
         sqlQuery: t.Union[str, exp.Expr],
         dialect: DialectType = None,
         qualify: bool = True,
+        truncates: t.Optional[bool] = None,
     ):
         if qualify and self._has_connection:
             expression = (
@@ -49,7 +50,7 @@ class TrinoSession(StandaloneSession):
                             source_table = source.copy()
                             source_table.set("alias", None)
                             self.catalog.add_table(source_table)
-        return super()._sql(sqlQuery, dialect=dialect, qualify=qualify)
+        return super()._sql(sqlQuery, dialect=dialect, qualify=qualify, truncates=truncates)
 
     def _collect(self, *args, **kwargs):
         if not self._has_connection:
