@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import re
 import typing as t
+import uuid
 from functools import cached_property
 
-from sqlglot import exp, parse_one
+from sqlglot import Dialect, exp, parse_one
 from sqlglot.dialects import DuckDB, Spark
+from sqlglot.time import format_time
 
 from sqlframe.base.session import _BaseSession
 from sqlframe.base.util import soundex
@@ -25,8 +27,6 @@ else:
 
 
 class _DuckDBV2(DuckDB):
-    INVERSE_TIME_MAPPING = DuckDB.INVERSE_TIME_MAPPING
-
     class Generator(DuckDB.Generator):
         def lambda_sql(self, expression: exp.Lambda, *args, **kwargs) -> str:
             expression = expression.copy()
@@ -36,6 +36,10 @@ class _DuckDBV2(DuckDB):
 
 _SPARK_TIMEZONE_KEY = "spark.sql.session.timeZone"
 _SPARK_MILLISECONDS = re.compile(r"(%-?S)?(S+)")
+
+
+def _needs_millisecond_mapping(dialect: Dialect) -> bool:
+    return isinstance(dialect, Spark) and "SSS" not in dialect.TIME_MAPPING
 
 
 def _millisecond_format(fmt: str, needs_mapping: bool) -> str:
@@ -57,16 +61,31 @@ def _normalize_milliseconds(
     node: exp.Expr, needs_mapping: bool, duckdb_version: t.Tuple[int, ...]
 ) -> exp.Expr:
     if node.arg_key == "format" and isinstance(node, exp.Literal) and node.is_string:
-        fmt = _millisecond_format(node.this, needs_mapping)
-        if isinstance(node.parent, exp.StrToTime) and "%f_three" in fmt:
+        if node.args.get("sqlframe_native_time"):
+            return node
+        mapping, parsing = node.args.get(
+            "sqlframe_time_format", (needs_mapping, isinstance(node.parent, exp.StrToTime))
+        )
+        fmt = _millisecond_format(node.this, mapping)
+        if parsing and "%f_three" in fmt:
             _check_millisecond_parsing(duckdb_version)
+        if duckdb_version >= (2, 0):
+            fmt = fmt.replace("%f_three", DuckDB.INVERSE_TIME_MAPPING["%f_three"])
         node.set("this", fmt)
     return node
 
 
 def _truncate_str_to_unix(sql: exp.Expr) -> exp.Expr:
     for node in reversed(list(sql.find_all(exp.StrToUnix))):
-        truncated = exp.cast(exp.Trunc(this=node.copy()), "BIGINT")
+        if node.args.get("sqlframe_native_time"):
+            continue
+        # DuckDB uses 1900 for missing years and reads 69 as 1969 where Spark
+        # uses 2069. Floor to preserve the clock unless the format is the
+        # default or specifies a four-digit year.
+        fmt = node.args.get("format")
+        has_year = fmt is None or (fmt.is_string and "%Y" in fmt.this)
+        rounding = exp.Trunc if has_year else exp.Floor
+        truncated = exp.cast(rounding(this=node.copy()), "BIGINT")
         if node is sql:
             return truncated
         node.replace(truncated)
@@ -158,17 +177,74 @@ class DuckDBSession(
     def _execute(self, sql: str) -> None:
         self._last_result = self._cur.execute(sql)
 
-    @property
-    def _needs_millisecond_mapping(self) -> bool:
-        return (
-            isinstance(self.input_dialect, Spark) and "SSS" not in self.input_dialect.TIME_MAPPING
+    def _uses_spark_time(self, source: t.Optional[Dialect] = None) -> bool:
+        supported = (Spark, DuckDB)
+        return isinstance(self.input_dialect, supported) and (
+            source is None or isinstance(source, supported)
         )
+
+    def _convert_query(
+        self, expression: exp.Expr, dialect: Dialect, *, translate: bool
+    ) -> exp.Expr:
+        if not self._uses_spark_time(dialect):
+            result = super()._convert_query(expression, dialect, translate=translate)
+            # Translation can introduce time functions. Keep their source policy
+            # on the resulting nodes, including when reused in a temp view.
+            if self._uses_spark_time():
+                for node in result.walk():
+                    if isinstance(node, exp.StrToUnix) or (
+                        node.arg_key == "format" and isinstance(node, exp.Literal)
+                    ):
+                        node.set("sqlframe_native_time", True)
+            return result
+
+        to_duckdb = isinstance(self.input_dialect, DuckDB)
+        if isinstance(dialect, DuckDB) == to_duckdb:
+            return super()._convert_query(expression, dialect, translate=translate)
+
+        # Inspect the format before masking it and before DuckDB lowers StrToUnix
+        # to EPOCH. Other dialects still need the original projection names.
+        if translate and to_duckdb:
+            expression = _truncate_str_to_unix(expression)
+
+        # Spark SSS and literal DuckDB SSS become indistinguishable after translation.
+        # Preserve each format independently. StrToUnix can also become EPOCH(STRPTIME(...)).
+        formats = {}
+        mapping = _needs_millisecond_mapping(dialect)
+        for literal in expression.find_all(exp.Literal):
+            if (
+                literal.arg_key == "format"
+                and literal.is_string
+                and ("SSS" in literal.this or "%f_three" in literal.this)
+            ):
+                literal.set(
+                    "sqlframe_time_format", (mapping, isinstance(literal.parent, exp.StrToTime))
+                )
+                if translate:
+                    key = str(uuid.uuid4().int)
+                    formats[key] = literal
+                    literal.replace(exp.Literal.string(key))
+        result = super()._convert_query(expression, dialect, translate=translate)
+        if formats:
+            for literal in result.find_all(exp.Literal):
+                if literal.is_string and literal.this in formats:
+                    original = formats[literal.this].copy()
+                    # TRY_STRPTIME is parsed as an anonymous call with positional arguments.
+                    if literal.arg_key != "format":
+                        fmt = _millisecond_format(original.this, mapping)
+                        original.set("this", format_time(fmt, DuckDB.INVERSE_TIME_MAPPING))
+                    literal.replace(original)
+        return result
 
     def format_strftime(self, value: t.Optional[t.Union[Column, str]] = None) -> exp.Expression:
         time_format = super().format_strftime(value)
-        if not isinstance(time_format, exp.Literal) or not time_format.is_string:
+        if (
+            not self._uses_spark_time()
+            or not isinstance(time_format, exp.Literal)
+            or not time_format.is_string
+        ):
             return time_format
-        fmt = _millisecond_format(time_format.this, self._needs_millisecond_mapping)
+        fmt = _millisecond_format(time_format.this, _needs_millisecond_mapping(self.input_dialect))
         if "%f_three" in fmt:
             import duckdb
 
@@ -185,10 +261,16 @@ class DuckDBSession(
         duckdb_v2 = duckdb_version >= (2, 0)
         dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
         kwargs.setdefault("dialect", dialect)
-        if isinstance(kwargs["dialect"], DuckDB) and isinstance(sql, exp.Expr):
+        if (
+            self._uses_spark_time()
+            and isinstance(kwargs["dialect"], DuckDB)
+            and isinstance(sql, exp.Expr)
+        ):
             # Older SQLGlot leaves SSS in format literals, including those parsed from SQL.
             sql = sql.transform(
-                _normalize_milliseconds, self._needs_millisecond_mapping, duckdb_version
+                _normalize_milliseconds,
+                _needs_millisecond_mapping(self.input_dialect),
+                duckdb_version,
             )
             sql = _truncate_str_to_unix(sql)
         generated_sql = super()._to_sql(sql, **kwargs)

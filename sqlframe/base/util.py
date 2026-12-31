@@ -322,6 +322,8 @@ def sqlglot_to_spark(sqlglot_dtype: exp.DataType) -> types.DataType:
         exp.DataType.Type.BOOLEAN: types.BooleanType,
         exp.DataType.Type.INT: types.IntegerType,
         exp.DataType.Type.BIGINT: types.LongType,
+        # DuckDB returns HUGEINT for SUM(BIGINT), which returns BIGINT in Spark.
+        exp.DataType.Type.INT128: types.LongType,
         exp.DataType.Type.SMALLINT: types.ShortType,
         exp.DataType.Type.TINYINT: types.ByteType,
         exp.DataType.Type.FLOAT: types.FloatType,

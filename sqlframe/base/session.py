@@ -484,6 +484,15 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             sqlQuery = bind_parameters(sqlQuery, args, dialect)
         return self._sql(sqlQuery, dialect=dialect, qualify=qualify)
 
+    def _convert_query(
+        self, expression: exp.Expr, dialect: Dialect, *, translate: bool
+    ) -> exp.Expr:
+        if not translate:
+            return expression
+        return sqlglot.parse_one(
+            expression.sql(dialect=self.input_dialect), read=self.input_dialect
+        )
+
     def _sql(
         self,
         sqlQuery: t.Union[str, exp.Expr],
@@ -500,7 +509,8 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         preserve_bracket_offsets = (
             dialect.INDEX_OFFSET != 0 and expression.find(exp.Bracket) is not None
         )
-        if isinstance(sqlQuery, str) and not preserve_nested_ctes and not preserve_bracket_offsets:
+        translate = not (preserve_nested_ctes or preserve_bracket_offsets)
+        if isinstance(sqlQuery, str) and translate:
             expression = sqlglot.parse_one(
                 normalize_string(sqlQuery, from_dialect=dialect, is_query=True), read=dialect
             )
@@ -531,22 +541,15 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             )
         if preserve_nested_ctes:
             # The SQLGlot generator hoists nested CTEs, which changes their scope.
-            expression = normalize_identifiers(expression.copy(), dialect=self.input_dialect)
+            expression = expression.copy()
         elif preserve_bracket_offsets:
             # Retain bracket indices and source offsets until DataFrame SQL generation, where
             # qualification and temp-view expansion have resolved container types.
             expression = normalize_identifiers(expression.copy(), dialect=dialect)
-            expression = normalize_identifiers(expression, dialect=self.input_dialect)
         else:
-            expression = sqlglot.parse_one(
-                normalize_string(
-                    expression.sql(dialect=dialect),
-                    from_dialect=dialect,
-                    to_dialect=self.input_dialect,
-                    is_query=True,
-                ),
-                dialect=self.input_dialect,
-            )
+            expression = sqlglot.parse_one(expression.sql(dialect=dialect), read=dialect)
+        expression = normalize_identifiers(expression, dialect=self.input_dialect)
+        expression = self._convert_query(expression, dialect, translate=translate)
         if qualify:
             expression = qualify_func(
                 expression,
@@ -733,7 +736,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             quote_identifiers_func(expression, dialect=dialect)
         else:
             rules = [rule for rule in rules if rule is not quote_identifiers_func]
-        return optimize(
+        optimized = optimize(
             expression,
             dialect=dialect,
             schema=self.catalog._schema,
@@ -741,6 +744,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             quote_identifiers=quote_identifiers,
             rules=rules,
         )
+        # SQLGlot 30.41.0 can nest identifiers when _rename_inner_sources renames a conflicting alias.
+        for identifier in list(optimized.find_all(exp.Identifier)):
+            if isinstance(identifier.this, exp.Identifier):
+                identifier.replace(identifier.this)
+        return optimized
 
     def _execute(self, sql: str) -> None:
         self._cur.execute(sql)
