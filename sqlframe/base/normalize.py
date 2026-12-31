@@ -80,7 +80,8 @@ def replace_alias_name_with_cte_name(
                     if normalized_id not in current_tables:
                         # Check if this table ID matches any CTE name directly (cross-context CTE reference)
                         cte_exists = any(
-                            cte.alias_or_name == normalized_id for cte in expression_context.ctes
+                            normalized_id in (cte.alias_or_name, cte.args.get("own_name"))
+                            for cte in expression_context.ctes
                         )
 
                         if cte_exists:
@@ -171,7 +172,10 @@ def replace_branch_and_sequence_ids_with_cte_name(
         current_tables = get_cte_names_from_from_clause(expression_context)
         if normalized_id not in current_tables:
             # Check if this table ID matches any CTE name directly (cross-context CTE reference)
-            cte_exists = any(cte.alias_or_name == normalized_id for cte in expression_context.ctes)
+            cte_exists = any(
+                normalized_id in (cte.alias_or_name, cte.args.get("own_name"))
+                for cte in expression_context.ctes
+            )
 
             if cte_exists:
                 # This is a reference to a CTE that exists but is not in the current FROM clause
