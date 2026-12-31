@@ -197,6 +197,138 @@ def test_cube_sequence(get_engine_session_and_spark, get_func, sequence):
     )
 
 
+def test_pivot(get_engine_session_and_spark, get_func, alias, aliased):
+    session = get_engine_session_and_spark()
+    if isinstance(session, PostgresSession):
+        pytest.skip("Postgres doesn't support pivot")
+    length, sum = (get_func(name, session) for name in ("length", "sum"))
+
+    result = get_df(session).groupBy(aliased(length("s"))).pivot("s", ["abc", "xy"]).agg(sum("id"))
+
+    assert_rows(result, [(1, None, None), (2, None, 2), (3, 1, None)])
+    if alias:
+        assert result.columns == [alias, "abc", "xy"]
+
+
+@pytest.mark.parametrize("name", ["__group_0__", "__GROUP_0__"])
+def test_pivot_internal_name(get_engine_session_and_spark, get_func, aliased, name):
+    session = get_engine_session_and_spark()
+    if isinstance(session, PostgresSession):
+        pytest.skip("Postgres doesn't support pivot")
+    col, sum, upper = (get_func(name, session) for name in ("col", "sum", "upper"))
+    # The pivot uses such a name for a key, which must not replace a real column
+    df = session.createDataFrame(
+        [("x", "a", 10, 1), ("x", "b", 20, 1), ("yy", "a", 30, 2)],
+        f"k string, p string, n int, {name} int",
+    )
+    plain, computed = col("k").alias("k"), aliased(upper("k"))
+
+    assert_rows(
+        df.groupBy(plain, name).pivot("p", ["a", "b"]).agg(sum("n")),
+        [("x", 1, 10, 20), ("yy", 2, 30, None)],
+    )
+    assert_rows(
+        df.groupBy(computed, name).pivot("p", ["a", "b"]).agg(sum("n")),
+        [("X", 1, 10, 20), ("YY", 2, 30, None)],
+    )
+    assert_rows(
+        df.groupBy(plain).pivot(name, [1, 2]).agg(sum("n")), [("x", 30, None), ("yy", None, 30)]
+    )
+    assert_rows(
+        df.groupBy(computed).pivot("p", ["a", "b"]).agg(sum(name)), [("X", 1, 1), ("YY", 2, None)]
+    )
+
+
+@pytest.mark.parametrize("name", ["k", "m", "p", "n", "a"])
+def test_pivot_alias_of_another_column(get_engine_session_and_spark, get_func, name):
+    session = get_engine_session_and_spark()
+    if isinstance(session, PostgresSession):
+        pytest.skip("Postgres doesn't support pivot")
+    sum, upper = (get_func(name, session) for name in ("sum", "upper"))
+    df = session.createDataFrame(
+        [("x", 1, "a", 10), ("x", 1, "b", 20), ("yy", 2, "a", 30)],
+        "k string, m int, p string, n int",
+    )
+
+    result = df.groupBy(upper("k").alias(name), "m").pivot("p", ["a", "b"]).agg(sum("n"))
+
+    assert_rows(result, [("X", 1, 10, 20), ("YY", 2, 30, None)])
+    assert result.columns == [name, "m", "a", "b"]
+
+
+def test_unpivot(get_engine_session_and_spark, get_func, alias, aliased):
+    session = get_engine_session_and_spark()
+    length = get_func("length", session)
+    df = get_df(session).where("id < 3")
+
+    result = df.unpivot(aliased(length("s")), ["n"], "name", "value")
+
+    assert_rows(result, [(2, "n", -7), (3, "n", 5)])
+    if alias:
+        assert result.columns == [alias, "name", "value"]
+
+
+@pytest.mark.parametrize("name", ["n", "v", "id", "name", "value"])
+def test_unpivot_alias_of_another_column(get_engine_session_and_spark, get_func, name):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    df = session.createDataFrame([(1, 2, -5), (2, 1, 6)], "id int, n int, v int")
+    computed, plain = abs("v").alias(name), col("v").alias(name)
+
+    result = df.unpivot(computed, ["n", "v"], "name", "value")
+
+    assert_rows(result, [(5, "n", 2), (5, "v", -5), (6, "n", 1), (6, "v", 6)])
+    assert result.columns == [name, "name", "value"]
+    assert_rows(df.unpivot(plain, ["n"], "name", "value"), [(-5, "n", 2), (6, "n", 1)])
+    assert_rows(
+        df.unpivot([plain, computed, "id"], ["n"], "name", "value"),
+        [(-5, 5, 1, "n", 2), (6, 6, 2, "n", 1)],
+    )
+    if name not in ("name", "value"):
+        assert_rows(
+            df.unpivot(computed, ["n", "v"], "name", "value").where("value = 2"), [(5, "n", 2)]
+        )
+
+
+def test_unpivot_dataframe_columns(get_engine_session_and_spark, get_func, aliased):
+    session = get_engine_session_and_spark()
+    abs, col = (get_func(name, session) for name in ("abs", "col"))
+    source = session.createDataFrame([(1, 2, -5), (2, 1, 6)], "id int, n int, v int")
+    other = session.createDataFrame([(1, 8), (2, 9)], "id int, w int")
+    df = source.select("id", "n", (col("v") + 1).alias("v"))
+    joined = source.join(other, "id")
+
+    assert_rows(
+        source.unpivot(source.id, [source.n, "v"], "name", "value"),
+        [(1, "n", 2), (1, "v", -5), (2, "n", 1), (2, "v", 6)],
+    )
+    assert_rows(
+        source.unpivot(aliased(abs(source.v)), [source.n], "name", "value"),
+        [(5, "n", 2), (6, "n", 1)],
+    )
+    assert_rows(
+        df.unpivot(aliased(abs(df.v)), [df.v, "n"], "name", "value"),
+        [(4, "n", 2), (4, "v", -4), (7, "n", 1), (7, "v", 7)],
+    )
+    assert_rows(
+        joined.unpivot(aliased(abs("v")), ["n", "w"], "name", "value"),
+        [(5, "n", 2), (5, "w", 8), (6, "n", 1), (6, "w", 9)],
+    )
+
+
+@pytest.mark.parametrize("sequence", [list, tuple])
+def test_unpivot_nested_sequence(get_engine_session_and_spark, get_func, aliased, sequence):
+    session = get_engine_session_and_spark()
+    abs = get_func("abs", session)
+    df = session.createDataFrame([(1, 2, -5), (2, 1, 6)], "id int, n int, v int")
+
+    names = df.unpivot([sequence(["n", "id"])], [sequence(["n", "v"])], "name", "value")
+    functions = df.unpivot([sequence([aliased(abs("v")), "id"])], ["n"], "name", "value")
+
+    assert_rows(names, [(1, 2, "n", 1), (1, 2, "v", 6), (2, 1, "n", 2), (2, 1, "v", -5)])
+    assert_rows(functions, [(5, 1, "n", 2), (6, 2, "n", 1)])
+
+
 def test_drop(get_engine_session_and_spark, get_func, aliased):
     session = get_engine_session_and_spark()
     abs, col = (get_func(name, session) for name in ("abs", "col"))

@@ -21,7 +21,7 @@ from prettytable import PrettyTable
 from sqlglot import Dialect, maybe_parse
 from sqlglot import expressions as exp
 from sqlglot import lineage as sqlglot_lineage
-from sqlglot.helper import ensure_list, flatten, seq_get
+from sqlglot.helper import ensure_list, find_new_name, flatten, seq_get
 from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
@@ -35,6 +35,7 @@ from sqlframe.base.transforms import (
 from sqlframe.base.util import (
     build_drop,
     get_func_from_session,
+    get_names,
     get_tables_from_expression_with_join,
     normalize_string,
     partition_to,
@@ -591,6 +592,21 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 if any(sid in from_sequence_ids for sid in seq_ids) and sequence_id not in seq_ids:
                     seq_ids.append(sequence_id)
         return df.copy(expression=new_expression, sequence_id=sequence_id)
+
+    def _with_aliases(self, aliases: t.Mapping[str, exp.Identifier]) -> Self:
+        """
+        Rename columns of the CTE that this DataFrame reads.
+
+        An alias can be the name of another column, so every column is qualified with the name of the CTE.
+        """
+        expression = _copy_sharing_ctes(self.expression)
+        selects: t.List[exp.Expr] = []
+        for column in expression.selects:
+            alias = aliases.get(column.name.lower())
+            column.set("table", exp.to_identifier(self.latest_cte_name))
+            selects.append(exp.alias_(column, alias, copy=False) if alias else column)
+        expression.set("expressions", selects)
+        return self.copy(expression=expression)
 
     def _resolve_pending_hints(self) -> Self:
         df = self.copy()
@@ -2276,30 +2292,41 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         DataFrame.melt
         """
         from sqlframe.base import functions as F
+        from sqlframe.base.column import Column
 
-        id_columns = self._ensure_and_normalize_cols(ids)
-        if not values:
-            outer_selects = self._get_outer_select_columns(self.expression)
-            values = [
-                column
-                for column in outer_selects
-                if column.alias_or_name not in {x.alias_or_name for x in id_columns}
-            ]
-        value_columns = self._ensure_and_normalize_cols(values)
+        id_columns = self._ensure_list_of_columns(list(flatten([ids])))
+        taken_names = get_names([*self.expression.selects, *[x.expression for x in id_columns]])
+        taken_names |= {variableColumnName.lower(), valueColumnName.lower()}
+        aliases = {}
+        for i, column in enumerate(id_columns):
+            if column.is_alias:
+                # An alias may be the name of another column, so it's only set after the unpivot
+                name = find_new_name(taken_names, f"__id_{i}__")
+                aliases[name] = column.expression.args["alias"]
+                id_columns[i] = Column(exp.alias_(column.column_expression, name))
 
+        # The ids and values are read from this CTE, so it's the one that they have to refer to
         df = self._convert_leaf_to_cte()
+        id_columns = df._ensure_and_normalize_cols(id_columns)
+        if not values:
+            id_names = {aliases.get(x.alias_or_name.lower(), x).alias_or_name for x in id_columns}
+            outer_selects = self._get_outer_select_columns(self.expression)
+            values = [column for column in outer_selects if column.alias_or_name not in id_names]
+        value_columns = df._ensure_and_normalize_cols(list(flatten([values])))
+
         selects = []
         for value in value_columns:
             selects.append(
                 exp.select(
-                    *[x.column_expression for x in id_columns],
+                    *[x.expression for x in id_columns],
                     F.lit(value.alias_or_name).alias(variableColumnName).expression,
                     value.alias(valueColumnName).expression,
                 ).from_(df.expression.ctes[-1].alias_or_name)
             )
         unioned_expression = functools.reduce(lambda x, y: x.union(y, distinct=False), selects)
         final_expression = self._add_ctes_to_expression(unioned_expression, df.expression.ctes)
-        return self.copy(expression=final_expression)._convert_leaf_to_cte()
+        df = self.copy(expression=final_expression)._convert_leaf_to_cte()
+        return df._with_aliases(aliases) if aliases else df
 
     def collect(self) -> t.List[Row]:
         return self._collect()
