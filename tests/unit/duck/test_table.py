@@ -164,11 +164,11 @@ MIXED = {
     ),
     "concat in concat": (
         lambda t: F.concat(F.concat(t["aa"][1], t["b"]), t["b"])[0] == 30,
-        lambda t: F.trim(F.upper(F.lower(t["ms"][1]))) == "ONE",
+        lambda t: F.upper(F.lower(F.coalesce(t["ms"][1], F.lit("")))) == "ONE",
     ),
     "three lookups": (
         lambda t: F.concat(F.array(t["aa"][1][0]), t["b"])[0] == 30,
-        lambda t: F.trim(F.upper(F.lower(t["ms"][1]))) == "ONE",
+        lambda t: F.upper(F.lower(F.coalesce(t["ms"][1], F.lit("")))) == "ONE",
     ),
     "map in concat": (
         lambda t: F.concat(F.array(t["ms"][1]), F.array(F.lit("x")))[0] == "one",
@@ -897,9 +897,7 @@ SAFE = {
     "remainder of whole numbers": lambda t: t["a"][0] % t["id"] < 5,
     "cast of a size in SQL": lambda t: F.expr("CAST(size(a) AS INT) = 3"),
     "structs": lambda t: F.struct(t["a"][0].alias("v")) == F.struct(t["i"].alias("v")),
-    "date_trunc": lambda t: F.date_trunc("year", F.current_date()) < F.current_timestamp(),
-    "day": lambda t: F.day(F.lit("2024-01-05 10:00:00").cast("timestamp")) == 5,
-    "unix_timestamp": lambda t: F.unix_timestamp(F.lit("5.1.2024"), "d.M.yyyy") > t["i"],
+    "day": lambda t: F.day(F.lit("2024-01-05").cast("date")) == 5,
 }
 
 
@@ -2025,6 +2023,32 @@ UNVERIFIED_DUCK_CONDITIONS = {
     "custom UDF cast": (lambda t: F.expr("CAST(same(m) AS map<int,int>)[1] = 1"), "same"),
     "nested unverified": (lambda t: F.abs(F.ln(t["k"])).isNotNull(), "ln"),
     "SQL text ln": (lambda t: F.expr("ln(k) + 1 IS NOT NULL"), "ln"),
+    "signum(NaN)": (lambda t: F.signum(t["v"]) == 0, "sign"),
+    "overlay": (lambda t: F.overlay(t["s"], F.lit("XY"), F.lit(2), F.lit(-1)) == "aXY", "overlay"),
+    "format_string": (lambda t: F.format_string("%s!", t["s"]) == "ab!", "format_string"),
+    "locate(pos=0)": (lambda t: F.locate("a", t["s"], 0) == 1, "str_position"),
+    "date_format(SSS)": (lambda t: F.date_format(t["dt"], "SSS") == "000", "time_to_str"),
+    "to_date(fmt)": (lambda t: F.to_date(t["s"], "dd-MM-yyyy").isNotNull(), "ts_or_ds_to_date"),
+    "to_timestamp(fmt)": (
+        lambda t: F.to_timestamp(t["s"], "yyyy-MM-dd").isNotNull(),
+        "str_to_time",
+    ),
+    "unix_timestamp": (
+        lambda t: F.unix_timestamp(F.lit("5.1.2024"), "d.M.yyyy") > t["id"],
+        "str_to_unix",
+    ),
+    "date_trunc": (lambda t: F.date_trunc("week", t["dt"]) == t["dt"], "timestamp_trunc"),
+    "get_json_object": (lambda t: F.get_json_object(t["s"], "$.a").isNull(), "json_extract"),
+    "trim(nbsp)": (lambda t: F.trim(t["s"]) == "ab", "trim"),
+    "upper(eszett)": (lambda t: F.upper(t["s"]) == "SS", "upper"),
+    "upper(non-ascii)": (lambda t: F.upper(t["s"]) == "É", "upper"),
+    "lower(turkish-I)": (lambda t: F.lower(t["s"]) == "i", "lower"),
+    "extract(second)": (
+        lambda t: F.expr("EXTRACT(SECOND FROM CAST('2024-01-05 14:05:09.5' AS TIMESTAMP)) = 9"),
+        "extract(second)",
+    ),
+    "year(string)": (lambda t: F.expr("year(s) = 2024"), "is a date there"),
+    "date_add(string)": (lambda t: F.expr("date_add(s, 1) > dt"), "ts_or_ds_add"),
 }
 
 
@@ -2069,9 +2093,11 @@ def test_verified_controls_and_unaffected_writes_still_run(session):
         (lambda t: F.floor(t["v"]) == 2, [1]),
         (lambda t: F.round(t["v"]) == 3, [1, 2]),
         (lambda t: F.round(t["dec"], 1) == 5.8, [1]),
-        (lambda t: F.upper(F.trim(t["s"])) == "AB", [1]),
+        (lambda t: F.upper(t["s"]) == "AB", [1]),
+        (lambda t: F.instr(t["s"], "a") == 1, [1]),
         (lambda t: F.ascii(t["s"]) == ord("a"), [1]),
         (lambda t: F.year(t["dt"]) == 2024, [1, 2]),
+        (lambda t: F.day(t["dt"]) == 7, [1]),
     ]:
         _create_fn_policy_table(session)
         check(session, "fn_t", lambda t, c=cond: changing(t) & c(t), expected)
