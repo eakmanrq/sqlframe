@@ -1510,3 +1510,219 @@ def test_pivot_unaliased_simple_max_survives_qualification(
     assert spark_sql.find(exp.Count) is not None
     assert spark_sql.find(exp.Max) is not None
     assert "TYPEOF" not in spark_sql.sql("spark").upper()
+
+
+@pytest.mark.parametrize(
+    "group_col",
+    [
+        "a__sqlframe_p0",
+        "a__sqlframe_p1",
+        "b__sqlframe_p0",
+        "b__sqlframe_p1",
+        "A__SQLFRAME_P1",
+        "a__sqlframe_p1_1",
+    ],
+)
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    "val_sql, grp_val, expected_filt, expected_nofilt, expected_star",
+    [
+        (
+            "'red'",
+            "51",
+            [(0, 1, "red")],
+            [(0, 1, "red")],
+            [(51, 0, None, 1, "red")],
+        ),
+        (
+            "42",
+            "'outer'",
+            [],
+            [(None, 1, 42)],
+            [("outer", None, None, 1, 42)],
+        ),
+    ],
+)
+def test_pivot_typeof_immune_to_generated_name_collisions(
+    duckdb_output_session,
+    group_col,
+    registered,
+    val_sql,
+    grp_val,
+    expected_filt,
+    expected_nofilt,
+    expected_star,
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(f'CREATE TABLE t AS SELECT {val_sql} AS x, 9 AS y, {grp_val} AS "{group_col}"')
+    if registered:
+        session.catalog.add_table("t", session.catalog.get_columns("t"))
+
+    q_filt = (
+        "SELECT a_n, b_n, b_m FROM t "
+        "PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b)) WHERE a_n = 0"
+    )
+    q_nofilt = (
+        "SELECT a_n, b_n, b_m FROM t PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b))"
+    )
+    q_star = "SELECT * FROM t PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b))"
+    q_key = (
+        f"SELECT `{group_col}`, a_n, b_m FROM t "
+        "PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b))"
+    )
+
+    for query, exp_rows, exp_cols in (
+        (q_filt, expected_filt, ["a_n", "b_n", "b_m"]),
+        (q_nofilt, expected_nofilt, ["a_n", "b_n", "b_m"]),
+        (q_star, expected_star, [group_col, "a_n", "a_m", "b_n", "b_m"]),
+        (
+            q_key,
+            [(expected_star[0][0], expected_nofilt[0][0], expected_nofilt[0][2])],
+            [group_col, "a_n", "b_m"],
+        ),
+    ):
+        df = session.sql(query, qualify=False)
+        rows = [tuple(r) for r in df.collect()]
+        assert rows == exp_rows
+        if rows:
+            assert df.collect()[0].__fields__ == exp_cols
+        sqls = [df.sql(dialect="duckdb", optimize=False)]
+        if registered or SQLGLOT_VERSION < Version("30.24"):
+            sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+        for sql in sqls:
+            res = conn.execute(sql)
+            assert res.fetchall() == exp_rows
+            got_cols = [c[0] for c in res.description]
+            if registered or query == q_key:
+                assert [c.lower() for c in got_cols] == [c.lower() for c in exp_cols]
+            else:
+                assert got_cols == exp_cols
+
+
+def test_pivot_typeof_late_binding_adversarial_derived_names(duckdb_output_session):
+    session = duckdb_output_session
+    conn = session._conn
+    query = (
+        "SELECT a_n, b_n, b_m FROM late_adv "
+        "PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b)) WHERE a_n = 0"
+    )
+    q_star = "SELECT * FROM late_adv PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (7 AS a, 9 AS b))"
+    df = session.sql(query, qualify=False)
+    df_star = session.sql(q_star, qualify=False)
+    rendered = df.sql(dialect="duckdb", optimize=False)
+    rendered_star = df_star.sql(dialect="duckdb", optimize=False)
+
+    # Derive adversarial grouping key names directly from any aliases/columns in the rendered SQL
+    parsed = parse_one(rendered_star, read="duckdb")
+    derived = {
+        ident.name
+        for ident in parsed.find_all(exp.Identifier)
+        if ident.name.lower() not in {"late_adv", "x", "y", "a_n", "a_m", "b_n", "b_m"}
+        and not ident.name.lower().startswith("t")
+    }
+    derived.update({"a__sqlframe_p0", "a__sqlframe_p1", "b__sqlframe_p1", "A__SQLFRAME_P1"})
+
+    for gname in sorted(derived):
+        conn.execute(
+            f"CREATE OR REPLACE TABLE late_adv AS SELECT 'red' AS x, 9 AS y, 51 AS \"{gname}\""
+        )
+        res = conn.execute(rendered)
+        assert res.fetchall() == [(0, 1, "red")], f"failed for derived key {gname}: {rendered}"
+        assert [c[0] for c in res.description] == ["a_n", "b_n", "b_m"]
+        res_star = conn.execute(rendered_star)
+        assert res_star.fetchall() == [(51, 0, None, 1, "red")]
+        assert [c[0] for c in res_star.description] == [gname, "a_n", "a_m", "b_n", "b_m"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "extra_agg, extra_suffix, explicit_col, expected_star_num, expected_star_str",
+    [
+        (
+            "MAX(1)",
+            "max(1)",
+            "`b_max(1)`",
+            [(None, None, None, 1, 42, 1)],
+            [(0, None, None, 1, "red", 1)],
+        ),
+        (
+            "MAX(1) AS k",
+            "k",
+            "b_k",
+            [(None, None, None, 1, 42, 1)],
+            [(0, None, None, 1, "red", 1)],
+        ),
+        (
+            "MAX(CAST(x AS DOUBLE))",
+            "max(cast(x as double))",
+            "`b_max(CAST(x AS DOUBLE))`",
+            [(None, None, None, 1, 42, 42.0)],
+            None,
+        ),
+        (
+            "MAX(CAST(x AS DOUBLE)) AS k",
+            "k",
+            "b_k",
+            [(None, None, None, 1, 42, 42.0)],
+            None,
+        ),
+    ],
+)
+def test_pivot_known_unaliased_sibling_does_not_reject(
+    duckdb_output_session,
+    qualify,
+    extra_agg,
+    extra_suffix,
+    explicit_col,
+    expected_star_num,
+    expected_star_str,
+):
+    if qualify and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+    session = duckdb_output_session
+    conn = session._conn
+
+    cases = [("SELECT 42 AS x, 9 AS y", [(1, 42)], expected_star_num)]
+    if expected_star_str is not None:
+        cases.append(("SELECT 'red' AS x, 9 AS y", [(1, "red")], expected_star_str))
+
+    for setup_sql, exp_proj, exp_star in cases:
+        conn.execute(f"CREATE OR REPLACE TABLE t AS {setup_sql}")
+        q_proj = (
+            "SELECT b_n, b_m FROM t "
+            f"PIVOT (COUNT(x) AS n, MAX(x) AS m, {extra_agg} FOR y IN (7 AS a, 9 AS b))"
+        )
+        q_proj_extra = (
+            f"SELECT b_n, b_m, {explicit_col} FROM t "
+            f"PIVOT (COUNT(x) AS n, MAX(x) AS m, {extra_agg} FOR y IN (7 AS a, 9 AS b))"
+        )
+        q_star = (
+            "SELECT * FROM t "
+            f"PIVOT (COUNT(x) AS n, MAX(x) AS m, {extra_agg} FOR y IN (7 AS a, 9 AS b))"
+        )
+        expected_star_cols = ["a_n", "a_m", f"a_{extra_suffix}", "b_n", "b_m", f"b_{extra_suffix}"]
+
+        for query, expected, exp_cols in (
+            (q_proj, exp_proj, ["b_n", "b_m"]),
+            (
+                q_proj_extra,
+                [(exp_proj[0][0], exp_proj[0][1], exp_star[0][5])],
+                ["b_n", "b_m", f"b_{extra_suffix}"],
+            ),
+            (q_star, exp_star, expected_star_cols),
+        ):
+            df = session.sql(query, qualify=qualify)
+            rows = [tuple(r) for r in df.collect()]
+            assert rows == expected
+            assert df.collect()[0].__fields__ == exp_cols
+            sqls = [df.sql(dialect="duckdb", optimize=False)]
+            if SQLGLOT_VERSION < Version("30.24") and not (qualify and query != q_star):
+                sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+            for sql in sqls:
+                res = conn.execute(sql)
+                assert res.fetchall() == expected
+                assert [c[0] for c in res.description] == exp_cols
+            spark_sql = df.sql(dialect="spark", optimize=False)
+            assert "TYPEOF" not in spark_sql.upper()
+            assert "PIVOT" in spark_sql.upper()
