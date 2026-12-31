@@ -1957,3 +1957,150 @@ def test_pivot_integer_cast_legacy_duckdb_first_stddev_median_filters(
     )
     assert [tuple(r) for r in df_med.collect()] == [(3,)]
     assert conn.execute(df_med.sql(dialect="duckdb", optimize=False)).fetchall() == [(3,)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    "rows_sql, bucket_sql, expected_row",
+    [
+        (
+            "(3.9::DOUBLE, CAST(0.333333 AS DECIMAL(17, 16))), "
+            "(7.9::DOUBLE, CAST(0.3333333333333333 AS DECIMAL(17, 16))), "
+            "(11.9::DOUBLE, CAST(NULL AS DECIMAL(17, 16)))",
+            "1.0 / 3.0",
+            [(3,)],
+        ),
+        ("(3.9::DOUBLE, 0.5), (7.9::DOUBLE, 0.4)", "1.0 / 2.0", [(3,)]),
+        (
+            "(3.9::DOUBLE, CAST(0.5 AS DOUBLE)), (7.9::DOUBLE, CAST(0.4 AS DOUBLE))",
+            "1.0 / 2.0",
+            [(3,)],
+        ),
+        (
+            "(-3.9::DOUBLE, CAST(-0.25 AS DECIMAL(3, 2))), (7.9::DOUBLE, CAST(0.25 AS DECIMAL(3, 2)))",
+            "-1.0 / 4.0",
+            [(-3,)],
+        ),
+    ],
+)
+def test_pivot_integer_cast_with_decimal_pivot_keys(
+    duckdb_session: DuckDBSession, qualify, registered, rows_sql, bucket_sql, expected_row
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(f"CREATE OR REPLACE TABLE t_cdec AS SELECT * FROM (VALUES {rows_sql}) AS v(x, y)")
+    if registered:
+        duckdb_session.catalog.add_table("t_cdec", duckdb_session.catalog.get_columns("t_cdec"))
+
+    query = f"SELECT * FROM t_cdec PIVOT (CAST(MAX(x) AS INT) FOR y IN ({bucket_sql} AS b))"
+    df = duckdb_session.sql(query, qualify=qualify)
+    assert bucket_sql in df.sql(dialect="spark", optimize=False)
+    assert [tuple(r) for r in df.collect()] == expected_row
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+        sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        assert conn.execute(sql).fetchall() == expected_row
+        assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql}").fetchall()] == [
+            ("b", "INTEGER")
+        ]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+def test_pivot_integer_cast_first_ignore_nulls_and_wide_threshold_strategies(
+    duckdb_session: DuckDBSession, qualify, registered
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cf5 AS SELECT * FROM "
+        "(VALUES (8.9::DOUBLE, 10, 9), (CAST(NULL AS DOUBLE), 1, 9), "
+        "(3.9::DOUBLE, 1, 9), (5.9::DOUBLE, 3, 9)) AS v(x, z, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cf6 AS SELECT * FROM "
+        "(VALUES (8.9::DOUBLE, 9), (2.9::DOUBLE, 9), (3.9::DOUBLE, 9)) AS v(x, y)"
+    )
+    if registered:
+        duckdb_session.catalog.add_table("t_cf5", duckdb_session.catalog.get_columns("t_cf5"))
+        duckdb_session.catalog.add_table("t_cf6", duckdb_session.catalog.get_columns("t_cf6"))
+
+    # Finding 5 lifted cast: FIRST(x) FILTER (WHERE z < 5) IGNORE NULLS truncates 3.9 -> 3
+    q_ign = (
+        "SELECT * FROM t_cf5 PIVOT ("
+        "CAST(FIRST(x) FILTER (WHERE z < 5) IGNORE NULLS AS INT) FOR y IN (9 AS b, 7 AS a))"
+    )
+    df_ign = duckdb_session.sql(q_ign, qualify=qualify)
+    assert "IGNORE NULLS" in df_ign.sql(dialect="spark", optimize=False).upper()
+    assert [tuple(r) for r in df_ign.collect()] == [(3, None)]
+    sql_ign = df_ign.sql(dialect="duckdb", optimize=False)
+    assert conn.execute(sql_ign).fetchall() == [(3, None)]
+    assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_ign}").fetchall()] == [
+        ("b", "INTEGER"),
+        ("a", "INTEGER"),
+    ]
+
+    # Ordinary FIRST (RESPECT NULLS) retains leading matching NULL with INTEGER schema
+    q_res = (
+        "SELECT * FROM t_cf5 PIVOT ("
+        "CAST(FIRST(x) FILTER (WHERE z < 5) AS INT) FOR y IN (9 AS b, 7 AS a))"
+    )
+    df_res = duckdb_session.sql(q_res, qualify=qualify)
+    assert [tuple(r) for r in df_res.collect()] == [(None, None)]
+    sql_res = df_res.sql(dialect="duckdb", optimize=False)
+    assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_res}").fetchall()] == [
+        ("b", "INTEGER"),
+        ("a", "INTEGER"),
+    ]
+
+    # Finding 6 lifted cast across pivot_filter_threshold=1 and widths 20/21
+    try:
+        conn.execute("SET pivot_filter_threshold=1")
+        df_t1 = duckdb_session.sql(
+            "SELECT * FROM t_cf6 PIVOT ("
+            "CAST(FIRST(x) FILTER (WHERE x < 4) AS INT) FOR y IN (9 AS k9, 10 AS k10))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df_t1.collect()] == [(2, None)]
+        sql_t1 = df_t1.sql(dialect="duckdb", optimize=False)
+        assert conn.execute(sql_t1).fetchall() == [(2, None)]
+        assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_t1}").fetchall()] == [
+            ("k9", "INTEGER"),
+            ("k10", "INTEGER"),
+        ]
+    finally:
+        conn.execute("SET pivot_filter_threshold=20")
+
+    for width in (20, 21):
+        in_list = ", ".join(f"{i} AS k{i}" for i in range(9, 9 + width))
+        expected_vals = (2,) + (None,) * (width - 1)
+        expected_nulls = (None,) * width
+        expected_schema = [(f"k{i}", "INTEGER") for i in range(9, 9 + width)]
+
+        df_w = duckdb_session.sql(
+            f"SELECT * FROM t_cf6 PIVOT (CAST(FIRST(x) FILTER (WHERE x < 4) AS INT) FOR y IN ({in_list}))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df_w.collect()] == [expected_vals]
+        sql_w = df_w.sql(dialect="duckdb", optimize=False)
+        assert conn.execute(sql_w).fetchall() == [expected_vals]
+        assert [
+            (d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_w}").fetchall()
+        ] == expected_schema
+
+        df_wn = duckdb_session.sql(
+            f"SELECT * FROM t_cf5 PIVOT (CAST(FIRST(x) FILTER (WHERE z < 5) AS INT) FOR y IN ({in_list}))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df_wn.collect()] == [expected_nulls]
+        sql_wn = df_wn.sql(dialect="duckdb", optimize=False)
+        assert conn.execute(sql_wn).fetchall() == [expected_nulls]
+        assert [
+            (d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_wn}").fetchall()
+        ] == expected_schema
