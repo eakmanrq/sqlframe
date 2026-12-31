@@ -745,6 +745,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         if any(bracket_offsets):
             sql = f"{sql}\0{bracket_offsets!r}"
+        array_contains = tuple(
+            node.meta.get("sqlframe_array_contains", False)
+            for node in expression.find_all(exp.ArrayContains)
+        )
+        if any(array_contains):
+            sql = f"{sql}\0array_contains={array_contains!r}"
         value = sql.encode("utf-8")
         hash = f"t{zlib.crc32(value)}"[:9]
         return self.session._normalize_string(hash)

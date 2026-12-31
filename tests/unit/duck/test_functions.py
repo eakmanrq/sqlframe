@@ -1,5 +1,7 @@
+import datetime
 import math
 
+import duckdb
 import pytest
 from sqlglot import exp
 
@@ -118,3 +120,182 @@ def test_broadcast_is_noop(session):
     # (QUERY_HINTS = False), so DuckDB never receives it.
     assert "BROADCAST" not in df.sql(dialect="duckdb").upper()
     assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
+
+
+def test_array_contains_nulls(session):
+    df = session.createDataFrame(
+        [
+            (1, [1, None], 2),
+            (2, [None, 2], 2),
+            (3, [], None),
+            (4, None, 2),
+            (5, [1], 2),
+            (6, [1, 2], 2),
+        ],
+        ["id", "items", "needle"],
+    )
+    found = F.array_contains("items", F.col("needle"))
+    result = df.orderBy("id").select(found)
+    assert result.columns == ["array_contains__items__"]
+    assert [row[0] for row in result.collect()] == [
+        None,
+        True,
+        None,
+        None,
+        False,
+        True,
+    ]
+    missing = df.filter(~F.array_contains("items", 2))
+    assert sorted(row.id for row in missing.collect()) == [3, 5]
+
+
+def test_array_contains_evaluates_needle_once(session):
+    session._conn.execute("CREATE OR REPLACE SEQUENCE s START 1")
+    df = session.createDataFrame([([1],)], ["items"])
+
+    result = df.select(F.array_contains("items", F.expr("nextval('s')")))
+
+    assert [row[0] for row in result.collect()] == [True]
+    assert session._conn.execute("SELECT currval('s')").fetchall() == [(1,)]
+
+
+def test_array_contains_evaluates_array_once(session):
+    session._conn.execute("CREATE OR REPLACE SEQUENCE s START 1")
+    items = F.array(F.expr("nextval('s')"))
+
+    result = session.range(4).select(F.array_contains(items, 1))
+
+    assert sorted(row[0] for row in result.collect()) == [False, False, False, True]
+    assert session._conn.execute("SELECT currval('s')").fetchall() == [(4,)]
+
+
+def test_array_contains_generates_sql(session):
+    df = session.createDataFrame([([1, None], 2)], ["items", "needle"])
+    result = df.select(F.array_contains("items", F.col("needle")))
+
+    spark_sql = result.sql()
+    assert "ARRAY_CONTAINS(" in spark_sql
+    assert "->" not in spark_sql
+    assert "LIST_EXTRACT" not in spark_sql
+    duckdb_sql = result.sql(dialect=f"duckdb, version={duckdb.__version__}")
+    assert session._conn.execute(duckdb_sql).fetchall() == [(None,)]
+
+
+def test_array_contains_in_lambda_named_like_a_column(session):
+    df = session.createDataFrame([([1, 2], 9)], ["items", "x"])
+
+    result = df.select(F.transform("items", lambda x: F.array_contains("items", x)))
+
+    assert [row[0] for row in result.collect()] == [[True, True]]
+
+
+@pytest.mark.skipif(
+    duckdb.__version__.startswith(("1.2.", "1.3.")), reason="DuckDB before 1.4 needs a cast"
+)
+def test_array_contains_coerces_string_literal(session):
+    df = session.createDataFrame([([datetime.date(2020, 1, 1)],)], ["items"])
+
+    result = df.select(F.array_contains("items", "2020-01-01"))
+
+    assert [row[0] for row in result.collect()] == [True]
+
+
+@pytest.mark.parametrize(
+    "wrap, name, expected",
+    [
+        (lambda found: F.coalesce(found, F.lit(False)), "coalesce", (True, False)),
+        (lambda found: F.when(found, "yes").otherwise("no"), "when", ("yes", "no")),
+        (lambda found: F.sum(found.cast("int")), "sum", (2, 0)),
+        (lambda found: F.array_contains(F.array(found), True), "array_contains", (True, False)),
+        (lambda found: found, "array_contains", (True, False)),
+    ],
+    ids=["coalesce", "when", "sum", "nested", "direct"],
+)
+def test_array_contains_preserves_automatic_names(session, wrap, name, expected):
+    df = session.createDataFrame([([1, 2], [3, 4])] * 2, ["a", "b"])
+
+    result = df.select(wrap(F.array_contains("a", 1)), wrap(F.array_contains("b", 5)))
+    projected = result.withColumn("marker", F.lit(1))
+
+    assert (result.columns, [tuple(row) for row in projected.collect()]) == (
+        [f"{name}__a__", f"{name}__b__"],
+        [(*expected, 1)] * (1 if name == "sum" else 2),
+    )
+
+
+def test_array_contains_preserves_name_search_order(session):
+    df = session.createDataFrame([([1], False)], ["items", "fallback"])
+
+    result = df.select(
+        F.coalesce(F.array_contains("items", 1), F.col("fallback")),
+        F.coalesce(F.array_contains(F.array(F.lit(1)), 2), F.lit(False)),
+    )
+
+    assert result.columns == ["coalesce__fallback__", "coalesce__2__"]
+    assert [tuple(row) for row in result.collect()] == [(True, False)]
+
+
+@pytest.fixture
+def tagged_table(session):
+    session._conn.execute(
+        "CREATE TABLE tagged AS SELECT *, FALSE AS b, 'keep' AS needle FROM "
+        "(VALUES (1, ['keep', 'x']), (2, ['drop']), (3, ['keep', NULL]), (4, ['z', NULL])) "
+        "AS t(id, tags)"
+    )
+    return session.table("tagged")
+
+
+@pytest.mark.parametrize(
+    "condition, expected",
+    [
+        (lambda t: ~F.coalesce(F.array_contains(t["tags"], "keep"), F.lit(False)), [1, 3]),
+        (
+            lambda t: F.when(F.array_contains(t["tags"], "keep"), False).otherwise(True) == True,
+            [1, 3],
+        ),
+        (lambda t: F.array_contains(t["tags"], "drop") == True, [1, 3, 4]),
+    ],
+    ids=["coalesce", "when", "match"],
+)
+def test_array_contains_delete(tagged_table, condition, expected):
+    tagged_table.delete(where=condition(tagged_table)).execute()
+
+    assert sorted(row.id for row in tagged_table.collect()) == expected
+
+
+def test_array_contains_update_set(tagged_table):
+    t = tagged_table
+    t.update(set_={"b": ~F.array_contains(t["tags"], t["needle"])}).execute()
+    assert [row.b for row in t.orderBy("id").collect()] == [False, True, False, None]
+
+
+def test_array_contains_update_where(tagged_table):
+    t = tagged_table
+    t.update(set_={"b": F.lit(True)}, where=F.array_contains(t["tags"], "keep")).execute()
+    assert [row.b for row in t.orderBy("id").collect()] == [True, False, True, False]
+
+
+def test_array_contains_with_initcap_and_aggregate(session):
+    df = session.createDataFrame([("alice", [1, 2])], ["name", "items"])
+
+    result = df.withColumn("name", F.initcap("name")).withColumn(
+        "total", F.aggregate("items", F.lit(0), lambda x, y: x + y)
+    )
+
+    assert result.filter(F.array_contains("items", 2)).collect() == [("Alice", [1, 2], 3)]
+
+
+def test_array_contains_boolean_pivot(tagged_table):
+    df = tagged_table.select("needle", F.array_contains("tags", "keep").alias("hit"))
+
+    result = df.groupBy("needle").pivot("hit", [True, False]).agg(F.count("hit"))
+
+    assert result.collect() == [("keep", 2, 1)]
+
+
+def test_array_contains_and_sql_expression_stay_distinct(session):
+    df = session.createDataFrame([([1, None],)], ["items"])
+    api = df.select(F.array_contains("items", 2).alias("hit"))
+    sql = df.select(F.expr("array_contains(items, 2)").alias("hit"))
+
+    assert api.union(sql).collect() == [(None,), (False,)]

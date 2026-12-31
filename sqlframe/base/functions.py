@@ -2272,9 +2272,12 @@ def array_contains(col: ColumnOrName, value: ColumnOrLiteral) -> Column:
     if session._is_snowflake:
         value = value.cast("variant")
 
-    return Column.invoke_expression_over_column(
+    result = Column.invoke_expression_over_column(
         col, expression.ArrayContains, expression=value.column_expression
     )
+    if session._is_duckdb:
+        result.column_expression.meta["sqlframe_array_contains"] = True
+    return result
 
 
 @meta(unsupported_engines="bigquery")
