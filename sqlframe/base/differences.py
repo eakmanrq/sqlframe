@@ -1170,9 +1170,6 @@ _CORE_SQL_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = (
     exp.Least,
     exp.Cast,
     exp.TryCast,
-    exp.TsOrDsToDate,
-    exp.DateStrToDate,
-    exp.TimeStrToTime,
     exp.Array,
     exp.Map,
     exp.VarMap,
@@ -1181,7 +1178,6 @@ _CORE_SQL_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = (
     exp.Explode,
     exp.Count,
     exp.Sum,
-    exp.Collate,
 )
 
 # Functions whose behavior in affected write conditions has been verified against PySpark 4.3.0
@@ -1189,7 +1185,7 @@ _CORE_SQL_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = (
 _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
     cls
     for cls in (
-        # List, array, map, JSON, and regex functions covered by `get_difference`
+        # List, array, map, JSON-keys, and regex functions covered by `get_difference`
         exp.ArraySize,
         getattr(exp, "Cardinality", None),
         exp.ArrayContains,
@@ -1222,8 +1218,6 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.MapKeys,
         getattr(exp, "MapConcat", None),
         exp.JSONKeys,
-        exp.JSONExtract,
-        exp.JSONExtractScalar,
         exp.RegexpSplit,
         exp.RegexpExtractAll,
         getattr(exp, "ElementAt", None),
@@ -1231,39 +1225,16 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.Abs,
         exp.Floor,
         exp.Ceil,
-        exp.Sign,
         exp.Round,
         exp.SafeDivide,
-        # Verified string functions
+        # Verified string functions (`upper`, `lower`, `trim`, `instr` checked per input below)
         exp.Length,
-        exp.Upper,
-        exp.Lower,
-        exp.Trim,
         getattr(exp, "Ascii", None),
         exp.Concat,
         exp.ConcatWs,
         exp.Substring,
         exp.Left,
         exp.Right,
-        exp.Overlay,
-        exp.StrPosition,
-        # Verified date/time functions (`dayofweek` and `months_between` intentionally excluded)
-        exp.DateAdd,
-        exp.DateSub,
-        exp.DateDiff,
-        exp.TimestampTrunc,
-        exp.Year,
-        exp.Month,
-        exp.Day,
-        exp.DayOfMonth,
-        exp.TimeToStr,
-        exp.StrToDate,
-        exp.StrToTime,
-        exp.StrToUnix,
-        exp.TimeToUnix,
-        exp.UnixSeconds,
-        exp.CurrentDate,
-        exp.CurrentTimestamp,
     )
     if cls is not None
 )
@@ -1289,17 +1260,66 @@ _VERIFIED_ANONYMOUS_SHARED = frozenset(
         "SORT_ARRAY",
     }
 )
-_VERIFIED_ANONYMOUS_DUCKDB = frozenset(
-    {"GENERATE_SERIES", "LIST_SLICE", "LIST_SORT", "MAP_CONCAT", "TRY_STRPTIME"}
-)
-_VERIFIED_EXTRACT_PARTS = frozenset({"YEAR", "MONTH", "DAY", "EPOCH", "HOUR", "MINUTE", "SECOND"})
+_VERIFIED_ANONYMOUS_DUCKDB = frozenset({"GENERATE_SERIES", "LIST_SLICE", "LIST_SORT", "MAP_CONCAT"})
+_VERIFIED_DATE_EXTRACT_PARTS = frozenset({"YEAR", "MONTH", "DAY"})
+# ASCII characters that non-ASCII Unicode codepoints can map to under upper/lower across Spark,
+# DuckDB, and Postgres locales: ß->SS, ı->I, ſ->S, ﬀ..ﬆ->FF/FI/FL/FFI/FFL/ST, İ->i, K->k.
+_CASE_FOLD_UNSAFE_ASCII = frozenset("FIKSfiks")
+
+
+def _is_date_value(expr: t.Optional[exp.Expr]) -> bool:
+    """Whether `expr` is provably a DATE value (not a text string or timezone-bearing timestamp)."""
+    if expr is None:
+        return False
+    if isinstance(expr, exp.TsOrDsToDate):
+        return not expr.args.get("format") and (
+            expr.this.is_type(TYPE.DATE) or _is_plain_text(expr.this)
+        )
+    if isinstance(expr, exp.Cast):
+        return expr.is_type(TYPE.DATE) and (
+            expr.this.is_type(TYPE.DATE) or _is_plain_text(expr.this)
+        )
+    if (
+        isinstance(expr, exp.Coalesce)
+        and len(expr.expressions) == 1
+        and isinstance(expr.this, exp.Anonymous)
+        and expr.this.name.upper() == "TRY_STRPTIME"
+        and expr.this.expressions
+        and isinstance(expr.this.expressions[0], exp.Cast)
+    ):
+        return _is_date_value(expr.expressions[0]) and _is_date_value(expr.this.expressions[0].this)
+    return expr.is_type(TYPE.DATE)
+
+
+def _is_verified_case_fold(node: exp.Expr, is_duckdb: bool) -> bool:
+    """Whether `upper`/`lower` is provably identical to Spark for all Unicode inputs."""
+    if node.this is not None and node.this.is_string and node.this.name.isascii():
+        return True
+    cur: exp.Expr = node
+    while (parent := cur.parent) is not None and (
+        isinstance(parent, (exp.Paren, exp.Upper, exp.Lower))
+        or (not is_duckdb and isinstance(parent, exp.Trim))
+    ):
+        cur = parent
+    parent = cur.parent
+    if isinstance(parent, (exp.EQ, exp.NEQ, exp.NullSafeEQ)):
+        other = parent.expression if cur.arg_key == "this" else parent.this
+        literals = [other] if other is not None else []
+    elif isinstance(parent, exp.In) and cur.arg_key == "this" and parent.expressions:
+        literals = list(parent.expressions)
+    else:
+        return False
+    return bool(literals) and all(
+        lit.is_string and lit.name.isascii() and not (_CASE_FOLD_UNSAFE_ASCII & set(lit.name))
+        for lit in literals
+    )
 
 
 def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) -> t.Optional[str]:
     """
     Positive allowlist check for functions in affected row-selection conditions of UPDATE, DELETE
     and MERGE. Returns a refusal reason if `node` is a function whose relevant behavior has not
-    been verified against PySpark 4.3.0 on the target engine.
+    been verified against PySpark 4.3.0 on the target engine for its inputs.
     """
     if not isinstance(node, exp.Func):
         return None
@@ -1310,12 +1330,38 @@ def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) ->
         return None
     if is_duckdb and isinstance(node, _VERIFIED_DUCKDB_ONLY_FUNCS):
         return None
+    if isinstance(node, exp.TsOrDsToDate) and not node.args.get("format"):
+        return None
+    if not is_duckdb and isinstance(node, exp.Collate):
+        return None
     if isinstance(node, (exp.Min, exp.Max)) and not node.expressions:
+        return None
+    if isinstance(node, exp.StrPosition) and not node.args.get("position"):
+        return None
+    if isinstance(node, exp.Trim):
+        if not is_duckdb or (
+            node.this is not None and node.this.is_string and node.this.name.isascii()
+        ):
+            return None
+    if isinstance(node, (exp.Upper, exp.Lower)) and _is_verified_case_fold(node, is_duckdb):
+        return None
+    if isinstance(node, (exp.Year, exp.Month, exp.Day, exp.DayOfMonth)) and _is_date_value(
+        node.this
+    ):
         return None
     if (
         isinstance(node, exp.Extract)
         and node.this is not None
-        and node.this.name.upper() in _VERIFIED_EXTRACT_PARTS
+        and node.this.name.upper() in _VERIFIED_DATE_EXTRACT_PARTS
+        and _is_date_value(node.expression)
+    ):
+        return None
+    if isinstance(node, (exp.DateAdd, exp.DateSub)) and _is_date_value(node.this):
+        return None
+    if (
+        isinstance(node, exp.DateDiff)
+        and _is_date_value(node.this)
+        and _is_date_value(node.expression)
     ):
         return None
     if isinstance(node, exp.Anonymous):
@@ -1324,6 +1370,14 @@ def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) ->
         upper = node.name.upper()
         if upper in _VERIFIED_ANONYMOUS_SHARED or (
             is_duckdb and upper in _VERIFIED_ANONYMOUS_DUCKDB
+        ):
+            return None
+        if (
+            is_duckdb
+            and upper == "TRY_STRPTIME"
+            and isinstance(node.parent, exp.Coalesce)
+            and isinstance(node.parent.parent, exp.Day)
+            and _is_date_value(node.parent)
         ):
             return None
         func_name = node.name.lower()
