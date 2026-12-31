@@ -3671,7 +3671,9 @@ def test_chained_same_name_projection_preserves_parent_links(
         res = conn.execute(sql)
         assert res.fetchall() == view_rows
         assert [c[0] for c in res.description] == ["a", "t", "w"]
-    spark_opt = parse_one(view_df.sql(dialect="spark", optimize=True), read="spark")
+    spark_opt = parse_one(view_df.sql(dialect="spark", optimize=True), read="spark").assert_is(
+        exp.Select
+    )
     assert any(
         "a" in cte.this.named_selects for cte in spark_opt.ctes if isinstance(cte.this, exp.Select)
     )
