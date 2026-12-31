@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import typing as t
 from functools import cached_property
 
@@ -50,6 +51,19 @@ class _DuckDBV2(DuckDB):
 
 
 _SPARK_TIMEZONE_KEY = "spark.sql.session.timeZone"
+_DUCKDB_PIVOT_FILTER_FIXED = (2, 0, 1)
+
+
+def _duckdb_version_tuple(target_dialect: Dialect) -> t.Tuple[int, int, int]:
+    import duckdb
+
+    if target_dialect.version < (1000,):
+        parts = [int(p) for p in target_dialect.version[:3]]
+    else:
+        parts = [int(p) for p in re.findall(r"\d+", duckdb.__version__)[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
 
 
 class _DuckDBRuntimeConfig:
@@ -186,8 +200,6 @@ class DuckDBSession(
         return types
 
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
-        import duckdb
-
         dialect, duckdb_v2 = self._duckdb_dialect()
         target = kwargs.setdefault("dialect", dialect)
         target_dialect = Dialect.get_or_raise(target)
@@ -200,12 +212,12 @@ class DuckDBSession(
                 )
                 use_spark_nulls_in_pivots(sql, self._get_pivot_aggregate_types)
             sql = truncate_integer_casts(sql, by_default)
-            if sql.find(exp.Pivot):
-                duckdb_ver = tuple(map(int, duckdb.__version__.split(".")[:2]))
-                eff_ver = target_dialect.version if target_dialect.version < (1000,) else duckdb_ver
-                if eff_ver < (1, 3):
-                    sql = sql.copy()
-                    lower_pivot_filters_for_legacy_duckdb(sql)
+            if (
+                sql.find(exp.Pivot)
+                and _duckdb_version_tuple(target_dialect) < _DUCKDB_PIVOT_FILTER_FIXED
+            ):
+                sql = sql.copy()
+                lower_pivot_filters_for_legacy_duckdb(sql)
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.

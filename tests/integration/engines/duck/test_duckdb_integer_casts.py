@@ -1610,10 +1610,14 @@ def test_pivot_integer_cast_preserves_filter_and_aggregate_modifiers(
     ]
     assert list(got_dbl[0].__fields__) == ["k", "a_n", "a_m", "a_t", "b_n", "b_m", "b_t"]
 
-    # Native DuckDB input keeps native DuckDB semantics (rounding 3.9 -> 4 on 2.0)
+    # Native DuckDB input keeps native DuckDB semantics (rounding 3.9 -> 4 on DuckDB >= 2.0.1,
+    # where DuckDB's native PIVOT honors FILTER clauses)
+    import re
+
     import duckdb
 
-    if tuple(map(int, duckdb.__version__.split(".")[:2])) >= (1, 3):
+    dk_ver = tuple(int(p) for p in re.findall(r"\d+", duckdb.__version__)[:3])
+    if dk_ver >= (2, 0, 1):
         df_nat = duckdb_session.sql(q_simple, dialect="duckdb", qualify=False)
         assert [tuple(r) for r in df_nat.collect()] == [(4,)]
 
