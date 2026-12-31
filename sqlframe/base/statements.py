@@ -605,8 +605,11 @@ def _rounded_float_result(value: exp.Expr) -> t.Optional[exp.Expr]:
     return None
 
 
-def _as_decimal(value: exp.Expr, target: exp.DataType, rounding: exp.Expr) -> exp.Expr:
+def _as_decimal(
+    value: exp.Expr, target: exp.DataType, rounding: exp.Expr, *, safe: bool = False
+) -> exp.Expr:
     """Bridge whole floats through BIGINT before scaling or losing significant digits."""
+    convert = exp.TryCast if safe else exp.Cast
     amount = exp.paren(value.copy(), copy=False)
     in_range = exp.and_(
         exp.GTE(this=amount.copy(), expression=exp.Literal.number(-(2**63))),
@@ -635,7 +638,7 @@ def _as_decimal(value: exp.Expr, target: exp.DataType, rounding: exp.Expr) -> ex
     # stores as NULL in Spark. FLOOR and CEIL have already turned NaN into zero.
     return exp.Case(
         ifs=[
-            exp.If(this=in_range, true=exp.cast(whole, target.copy())),
+            exp.If(this=in_range, true=convert(this=whole, to=target.copy())),
             exp.If(
                 this=exp.EQ(
                     this=amount.copy(), expression=exp.cast(exp.Literal.string("NaN"), "double")
@@ -643,7 +646,7 @@ def _as_decimal(value: exp.Expr, target: exp.DataType, rounding: exp.Expr) -> ex
                 true=exp.Null(),
             ),
         ],
-        default=exp.cast(amount, target.copy()),
+        default=convert(this=amount, to=target.copy()),
     )
 
 
@@ -776,7 +779,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 if prepared_node is not None and (keep_integer or handle_nan):
                     rounding_rewrites[id(prepared_node)] = (prepared_node, keep_integer)
             if (
-                type(node) is exp.Cast
+                isinstance(node, exp.Cast)
                 and node.to.is_type(exp.DataType.Type.DECIMAL)
                 and node.to.expressions
                 and (rounded := _rounded_float_result(node.this)) is not None
@@ -889,7 +892,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         else:
             rounding.replace(_rewrite_floor_ceil_nan(rounding))
     for cast, rounded in reversed(decimal_casts.values()):
-        cast.replace(_as_decimal(cast.this, cast.to, rounded))
+        cast.replace(_as_decimal(cast.this, cast.to, rounded, safe=isinstance(cast, exp.TryCast)))
     # A function's output name belongs in SELECT, never on the RHS of SET or in VALUES.
     for _, value, _ in checked_values:
         if isinstance(value, exp.Alias):
