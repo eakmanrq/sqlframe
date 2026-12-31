@@ -536,6 +536,7 @@ def _check_destination_type(
 ) -> None:
     if not target_type or target_type.is_type(UNKNOWN):
         return
+    typed_val = typed_val.unalias()
     if has_unknown_lookup and (not typed_val.type or typed_val.is_type(UNKNOWN)):
         return
     engine = session.execution_dialect

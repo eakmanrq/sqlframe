@@ -1968,3 +1968,22 @@ def test_update_safe_destination_conversions_still_run(session):
     with pytest.raises(duckdb.ConversionException):
         df.update({"sm": F.lit(100000)}, where=changing).execute()
     assert stored(session, "dt", "*") == before
+
+
+def test_merge_safe_aliased_floor_destination_still_runs(session):
+    _create_dest_type_table(session)
+    df = session.table("dt")
+    changing = (df["a"][0] == 30) & (df["m"][1] == 1)
+
+    # An aliased whole-number expression like bare F.floor(...) is not falsely refused.
+    assert df.update({"n": F.floor(df["a"][0] / 4)}, where=changing).expression is not None
+
+    skip_without_merge()
+    session._execute("CREATE TABLE dt_src_safe AS SELECT * FROM dt")
+    target, source = session.table("dt"), session.table("dt_src_safe")
+    target.merge(
+        source,
+        target["id"] == source["id"],
+        [WhenMatched(changing).update({"n": F.floor(source["a"][0] / 4)})],
+    ).execute()
+    assert stored(session, "dt", "id, n") == [(1, 7), (2, 7), (9, 0)]
