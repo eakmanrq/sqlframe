@@ -849,9 +849,10 @@ def lower_pivot_filters_for_legacy_duckdb(
     expression: exp.Expr, *, only_spark_pivots: bool = True
 ) -> None:
     """
-    DuckDB 1.2 silently ignores `FILTER (WHERE ...)` clauses on aggregates inside native PIVOT.
-    Lower `FILTER` to a conditional input `CASE WHEN <pred> THEN <arg> END` for supported
-    null-ignoring aggregates so DuckDB 1.2 executes the filter faithfully.
+    DuckDB versions prior to 2.0.1 (including 1.2.0 and 2.0.0) silently ignore `FILTER (WHERE ...)`
+    clauses on aggregates inside native PIVOT. Lower `FILTER` to a conditional input
+    `CASE WHEN <pred> THEN <arg> END` for supported null-ignoring aggregates so older DuckDB
+    executes the filter faithfully.
     """
     for pivot in expression.find_all(exp.Pivot):
         if pivot.unpivot:

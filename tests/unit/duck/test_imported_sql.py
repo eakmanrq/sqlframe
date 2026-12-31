@@ -2372,3 +2372,10 @@ def test_pivot_filtered_aggregate_preserves_rows_across_duckdb_versions(duckdb_o
     assert [tuple(r) for r in got_num] == expected_num
     assert list(got_num[0].__fields__) == ["g", "a_n", "a_m", "b_n", "b_m"]
     assert conn.execute(df_num.sql(dialect="duckdb", optimize=False)).fetchall() == expected_num
+
+    # Explicit target versions: DuckDB < 2.0.1 lowers FILTER; DuckDB >= 2.0.1 keeps native FILTER
+    sql_200 = df_mix.sql(dialect="duckdb,version=2.0.0", optimize=False)
+    assert "FILTER(" not in sql_200.upper(), sql_200
+    assert "CASE WHEN" in sql_200.upper(), sql_200
+    sql_201 = df_mix.sql(dialect="duckdb,version=2.0.1", optimize=False)
+    assert "FILTER(" in sql_201.upper(), sql_201
