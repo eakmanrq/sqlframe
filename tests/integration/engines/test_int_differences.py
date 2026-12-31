@@ -1733,16 +1733,25 @@ def test_verified_and_unverified_functions_for_affected_write_conditions(session
     if isinstance(session, PySparkSession):
         pytest.skip("Checks SQLFrame positive function allowlist directly")
     F = Functions(session)
+    df = session.createDataFrame(
+        [(1, 2.5, 1, "ab", datetime.date(2024, 1, 5), [1, 2], '{"a":"hello"}')],
+        "id int, d double, k int, s string, dt date, a array<int>, js string",
+    )
 
     def unverified_reasons(col):
-        expr = col.expression.unalias().copy()
+        query = qualify(df.select(col).expression.copy(), validate_qualify_columns=False)
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(query)
+        expr = query.expressions[0].unalias()
         return [
             reason
             for node in expr.walk()
-            if (reason := get_unverified_function_difference(node, session))
+            if (
+                reason := get_difference(node, session, expr)
+                or get_unverified_function_difference(node, session)
+            )
         ]
 
-    # Reviewer-named, unrecognized, and nested functions must be refused with their name.
+    # Reviewer-named, unrecognized, nested, and input-unsafe functions must be refused with their name.
     is_pg = isinstance(session, PostgresSession)
     unverified = [
         (F.ln("d"), "ln"),
@@ -1750,8 +1759,8 @@ def test_verified_and_unverified_functions_for_affected_write_conditions(session
         (F.log(2.0, "d"), "log"),
         (F.log2("d"), "log"),
         (F.log10("d"), "log"),
-        (F.dayofweek(JANUARY_5(F)), "extract(isodow)" if is_pg else "day_of_week"),
-        (F.months_between(JANUARY_5(F), JANUARY_5(F)), "age" if is_pg else "months_between"),
+        (F.dayofweek("dt"), "extract(isodow)" if is_pg else "day_of_week"),
+        (F.months_between("dt", "dt"), "age" if is_pg else "months_between"),
         (F.expr("rint(d)"), "rint"),
         (F.typeof("id"), "pg_typeof" if is_pg else "typeof"),
         (F.expr("hash(id)"), "hash"),
@@ -1759,46 +1768,82 @@ def test_verified_and_unverified_functions_for_affected_write_conditions(session
         (F.expr("my_custom_fn(id)"), "my_custom_fn"),
         (F.abs(F.ln("d")), "ln"),
         (F.expr("ln(d) + 1 > 0"), "ln"),
-        (F.expr("EXTRACT(DOW FROM DATE '2024-01-07') > 1"), ("day_of_week", "extract(dow)")),
-        (F.expr("EXTRACT(QUARTER FROM DATE '2024-01-07') > 1"), ("quarter", "extract(quarter)")),
+        (F.expr("EXTRACT(DOW FROM dt) > 1"), ("day_of_week", "extract(dow)")),
+        (F.expr("EXTRACT(QUARTER FROM dt) > 1"), ("quarter", "extract(quarter)")),
+        # Audited functions that silently differ from Spark on edge inputs:
+        (F.signum("d"), "sign"),
+        (F.overlay("s", F.lit("XY"), F.lit(2), F.lit(-1)), "overlay"),
+        (F.format_string("%s!", "s"), ("format_string", "format")),
+        (F.endswith("s", F.lit("%")), ("endswith", "ends_with")),
+        (F.locate("a", "s", 0), ("str_position", "strpos", "locate")),
+        (F.date_format("dt", "SSS"), ("time_to_str", "strftime", "to_char")),
+        (F.to_date("s", "dd-MM-yyyy"), ("ts_or_ds_to_date", "str_to_date", "to_date")),
+        (F.to_timestamp("s", "yyyy-MM-dd"), ("str_to_time", "to_timestamp")),
+        (F.unix_timestamp("s"), ("str_to_unix", "time_to_unix", "unix_timestamp", "extract")),
+        (F.date_trunc("week", "dt"), ("timestamp_trunc", "date_trunc")),
+        (F.current_date(), "current_date"),
+        (F.current_timestamp(), "current_timestamp"),
+        (F.get_json_object("js", "$.a"), ("json_extract", "get_json_object")),
+        (
+            F.expr("EXTRACT(SECOND FROM CAST('2024-01-05 14:05:09.5' AS TIMESTAMP))"),
+            "extract(second)",
+        ),
+        (F.expr("EXTRACT(EPOCH FROM CAST('2024-01-05 14:05:09' AS TIMESTAMP))"), "extract(epoch)"),
+        # Non-ASCII / ordering / risky-preimage case folding must be refused:
+        (F.upper("s") == "SS", "upper"),
+        (F.upper("s") == "É", "upper"),
+        (F.upper("s") == "HI", "upper"),
+        (F.upper("s") > "A", "upper"),
+        (F.length(F.upper("s")) == 2, "upper"),
+        (F.lower("s") == "i", "lower"),
+        (F.lower("s") == "k", "lower"),
+        (F.lower("s") == "é", "lower"),
+        # Date functions on string inputs parse '2024/01/05' differently than Spark:
+        (F.expr("year(s) = 2024"), ("year", "extract(year)")),
+        (F.expr("date_add(s, 1) > dt"), ("date_add", "ts_or_ds_add")),
     ]
+    if isinstance(session, DuckDBSession):
+        # DuckDB 1-arg TRIM strips Unicode spaces like U+00A0 while Spark only strips ASCII space.
+        unverified.append((F.trim("s") == "a", "trim"))
     for col, expected_names in unverified:
         names = (expected_names,) if isinstance(expected_names, str) else expected_names
         reasons = unverified_reasons(col)
         assert reasons, f"Expected unverified refusal for {names}"
-        assert any(any(nm in r for nm in names) and "not verified" in r for r in reasons), (
-            names,
-            reasons,
-        )
+        assert any(any(nm in r for nm in names) for r in reasons), (names, reasons)
 
-    # Known-safe verified controls and PostgreSQL text ordering must pass the positive check.
+    # Known-safe verified controls, DATE-typed date ops, provably equivalent ASCII upper/lower
+    # comparisons, and PostgreSQL text ordering must pass the positive check.
     verified = [
         F.abs("d"),
         F.floor("d"),
         F.ceil("d"),
-        F.signum("d"),
         F.round("d"),
         F.round("k", 1),
         F.length("s"),
-        F.upper("s"),
-        F.lower("s"),
-        F.trim("s"),
+        F.upper("s") == "AB",
+        F.upper(F.lower("s")) == "ONE",
+        F.lower("s") == "ab",
+        F.upper(F.lit("ab")),
         F.ascii("s"),
+        F.instr("s", "a"),
         F.substring("s", 1, 2),
         F.left("s", 1),
         F.right("s", 1),
-        F.coalesce("n", F.lit(0)),
+        F.coalesce("k", F.lit(0)),
         F.nullif("id", F.lit(0)),
         F.size("a"),
-        F.date_add(JANUARY_5(F), 1),
-        F.datediff(JANUARY_5(F), JANUARY_5(F)),
-        F.year(JANUARY_5(F)),
-        F.month(JANUARY_5(F)),
-        F.dayofmonth(JANUARY_5(F)),
-        F.slice("a", 1, 2),
+        F.date_add("dt", 1),
+        F.datediff("dt", "dt"),
+        F.year("dt"),
+        F.month("dt"),
+        F.dayofmonth("dt"),
+        F.array_append("a", F.lit(3)),
         F.col("s") > "a",
     ]
-    if isinstance(session, DuckDBSession):
-        verified.append(F.day(TIME(F)))
+    if is_pg:
+        verified.append(F.trim("s") == "a")
+        verified.append(F.upper(F.trim("s")) == "B")
+    else:
+        verified.append(F.slice("a", 1, 2)[0])
     for col in verified:
         assert unverified_reasons(col) == [], (col, unverified_reasons(col))
