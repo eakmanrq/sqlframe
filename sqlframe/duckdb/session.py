@@ -14,6 +14,8 @@ from sqlframe.base.session import _BaseSession
 from sqlframe.base.transforms import (
     fold_pivot_in_constants,
     lower_pivot_filters_for_legacy_duckdb,
+    lower_spark_pivot_first_ignore_nulls,
+    normalize_decimal_pivot_keys,
     pivot_aggregates_query,
     truncates_casts,
     use_spark_nulls_in_pivots,
@@ -210,12 +212,15 @@ class DuckDBSession(
                 fold_pivot_in_constants(sql, truncate_int_casts=by_default)
                 use_spark_nulls_in_pivots(sql, self._get_pivot_aggregate_types)
             sql = truncate_integer_casts(sql, by_default)
-            if (
-                sql.find(exp.Pivot)
-                and _duckdb_version_tuple(target_dialect) < _DUCKDB_PIVOT_FILTER_FIXED
-            ):
+            if sql.find(exp.Pivot):
                 sql = sql.copy()
-                lower_pivot_filters_for_legacy_duckdb(sql)
+                is_legacy_filter = (
+                    _duckdb_version_tuple(target_dialect) < _DUCKDB_PIVOT_FILTER_FIXED
+                )
+                lower_spark_pivot_first_ignore_nulls(sql, legacy_filter=is_legacy_filter)
+                if is_legacy_filter:
+                    lower_pivot_filters_for_legacy_duckdb(sql)
+                normalize_decimal_pivot_keys(sql)
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.
