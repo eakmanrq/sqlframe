@@ -367,6 +367,106 @@ def test_pivot_without_values(
     compare_frames(df_pivot, dfs_pivot)
 
 
+@pytest.mark.duckdb
+@pytest.mark.local
+@pytest.mark.parametrize(
+    "channel_type, channels",
+    [("string", ["web", None, "app", None]), ("int", [10, None, 2]), ("string", [None])],
+)
+def test_pivot_without_values_with_nulls(pyspark_session, duckdb_session, channel_type, channels):
+    from sqlframe.duckdb import functions as duckdb_functions
+
+    data = [("A", channel, i) for i, channel in enumerate(channels, start=1)]
+    schema = f"team string, channel {channel_type}, amount int"
+
+    def pivot(session):
+        return session.createDataFrame(data, schema).groupBy("team").pivot("channel").sum("amount")
+
+    expected = pivot(pyspark_session)
+    actual = pivot(duckdb_session)
+    assert actual.columns == expected.columns
+    assert [tuple(row) for row in actual.collect()] == [tuple(row) for row in expected.collect()]
+    selected = actual.where(duckdb_functions.col("null") > 0).select("team", "null")
+    assert [tuple(row) for row in selected.collect()] == [
+        tuple(row) for row in expected.select("team", "null").collect()
+    ]
+
+
+@pytest.mark.duckdb
+@pytest.mark.local
+@pytest.mark.parametrize("engine", ["duckdb", "spark"])
+@pytest.mark.parametrize(
+    "key, value", [("team", "null"), ("team", "NULL"), ("null", "web"), ("NULL", "web")]
+)
+def test_pivot_null_name_collision(pyspark_session, request, engine, key, value):
+    session = request.getfixturevalue(f"{engine}_session")
+
+    def grouped(session, null_channel):
+        data = [("A", null_channel, 7), ("A", value, 9)]
+        return session.createDataFrame(data, [key, "channel", "amount"]).groupBy(key)
+
+    with pytest.raises(ValueError, match="duplicate column names"):
+        grouped(session, None).pivot("channel").sum("amount")
+
+    # Replacing the null, as the error suggests, keeps both amounts.
+    expected = grouped(pyspark_session, "missing").pivot("channel").sum("amount")
+    actual = grouped(session, "missing").pivot("channel").sum("amount")
+    assert actual.sql()
+    for df in (actual, actual.select("*")):
+        assert [tuple(row) for row in df.collect()] == [tuple(row) for row in expected.collect()]
+
+
+@pytest.mark.duckdb
+@pytest.mark.local
+@pytest.mark.parametrize("aliases", [["total"], ["total", "largest"]])
+def test_pivot_null_name_collision_aggregation_alias(duckdb_session, aliases):
+    from sqlframe.duckdb import functions as duckdb_functions
+
+    def pivot(key):
+        data = [("A", None, 7), ("A", "web", 9)]
+        df = duckdb_session.createDataFrame(data, [key, "channel", "amount"])
+        aggs = [duckdb_functions.sum("amount").alias(alias) for alias in aliases]
+        return df.groupBy(key).pivot("channel").agg(*aggs)
+
+    with pytest.raises(ValueError, match="duplicate column names for `null_total`"):
+        pivot("null_total")
+    assert [tuple(row) for row in pivot("total").select("*").collect()] == [
+        ("A", *[7] * len(aliases), *[9] * len(aliases))
+    ]
+
+
+@pytest.mark.duckdb
+@pytest.mark.local
+@pytest.mark.parametrize("engine", ["duckdb", "spark"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda df, other: df.alias("q").select("q.*"),
+        lambda df, other: df.join(other, "null"),
+        lambda df, other: df.join(other, ["null"], "left"),
+        lambda df, other: df.join(other, "null", "right"),
+        lambda df, other: df.join(other, "null", "outer"),
+        lambda df, other: df.fillna({"null": 0}),
+        lambda df, other: df.fillna(0, subset=["null"]),
+    ],
+    ids=["star", "inner", "left", "right", "outer", "fillna_dict", "fillna_subset"],
+)
+def test_pivot_null_column_operations(pyspark_session, request, engine, operation):
+    def run(session):
+        data = [("A", None, 7), ("A", "web", 9), ("B", "web", 3)]
+        df = session.createDataFrame(data, ["team", "channel", "amount"])
+        other = session.createDataFrame([(7, "x"), (8, "y")], ["null", "tag"])
+        return operation(df.groupBy("team").pivot("channel").sum("amount"), other)
+
+    expected = run(pyspark_session)
+    actual = run(request.getfixturevalue(f"{engine}_session"))
+    assert actual.sql()
+    assert actual.columns == expected.columns
+    actual_rows, expected_rows = actual.collect(), expected.collect()
+    assert [row.__fields__ for row in actual_rows] == [row.__fields__ for row in expected_rows]
+    assert sorted(map(tuple, actual_rows), key=str) == sorted(map(tuple, expected_rows), key=str)
+
+
 def test_pivot_multiple_aggregations(
     pyspark_employee: DataFrame,
     compare_frames: t.Callable,

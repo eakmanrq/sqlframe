@@ -790,7 +790,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             for cte in self.expression.ctes:
                 if cte.alias_or_name == col.column_expression.args["table"].this:
                     return [
-                        Column.ensure_col(exp.column(x.column_alias_or_name, cte.alias_or_name))
+                        Column.ensure_col(
+                            exp.column(
+                                x.column_expression.this if x.is_column else x.column_alias_or_name,
+                                cte.alias_or_name,
+                            )
+                        )
                         for x in self._get_outer_select_columns(cte)
                     ]
             raise ValueError(
@@ -1317,7 +1322,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         for join_column in join_columns:
             num_matching_ctes = 0
             for cte in potential_ctes:
-                if join_column.alias_or_name in cte.this.named_selects or any(
+                if join_column.expression.alias_or_name in cte.this.named_selects or any(
                     isinstance(sel, exp.Star) for sel in cte.this.expressions
                 ):
                     left_column = join_column.copy().set_table_name(cte.alias_or_name)
@@ -1329,7 +1334,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     break
             if num_matching_ctes == 0:
                 raise ValueError(
-                    f"Column `{join_column.alias_or_name}` does not exist in any of the tables."
+                    f"Column `{join_column.expression.alias_or_name}` does not exist in any of the tables."
                 )
         join_clause = functools.reduce(
             lambda x, y: x & y,
@@ -1729,7 +1734,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
         null_replacement_mapping = {
             column.alias_or_name: (
-                F.when(column.isNull(), value).otherwise(column).alias(column.alias_or_name)
+                F.when(column.isNull(), value)
+                .otherwise(column)
+                .alias(column.expression.alias_or_name)
             )
             for column, value in zip(columns, value_columns)
         }

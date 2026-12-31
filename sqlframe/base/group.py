@@ -135,10 +135,30 @@ class _BaseGroupedData(t.Generic[DF]):
             # Create the IN clause with pivot values
             in_values = []
             for v in self.pivot_values:
-                if isinstance(v, str):
+                if isinstance(v, exp.Null):
+                    in_values.append(v)
+                elif isinstance(v, str):
                     in_values.append(exp.Literal.string(v))
                 else:
                     in_values.append(exp.Literal.number(v))
+
+            if any(isinstance(v, exp.Null) for v in in_values):
+                # Columns are referenced by name, so a duplicate would silently return wrong values
+                names = ["null" if isinstance(v, exp.Null) else v.alias_or_name for v in in_values]
+                suffixed = [f"{x}_{col.expression.alias_or_name}" for x in names for col in cols]
+                # DuckDB's PIVOT output always has the suffix, even for one aggregation
+                unsuffixed = [names] if len(cols) == 1 else []
+                engine_names = [suffixed] if len(cols) > 1 or self.session._is_duckdb else []
+                for candidates in unsuffixed + engine_names:
+                    seen = {x.expression.alias_or_name.lower() for x in self.group_by_cols}  # type: ignore
+                    for name in candidates:
+                        if name.lower() in seen:
+                            raise ValueError(
+                                f"Pivot would create duplicate column names for `{name}` (names are "
+                                "case-insensitive). SQL NULL becomes a column named `null`. Replace the "
+                                "nulls or rename the conflicting value, grouping key or aggregation."
+                            )
+                        seen.add(name.lower())
 
             # Build the pivot node with the fields parameter
             pivot = exp.Pivot(
@@ -159,7 +179,7 @@ class _BaseGroupedData(t.Generic[DF]):
             final_select_in_values = []
             for col in in_values:
                 for agg_col in cols:
-                    original_name = col.alias_or_name
+                    original_name = "null" if isinstance(col, exp.Null) else col.alias_or_name
                     if self.session._is_snowflake:
                         # Snowflake takes the provided values, like 'Java', and creates the column as "'Java'"
                         # Therefore the user to select the column would need to use "'Java'"
@@ -283,13 +303,14 @@ class _BaseGroupedData(t.Generic[DF]):
 
         if values is None:
             # Eagerly compute distinct values
-            from sqlframe.base.column import Column
+            from sqlglot import exp
 
             with nested_operation():
                 distinct_df = self._df.select(pivot_col).distinct()
             distinct_rows = distinct_df.collect()
-            # Sort to make the results deterministic
-            self.pivot_values = sorted([row[0] for row in distinct_rows])
+            self.pivot_values = sorted(row[0] for row in distinct_rows if row[0] is not None)
+            if len(self.pivot_values) < len(distinct_rows):
+                self.pivot_values.insert(0, exp.Null())
         else:
             self.pivot_values = values
 
