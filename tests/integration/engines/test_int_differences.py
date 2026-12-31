@@ -1795,7 +1795,10 @@ def test_verified_and_unverified_functions_for_affected_write_conditions(session
         F.year(JANUARY_5(F)),
         F.month(JANUARY_5(F)),
         F.dayofmonth(JANUARY_5(F)),
+        F.slice("a", 1, 2),
         F.col("s") > "a",
     ]
+    if isinstance(session, DuckDBSession):
+        verified.append(F.day(TIME(F)))
     for col in verified:
         assert unverified_reasons(col) == [], (col, unverified_reasons(col))
