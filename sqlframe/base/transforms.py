@@ -339,6 +339,10 @@ def mark_spark_pivots(expression: exp.Expr) -> None:
                         aggregation.set("spark_count_name", name)
                     elif agg_name := _simple_agg_name(aggregation):
                         aggregation.meta["spark_agg_name"] = agg_name
+                    else:
+                        aggregation.meta["spark_known_agg_name"] = _duckdb_known_agg_suffix(
+                            aggregation
+                        )
         for column in pivot.args.get("columns") or []:
             # Spark's name for COUNT(*)
             column.set("this", column.name.replace("_count(*)", "_count(1)"))
@@ -430,23 +434,185 @@ def _aggregate_is_null_preserving(
     return aggregate, is_null
 
 
-def _pivot_value_prefixes(pivot: exp.Pivot) -> t.Optional[t.List[str]]:
+def _pivot_value_entries(
+    pivot: exp.Pivot,
+) -> t.Optional[t.Tuple[exp.Expr, t.List[t.Tuple[exp.Expr, str]]]]:
     if len(pivot.fields) != 1:
         return None
     field = pivot.fields[0]
     if not isinstance(field, exp.In) or not field.expressions:
         return None
-    prefixes: t.List[str] = []
+    entries: t.List[t.Tuple[exp.Expr, str]] = []
     for val in field.expressions:
         if isinstance(val, exp.PivotAlias) and val.alias:
-            prefixes.append(val.alias)
+            entries.append((val.this, val.alias))
         elif isinstance(val, exp.Literal):
-            prefixes.append(val.name)
+            entries.append((val, val.name))
         elif isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal):
-            prefixes.append(f"-{val.this.name}")
+            entries.append((val, f"-{val.this.name}"))
         else:
             return None
-    return prefixes
+    return field.this, entries
+
+
+def _pivot_match_condition(key_expr: exp.Expr, val_expr: exp.Expr) -> exp.Expr:
+    if isinstance(val_expr, exp.Null):
+        return key_expr.copy().is_(exp.null())
+    return exp.EQ(this=key_expr.copy(), expression=val_expr.copy())
+
+
+def _top_level_aggregates(node: exp.Expr) -> t.List[exp.Expr]:
+    aggs: t.List[exp.Expr] = []
+    for agg in node.find_all(exp.AggFunc):
+        if agg is node:
+            aggs.append(agg)
+            continue
+        parent = agg.parent
+        nested = False
+        while parent is not None and parent is not node:
+            if isinstance(parent, (exp.AggFunc, exp.Query)):
+                nested = True
+                break
+            parent = parent.parent
+        if not nested:
+            aggs.append(agg)
+    if aggs:
+        return aggs
+    for anon in node.find_all(exp.Anonymous):
+        if anon is node:
+            aggs.append(anon)
+            continue
+        parent = anon.parent
+        nested = False
+        while parent is not None and parent is not node:
+            if isinstance(parent, (exp.Anonymous, exp.Query)):
+                nested = True
+                break
+            parent = parent.parent
+        if not nested:
+            aggs.append(anon)
+    return aggs
+
+
+def _attach_filter_to_aggregates(expr: exp.Expr, condition: exp.Expr) -> exp.Expr:
+    copy_expr = expr.copy()
+    if isinstance(copy_expr, exp.AggFunc):
+        return exp.Filter(this=copy_expr, expression=exp.Where(this=condition.copy()))
+    for agg in _top_level_aggregates(copy_expr):
+        if agg is copy_expr:
+            return exp.Filter(this=copy_expr, expression=exp.Where(this=condition.copy()))
+        if isinstance(agg.parent, exp.Filter) and agg.arg_key == "this":
+            where = agg.parent.args.get("expression")
+            if isinstance(where, exp.Where) and where.this is not None:
+                where.set("this", exp.and_(where.this.copy(), condition.copy()))
+            else:
+                agg.parent.set("expression", exp.Where(this=condition.copy()))
+        else:
+            agg.replace(exp.Filter(this=agg.copy(), expression=exp.Where(this=condition.copy())))
+    return copy_expr
+
+
+def _column_inside_pivot_subquery_or_lambda(column: exp.Column, pivot: exp.Pivot) -> bool:
+    if not column.parts or not isinstance(column.parts[0], exp.Identifier):
+        return True
+    lead = column.parts[0].name
+    node: t.Optional[exp.Expr] = column.parent
+    while node is not None and node is not pivot:
+        if isinstance(node, exp.Query):
+            return True
+        if isinstance(node, exp.Lambda) and any(p.name == lead for p in node.expressions):
+            return True
+        node = node.parent
+    return False
+
+
+def _pivot_excluded_columns(pivot: exp.Pivot, parent: exp.Expr) -> t.List[exp.Column]:
+    parent_name = parent.alias_or_name.lower()
+    seen: t.Set[str] = set()
+    excluded: t.List[exp.Column] = []
+    roots: t.List[exp.Expr] = [
+        *[field.this for field in pivot.fields if field.this is not None],
+        *pivot.expressions,
+    ]
+    for root in roots:
+        for col in root.find_all(exp.Column):
+            if _column_inside_pivot_subquery_or_lambda(col, pivot):
+                continue
+            if not col.table and not col.db and not col.catalog:
+                ident = col.this
+            elif col.table and not col.db and not col.catalog:
+                ident = col.this if col.table.lower() == parent_name else col.args.get("table")
+            elif col.db:
+                ident = (
+                    col.args.get("table") if col.db.lower() == parent_name else col.args.get("db")
+                )
+            else:
+                continue
+            if not isinstance(ident, exp.Identifier):
+                continue
+            lname = ident.name.lower()
+            if lname not in seen:
+                seen.add(lname)
+                excluded.append(exp.column(ident.name, quoted=True))
+    return excluded
+
+
+def desugar_pivot_to_group_by_all(
+    pivot: exp.Pivot,
+    build_cell: t.Callable[[exp.Expr, str, exp.Expr], t.Tuple[exp.Expr, str]],
+) -> bool:
+    """
+    Rewrite a PIVOT into `SELECT * EXCLUDE (<used_cols>), <filtered_aggs> FROM <source> GROUP BY ALL`.
+
+    Because every pivot output is computed directly with `FILTER (WHERE ...)` and aliased only to
+    its public name, no synthetic internal column names exist and grouping columns can never collide
+    with generated names.
+    """
+    parent = pivot.parent
+    if not isinstance(parent, (exp.Table, exp.Subquery)):
+        return False
+    pivots = list(parent.args.get("pivots") or [])
+    if pivot not in pivots:
+        return False
+    parsed = _pivot_value_entries(pivot)
+    if parsed is None:
+        return False
+    key_expr, entries = parsed
+
+    group = pivot.args.get("group")
+    if isinstance(group, exp.Group) and group.expressions:
+        group_exprs = [expr.copy() for expr in group.expressions]
+        projections: t.List[exp.Expr] = [expr.copy() for expr in group.expressions]
+    else:
+        group_exprs = [exp.Var(this="ALL")]
+        excluded = _pivot_excluded_columns(pivot, parent)
+        projections = [exp.Star(except_=excluded) if excluded else exp.Star()]
+
+    for val_expr, prefix in entries:
+        cond = _pivot_match_condition(key_expr, val_expr)
+        for aggregation in pivot.expressions:
+            cell_expr, public_name = build_cell(aggregation, prefix, cond)
+            projections.append(exp.alias_(cell_expr, exp.to_identifier(public_name, quoted=True)))
+
+    idx = pivots.index(pivot)
+    before_pivots = pivots[:idx]
+    after_pivots = pivots[idx + 1 :]
+    if pivot.args.get("alias"):
+        outer_alias = pivot.args["alias"].copy()
+        pivot.set("alias", None)
+    elif parent.args.get("alias"):
+        outer_alias = exp.TableAlias(this=parent.args["alias"].this.copy())
+    elif isinstance(parent, exp.Table) and parent.this:
+        outer_alias = exp.TableAlias(this=parent.this.copy())
+    else:
+        outer_alias = exp.TableAlias(this=exp.to_identifier("_pivot_wrapper", quoted=True))
+
+    inner_parent = parent.copy()
+    inner_parent.set("pivots", before_pivots or None)
+    wrapper_select = exp.select(*projections).from_(inner_parent).group_by(*group_exprs)
+    wrapper = exp.Subquery(this=wrapper_select, alias=outer_alias, pivots=after_pivots or None)
+    parent.replace(wrapper)
+    return True
 
 
 def _simple_agg_name(aggregation: exp.Expr) -> t.Optional[str]:
@@ -464,12 +630,40 @@ def _simple_agg_name(aggregation: exp.Expr) -> t.Optional[str]:
     return None
 
 
+def _duckdb_known_agg_suffix(aggregation: exp.Expr) -> str:
+    clean = aggregation.unalias().copy()
+    for column in clean.find_all(exp.Column):
+        column.set("table", None)
+        column.set("db", None)
+        column.set("catalog", None)
+        if isinstance(column.this, exp.Identifier):
+            name = column.this.name
+            if name.islower() and name.isidentifier():
+                column.this.set("quoted", False)
+    sql = clean.sql(dialect="spark")
+    if isinstance(clean, exp.AggFunc):
+        prefix = f"{clean.key.upper()}("
+        if sql.startswith(prefix):
+            return f"{clean.key.lower()}({sql[len(prefix) :]}"
+    return sql
+
+
 def _unknown_sibling_suffix(aggregation: exp.Expr) -> t.Optional[str]:
     if aggregation.alias:
         return aggregation.alias
     if saved := aggregation.meta.get("spark_agg_name"):
         return saved
     return _simple_agg_name(aggregation)
+
+
+def _known_sibling_suffix(aggregation: exp.Expr) -> str:
+    if aggregation.alias:
+        return aggregation.alias
+    if saved := aggregation.meta.get("spark_agg_name") or aggregation.meta.get(
+        "spark_known_agg_name"
+    ):
+        return saved
+    return _simple_agg_name(aggregation) or _duckdb_known_agg_suffix(aggregation)
 
 
 def _count_if_name(count_if: exp.CountIf) -> str:
@@ -502,8 +696,11 @@ def _zero_fallback_for_count(aggregation: exp.Expr, aggregate: exp.Expr) -> t.Op
     return copy_body
 
 
-def _is_duckdb_pivot_first_type(col_name: str) -> exp.Expr:
-    typeof = exp.Anonymous(this="TYPEOF", expressions=[exp.column(col_name, quoted=True)])
+def _is_duckdb_pivot_first_type_expr(agg_expr: exp.Expr) -> exp.Expr:
+    # FILTER (WHERE FALSE) keeps the exact DuckDB aggregate result type while evaluating
+    # user expressions (including volatile sequences) zero times and using zero internal aliases.
+    probe = _attach_filter_to_aggregates(agg_expr.unalias(), exp.false())
+    typeof = exp.Anonymous(this="TYPEOF", expressions=[probe])
     return exp.or_(
         exp.In(
             this=typeof,
@@ -550,17 +747,15 @@ def _wrap_unresolved_pivot_with_typeof(
     if not isinstance(parent, (exp.Table, exp.Subquery)):
         return False
     pivots = list(parent.args.get("pivots") or [])
-    if pivot not in pivots:
-        return False
-    prefixes = _pivot_value_prefixes(pivot)
-    if not prefixes or len(pivot.expressions) <= 1:
+    if pivot not in pivots or len(pivot.expressions) <= 1 or _pivot_value_entries(pivot) is None:
         return False
 
     counts_by_id = {
         id(agg): (agg, node, count_expr, name) for agg, node, count_expr, name in rewritable_counts
     }
     has_types = bool(types and len(types) == len(pivot.expressions))
-    agg_specs: t.List[t.Tuple[exp.Expr, str, t.Optional[exp.Expr], bool]] = []
+    specs_by_id: t.Dict[int, t.Tuple[str, t.Optional[exp.Expr], bool]] = {}
+    unknown_aggs: t.List[exp.Expr] = []
     for i, aggregation in enumerate(pivot.expressions):
         is_unknown = (
             not has_types or types[i] is None or types[i].is_type(exp.DataType.Type.UNKNOWN)  # type: ignore[index]
@@ -573,88 +768,67 @@ def _wrap_unresolved_pivot_with_typeof(
             fallback = _zero_fallback_for_count(aggregation, aggregate)
             if fallback is None:
                 return False
-            agg_specs.append((aggregation, suffix, fallback, is_unknown))
-        else:
+            specs_by_id[id(aggregation)] = (suffix, fallback, is_unknown)
+            if is_unknown:
+                unknown_aggs.append(aggregation)
+        elif is_unknown:
             suffix = _unknown_sibling_suffix(aggregation)
             if not suffix:
                 return False
-            agg_specs.append((aggregation, suffix, None, is_unknown))
+            specs_by_id[id(aggregation)] = (suffix, None, True)
+            unknown_aggs.append(aggregation)
+        else:
+            specs_by_id[id(aggregation)] = (_known_sibling_suffix(aggregation), None, False)
 
-    if not any(is_unknown for _, _, _, is_unknown in agg_specs):
+    if not unknown_aggs:
         return False
 
     if not rewrite:
         return True
 
-    taken = {ident.name for ident in expression.find_all(exp.Identifier)}
-    internal_aliases: t.List[str] = []
-    for i in range(len(agg_specs)):
-        alias_name = find_new_name(taken, f"_sqlframe_p{i}")
-        taken.add(alias_name)
-        internal_aliases.append(alias_name)
-
-    for (aggregation, _, _, _), internal_alias in zip(agg_specs, internal_aliases):
-        if id(aggregation) in counts_by_id:
-            _, aggregate, count_expr, _ = counts_by_id[id(aggregation)]
-            if aggregate is aggregation:
-                new_body: exp.Expr = count_expr
-            else:
-                aggregate.replace(count_expr)
-                new_body = aggregation.unalias()
-        else:
-            new_body = aggregation.unalias()
-        aggregation.replace(exp.alias_(new_body, internal_alias, quoted=True))
-
-    first_prefix = prefixes[0]
-    typeof_conds = [
-        _is_duckdb_pivot_first_type(f"{first_prefix}_{internal_alias}")
-        for (_, _, _, is_unknown), internal_alias in zip(agg_specs, internal_aliases)
-        if is_unknown
-    ]
+    typeof_conds = [_is_duckdb_pivot_first_type_expr(agg) for agg in unknown_aggs]
     pivot_first_cond = typeof_conds[0]
     for cond in typeof_conds[1:]:
         pivot_first_cond = exp.and_(pivot_first_cond, cond)
 
-    internal_cols = [
-        exp.column(f"{prefix}_{internal_alias}", quoted=True)
-        for prefix in prefixes
-        for internal_alias in internal_aliases
-    ]
-    projections: t.List[exp.Expr] = [exp.Star(except_=internal_cols)]
-    for prefix in prefixes:
-        for (_, public_suffix, fallback, _), internal_alias in zip(agg_specs, internal_aliases):
-            internal_col = exp.column(f"{prefix}_{internal_alias}", quoted=True)
-            public_id = exp.to_identifier(f"{prefix}_{public_suffix}", quoted=True)
-            if fallback is not None:
-                expr: exp.Expr = (
-                    exp.case()
-                    .when(internal_col.is_(exp.null()).not_(), internal_col.copy())
-                    .when(pivot_first_cond.copy(), exp.null())
-                    .else_(fallback.copy())
-                )
-            else:
-                expr = internal_col
-            projections.append(exp.alias_(expr, public_id))
+    def build_cell(aggregation: exp.Expr, prefix: str, cond: exp.Expr) -> t.Tuple[exp.Expr, str]:
+        public_suffix, fallback, _ = specs_by_id[id(aggregation)]
+        public_name = f"{prefix}_{public_suffix}"
+        if fallback is not None:
+            _, aggregate, count_expr, _ = counts_by_id[id(aggregation)]
+            filtered_count = _attach_filter_to_aggregates(count_expr, cond)
+            body = aggregation.unalias()
+            fallback_case = (
+                exp.case().when(pivot_first_cond.copy(), exp.null()).else_(fallback.copy())
+            )
+            if body is aggregate:
+                return exp.Coalesce(this=filtered_count, expressions=[fallback_case]), public_name
+            if type(body) is exp.Cast and body.this is aggregate:
+                wrapped = exp.Cast(this=filtered_count, to=body.to.copy())
+                return exp.Coalesce(this=wrapped, expressions=[fallback_case]), public_name
+            body_copy = body.copy()
+            for node in list(body_copy.find_all(type(aggregate))):
+                if node == aggregate:
+                    node.replace(exp.column("e"))
+                    break
+            e_col = exp.column("e")
+            case_expr = (
+                exp.case()
+                .when(e_col.is_(exp.null()).not_(), body_copy)
+                .when(pivot_first_cond.copy(), exp.null())
+                .else_(fallback.copy())
+            )
+            comp = exp.Comprehension(
+                this=case_expr,
+                expression=exp.to_identifier("e"),
+                iterator=exp.func("LIST_PACK", filtered_count),
+            )
+            arr = exp.Bracket(this=exp.Var(this=""), expressions=[comp], offset=1)
+            return exp.func("LIST_EXTRACT", arr, exp.Literal.number(1)), public_name
 
-    idx = pivots.index(pivot)
-    before_pivots = pivots[: idx + 1]
-    after_pivots = pivots[idx + 1 :]
-    if pivot.args.get("alias"):
-        outer_alias = pivot.args["alias"].copy()
-        pivot.set("alias", None)
-    elif parent.args.get("alias"):
-        outer_alias = exp.TableAlias(this=parent.args["alias"].this.copy())
-    elif isinstance(parent, exp.Table) and parent.this:
-        outer_alias = exp.TableAlias(this=parent.this.copy())
-    else:
-        outer_alias = exp.TableAlias(this=exp.to_identifier("_pivot_wrapper", quoted=True))
+        return _attach_filter_to_aggregates(aggregation.unalias(), cond), public_name
 
-    inner_parent = parent.copy()
-    inner_parent.set("pivots", before_pivots)
-    wrapper_select = exp.select(*projections).from_(inner_parent)
-    wrapper = exp.Subquery(this=wrapper_select, alias=outer_alias, pivots=after_pivots or None)
-    parent.replace(wrapper)
-    return True
+    return desugar_pivot_to_group_by_all(pivot, build_cell)
 
 
 def use_spark_nulls_in_pivots(
