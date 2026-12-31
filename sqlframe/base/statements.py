@@ -545,10 +545,13 @@ def _check_destination_type(
     display_val: exp.Expr,
     session: _BaseSession,
     is_new: bool,
+    has_unknown_lookup: bool = False,
 ) -> None:
     if not target_type or target_type.is_type(UNKNOWN):
         return
     typed_val = typed_val.unalias()
+    if has_unknown_lookup and (not typed_val.type or typed_val.is_type(UNKNOWN)):
+        return
     engine = session.execution_dialect
     # Postgres raises an error for text exceeding `varchar(n)`/`char(n)` (matching Spark INSERT),
     # rather than silently cutting it off like an explicit `CAST(... AS VARCHAR(n))`.
@@ -711,23 +714,24 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 )
 
     problem = next(filter(None, problems), None)
-    if problem and is_new:
-        raise _refuse(problem)
-    if problem:
-        return statement
-    for part, condition in checks:
-        for node in part.walk():
-            unverified = get_unverified_function_difference(
-                node, session, is_condition=condition is not None
-            )
-            if unverified:
-                display = node_map.get(id(node), node)
-                raise _refuse(
-                    f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
-                    f"result on {type(engine).__name__} than in Spark: {unverified}. The "
-                    "statement could then write other rows or values." + ("" if is_new else WAY_OUT)
+    # If we have to leave every lookup unchanged, keep the existing destination checks
+    # but don't apply the verified-function rule to a write we won't change.
+    if not problem:
+        for part, condition in checks:
+            for node in part.walk():
+                unverified = get_unverified_function_difference(
+                    node, session, is_condition=condition is not None
                 )
+                if unverified:
+                    display = node_map.get(id(node), node)
+                    raise _refuse(
+                        f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
+                        f"result on {type(engine).__name__} than in Spark: {unverified}. The "
+                        "statement could then write other rows or values."
+                        + ("" if is_new else WAY_OUT)
+                    )
     if target_types:
+        has_unknown_lookup = bool(problem)
         for col_name, (_, prepared_val, typed_val) in checked_value_entries:
             if col_name is not None:
                 _check_destination_type(
@@ -737,6 +741,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     prepared_val,
                     session,
                     is_new,
+                    has_unknown_lookup,
                 )
         has_update_all, has_insert_all = _get_star_assignments(statement)
         if selects_new_rows and (has_update_all or has_insert_all):
@@ -750,6 +755,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                         node_map.get(id(src_expr), src_expr),
                         session,
                         is_new,
+                        has_unknown_lookup,
                     )
             if has_insert_all:
                 target_items = list(target_types.items())
@@ -773,13 +779,23 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                         node_map.get(id(src_expr), src_expr),
                         session,
                         is_new,
+                        has_unknown_lookup,
                     )
+
+    if problem and is_new:
+        raise _refuse(problem)
+    if problem:
+        return statement
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
     for prepared_float in float_rewrites.values():
         prepared_float.replace(exp.cast(prepared_float.copy(), "double"))
     for prepared_fc in reversed(floor_ceil_rewrites):
         prepared_fc.replace(_rewrite_floor_ceil_nan(prepared_fc))
+    # A function's output name belongs in SELECT, never on the RHS of SET or in VALUES.
+    for _, value, _ in checked_values:
+        if isinstance(value, exp.Alias):
+            value.replace(value.unalias())
     return prepared
 
 

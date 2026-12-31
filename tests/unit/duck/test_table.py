@@ -10,7 +10,7 @@ from importlib.metadata import version
 
 import duckdb
 import pytest
-from sqlglot import Dialect, parse_one
+from sqlglot import Dialect, exp, parse_one
 
 from sqlframe.base.mixins.table_mixins import MergeSupportMixin
 from sqlframe.base.table import LazyExpression, WhenMatched, WhenNotMatched
@@ -20,6 +20,7 @@ from sqlframe.duckdb.table import DuckDBTable
 from tests.statement_checks import (
     READS_TYPES,
     check,
+    check_floor_ceil,
     check_refused,
     get_statements,
     record_sql,
@@ -1862,6 +1863,11 @@ RISKY_IMPLICIT_DESTINATIONS = {
         lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
         "rounds a fraction",
     ),
+    "known fraction alongside an unknown lookup": (
+        lambda t: {"n": t["v"], "x": SAME(t["a"])[0]},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
     "unknown UDF return into INT": (
         lambda t: {"n": SAME(t["d"][0])},
         lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
@@ -2392,16 +2398,21 @@ def test_review_duckdb_like_datediff_dates_and_error_formatting(session, sent):
         assert not re.search(r"\br[0-9a-f]{32}\.", str(error.value))
 
 
-def _create_decision_a_duck_table(session):
-    session._execute("CREATE OR REPLACE MACRO my_udf(v) AS v + 1")
+def _update_sql(session, sql):
+    statement = parse_one(sql, read="spark")
+    assert isinstance(statement, exp.Update)
+    LazyExpression(statement, session).execute()
+
+
+def _create_function_table(session):
     session._execute(
-        "CREATE OR REPLACE TABLE dec_a ("
+        "CREATE OR REPLACE TABLE fn_values ("
         "id INT, x INT, out_n BIGINT, out_d DOUBLE, out_s VARCHAR, out_b BOOLEAN, "
         "out_dt DATE, out_a INT[], a INT[], s_arr VARCHAR[], m MAP(INT, INT), "
         "v DOUBLE, s VARCHAR, dt DATE, ts TIMESTAMP)"
     )
     session._cur.executemany(
-        "INSERT INTO dec_a VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, MAP([1], [?]), ?, ?, ?, ?)",
+        "INSERT INTO fn_values VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, MAP([1], [?]), ?, ?, ?, ?)",
         [
             (
                 1,
@@ -2458,10 +2469,11 @@ def _create_decision_a_duck_table(session):
     )
 
 
-def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, sent):
+def test_duckdb_unverified_stored_values_refused_before_dml(session, sent):
     """Unverified functions in affected stored values must stop the entire write before DML."""
     changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
 
+    session._conn.create_function("my_udf", lambda v: v + 1, ["INTEGER"], "INTEGER")
     # 1. Previously-working unverified functions, macros, UDFs, SQL text, nested calls, unix_seconds.
     # Also verifies DuckDB unix_seconds rounds .7 up (1704412802 vs Spark 1704412801).
     session._execute("SET TimeZone = 'UTC'")
@@ -2495,21 +2507,21 @@ def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, 
         ({"x": lambda t: F.lit(5), "out_s": lambda t: F.md5(t["s"]).cast("string")}, "md5"),
     ]
     for assign_spec, fn_name in unverified_assignments:
-        _create_decision_a_duck_table(session)
-        df = session.table("dec_a")
-        before = stored(session, "dec_a", "*")
+        _create_function_table(session)
+        df = session.table("fn_values")
+        before = stored(session, "fn_values", "*")
         sent.clear()
         with pytest.raises(ValueError, match="no rows were changed") as error:
             df.update({k: fn(df) for k, fn in assign_spec.items()}, where=changing(df)).execute()
         msg = str(error.value)
         assert fn_name in msg and "for affected stored values" in msg, (fn_name, msg)
         assert all(sql.startswith(READS_TYPES) for sql in sent)
-        assert stored(session, "dec_a", "*") == before
+        assert stored(session, "fn_values", "*") == before
 
     # 2. Lookup correction in the assignment itself (condition unchanged: WHERE id = 1) -> refused, 0 partial writes.
-    _create_decision_a_duck_table(session)
-    df = session.table("dec_a")
-    before = stored(session, "dec_a", "*")
+    _create_function_table(session)
+    df = session.table("fn_values")
+    before = stored(session, "fn_values", "*")
     sent.clear()
     with pytest.raises(ValueError, match="no rows were changed.*`md5`.*for affected stored values"):
         df.update(
@@ -2520,14 +2532,22 @@ def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, 
             where=df["id"] == 1,
         ).execute()
     assert all(sql.startswith(READS_TYPES) for sql in sent)
-    assert stored(session, "dec_a", "*") == before
+    assert stored(session, "fn_values", "*") == before
+
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*`sin`.*for affected stored values"):
+        _update_sql(
+            session, "UPDATE fn_values SET x = 7, out_d = abs(sin(a[0] + m[1])) WHERE id = 1"
+        )
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "fn_values", "*") == before
 
     # 3. MERGE: multi-clause update, insert, update_all, and insert_all -> 0 partial writes.
     if HAS_MERGE:
-        _create_decision_a_duck_table(session)
-        session._execute("CREATE TABLE dec_a_src AS SELECT * FROM dec_a")
-        target, src = session.table("dec_a"), session.table("dec_a_src")
-        before = stored(session, "dec_a", "*")
+        _create_function_table(session)
+        session._execute("CREATE TABLE fn_values_src AS SELECT * FROM fn_values")
+        target, src = session.table("fn_values"), session.table("fn_values_src")
+        before = stored(session, "fn_values", "*")
         src_with_md5 = src.select(
             "id",
             "x",
@@ -2562,18 +2582,36 @@ def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, 
                 ],
                 src,
             ),
+            (
+                [
+                    WhenMatched().update(
+                        {"x": F.lit(7), "out_d": F.sin(src["a"][0] + src["m"][1])}
+                    ),
+                    WhenNotMatched().insert({"id": src["id"]}),
+                ],
+                src,
+            ),
+            (
+                [
+                    WhenMatched().update({"x": F.lit(7)}),
+                    WhenNotMatched().insert(
+                        {"id": src["id"], "out_d": F.sin(src["a"][0] + src["m"][1])}
+                    ),
+                ],
+                src,
+            ),
             ([WhenMatched(changing(target)).update_all()], src_with_md5),
             ([WhenNotMatched(changing(src_with_md5)).insert_all()], src_with_md5),
         ]:
             sent.clear()
-            with pytest.raises(ValueError, match="no rows were changed.*`md5`"):
+            with pytest.raises(ValueError, match="no rows were changed.*`(md5|sin)`"):
                 target.merge(s_df, target["id"] == s_df["id"], clauses).execute()
             assert all(sql.startswith(READS_TYPES) for sql in sent)
-            assert stored(session, "dec_a", "*") == before
+            assert stored(session, "fn_values", "*") == before
 
     # 4. Safe controls: verified stored values, independent unchanged assignment, reads, unaffected writes.
-    _create_decision_a_duck_table(session)
-    df = session.table("dec_a")
+    _create_function_table(session)
+    df = session.table("fn_values")
     df.update(
         {
             "x": F.length(df["s"]) + F.ascii(df["s"]) + F.size(df["a"]),
@@ -2582,16 +2620,13 @@ def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, 
         },
         where=changing(df),
     ).execute()
-    LazyExpression(
-        parse_one(
-            "UPDATE dec_a SET out_s = concat(substring(s, 1, 2), '!'), "
-            "out_dt = date_add(dt, 1), out_a = array_append(a, 3) "
-            "WHERE a[0] = 30 AND m[1] = 1",
-            read="spark",
-        ),
+    _update_sql(
         session,
-    ).execute()
-    rows = stored(session, "dec_a", "id, x, out_n, out_d, out_s, out_dt, out_a")
+        "UPDATE fn_values SET out_s = concat(substring(s, 1, 2), '!'), "
+        "out_dt = date_add(dt, 1), out_a = array_append(a, 3) "
+        "WHERE a[0] = 30 AND m[1] = 1",
+    )
+    rows = stored(session, "fn_values", "id, x, out_n, out_d, out_s, out_dt, out_a")
     assert rows[0] == (
         1,
         2 + ord("a") + 2,
@@ -2613,13 +2648,13 @@ def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, 
     assert rows[2] == (9, 0, 0, 0.0, "", datetime.date(2024, 1, 1), [0])
 
     # Independent unchanged assignment alongside a safe changed assignment when WHERE did not change.
-    _create_decision_a_duck_table(session)
-    df = session.table("dec_a")
+    _create_function_table(session)
+    df = session.table("fn_values")
     df.update(
         {"x": df["a"][0] + df["m"][1], "out_d": F.sin(df["v"]) + 0},
         where=df["id"] == 1,
     ).execute()
-    rows_ind = stored(session, "dec_a", "id, x, out_d")
+    rows_ind = stored(session, "fn_values", "id, x, out_d")
     assert (
         rows_ind[0][0] == 1
         and rows_ind[0][1] == 31
@@ -2631,111 +2666,12 @@ def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, 
     assert len(df.select(F.md5(df["s"])).collect()) == 3
     df.update({"out_d": F.sin(df["v"]) + 0}, where=df["id"] == 2).execute()
     df.update({"out_d": F.sin(df["v"]) + 0}, where=F.element_at(df["a"], 1) == 7).execute()
-    rows_unaff = stored(session, "dec_a", "id, out_d")
+    rows_unaff = stored(session, "fn_values", "id, out_d")
     assert rows_unaff[1][1] == pytest.approx(math.sin(4.0))
     assert rows_unaff[2][1] == pytest.approx(math.sin(2.5))
-    LazyExpression(
-        parse_one("UPDATE dec_a SET out_s = md5(s) WHERE id = 2", read="spark"),
-        session,
-    ).execute()
-    assert len(stored(session, "dec_a", "id, out_s")[1][1]) == 32
+    _update_sql(session, "UPDATE fn_values SET out_s = md5(s) WHERE id = 2")
+    assert len(stored(session, "fn_values", "id, out_s")[1][1]) == 32
 
 
-def test_decision_b_duckdb_floor_ceil_extremes_and_bigint_overflow(session, sent):
-    """Owner policy: floor/ceil allow native DuckDB results on ±Inf and out-of-BIGINT doubles while NaN -> 0."""
-    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
-
-    def make_fc_table(name="fc_t"):
-        session._execute(
-            f"CREATE OR REPLACE TABLE {name} ("
-            "id INT, a INT[], m MAP(INT, INT), v DOUBLE, out_d DOUBLE, out_i BIGINT, out_s VARCHAR)"
-        )
-        # Rows 1..10 have a[0]=30 & m[1]=1; row 99 is an untouched control row.
-        session._execute(
-            f"INSERT INTO {name} VALUES "
-            "(1, [30], MAP([1], [1]), CAST('Infinity' AS DOUBLE), 0.0, 0, ''), "
-            "(2, [30], MAP([1], [1]), CAST('-Infinity' AS DOUBLE), 0.0, 0, ''), "
-            "(3, [30], MAP([1], [1]), CAST('NaN' AS DOUBLE), 0.0, 0, ''), "
-            "(4, [30], MAP([1], [1]), NULL, 0.0, 0, ''), "
-            "(5, [30], MAP([1], [1]), 9223372036854774784.0, 0.0, 0, ''), "
-            "(6, [30], MAP([1], [1]), 9223372036854775808.0, 0.0, 0, ''), "
-            "(7, [30], MAP([1], [1]), -9223372036854775808.0, 0.0, 0, ''), "
-            "(8, [30], MAP([1], [1]), -9223372036854777856.0, 0.0, 0, ''), "
-            "(9, [30], MAP([1], [1]), 1e30, 0.0, 0, ''), "
-            "(10, [30], MAP([1], [1]), -1e30, 0.0, 0, ''), "
-            "(11, [30], MAP([1], [1]), 2.7, 0.0, 0, ''), "
-            "(12, [30], MAP([1], [1]), -2.7, 0.0, 0, ''), "
-            "(99, [7], MAP([1], [2]), CAST('Infinity' AS DOUBLE), -1.0, -1, 'keep')"
-        )
-        return session.table(name)
-
-    # 1. Affected DOUBLE stored values: NaN -> 0.0, finite exact, ±Inf/±1e30/2^63 -> native DOUBLE.
-    for fn, expected_11, expected_12 in ((F.floor, 2.0, -3.0), (F.ceil, 3.0, -2.0)):
-        df = make_fc_table()
-        df.update({"out_d": fn(df["v"]) + 0}, where=changing(df)).execute()
-        got = dict(stored(session, "fc_t", "id, out_d"))
-        assert got[1] == float("inf")
-        assert got[2] == float("-inf")
-        assert got[3] == 0.0
-        assert got[4] is None
-        assert got[5] == 9223372036854774784.0
-        assert got[6] == 9223372036854775808.0
-        assert got[7] == -9223372036854775808.0
-        assert got[8] == -9223372036854777856.0
-        assert got[9] == 1e30
-        assert got[10] == -1e30
-        assert got[11] == expected_11
-        assert got[12] == expected_12
-        assert got[99] == -1.0
-
-    # 2. Affected DELETE predicates: floor(v) >= 2^63 selects native +Inf, 2^63, 1e30 and
-    # floor(v) < -2^63 selects native -Inf, -2^63-2048, -1e30 (native DuckDB exception to Spark
-    # ANSI-off clamping and Spark ANSI-on ArithmeticException), while NaN is 0 (not selected!) and
-    # untouched row 99 stays untouched.
-    df = make_fc_table("fc_del")
-    df.delete(changing(df) & (F.floor(df["v"]) >= 9223372036854775808.0)).execute()
-    remaining = [r[0] for r in stored(session, "fc_del", "id")]
-    assert remaining == [2, 3, 4, 5, 7, 8, 10, 11, 12, 99]
-    df.delete(changing(df) & (F.floor(df["v"]) < -9223372036854775808.0)).execute()
-    remaining_neg = [r[0] for r in stored(session, "fc_del", "id")]
-    assert remaining_neg == [3, 4, 5, 7, 11, 12, 99]
-
-    # 3. Storing into BIGINT: in-range values + NaN + NULL succeed; extreme values raise native overflow error (0 rows changed).
-    df_ok = make_fc_table("fc_bi_ok")
-    df_ok.update(
-        {"out_i": F.floor(df_ok["v"]) + 0},
-        where=changing(df_ok) & df_ok["id"].isin(3, 4, 5, 7, 11, 12),
-    ).execute()
-    got_i = dict(stored(session, "fc_bi_ok", "id, out_i"))
-    assert got_i[3] == 0
-    assert got_i[4] is None
-    assert got_i[5] == 9223372036854774784
-    assert got_i[7] == -9223372036854775808
-    assert got_i[11] == 2
-    assert got_i[12] == -3
-    assert got_i[99] == -1
-
-    for bad_id in (1, 2, 6, 8, 9, 10):
-        df_ov = make_fc_table("fc_bi_ov")
-        before_ov = stored(session, "fc_bi_ov", "id, out_i")
-        with pytest.raises(duckdb.ConversionException):
-            df_ov.update(
-                {"out_i": F.floor(df_ov["v"]) + 0},
-                where=changing(df_ov) & (df_ov["id"] == bad_id),
-            ).execute()
-        assert stored(session, "fc_bi_ov", "id, out_i") == before_ov
-
-    # 4. Incompatible VARCHAR destination and scaled floor/ceil STILL refuse before DML (0 writes).
-    df_bad = make_fc_table("fc_bad")
-    before_bad = stored(session, "fc_bad", "id, out_s, out_d")
-    for assign, reason in [
-        ({"out_s": F.floor(df_bad["v"]) + 0}, "as text"),
-        ({"out_d": F.expr(f"floor({df_bad['v'].expression.sql()}, 1)")}, "scale"),
-        ({"out_d": F.expr(f"ceil({df_bad['v'].expression.sql()}, 1)")}, "scale"),
-    ]:
-        sent.clear()
-        with pytest.raises(ValueError, match="no rows were changed") as error:
-            df_bad.update(assign, where=changing(df_bad)).execute()
-        assert reason in str(error.value)
-        assert all(sql.startswith(READS_TYPES) for sql in sent)
-        assert stored(session, "fc_bad", "id, out_s, out_d") == before_bad
+def test_duckdb_floor_ceil_extremes_and_bigint_overflow(session, sent):
+    check_floor_ceil(session, sent, F, duckdb.ConversionException)

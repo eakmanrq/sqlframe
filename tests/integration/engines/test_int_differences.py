@@ -2135,3 +2135,9 @@ def test_stored_value_allowlist_and_floor_ceil_extremes(session):
         get_difference(exp.Cast(this=bad_date_add, to=exp.DataType.build("date")), session)
         is not None
     )
+
+    # 5. Storing floor(double) + 0 into VARCHAR must still be detected as a double-to-text mismatch
+    # even on older SQLGlot versions where Add(Floor(...), 0) has UNKNOWN annotated type.
+    floor_plus_zero = annotate_expr(F.floor("d") + 0, extra_types={"d": ("double", "spark")})
+    diff = get_difference(exp.Cast(this=floor_plus_zero, to=exp.DataType.build("varchar")), session)
+    assert diff is not None and "as text" in diff
