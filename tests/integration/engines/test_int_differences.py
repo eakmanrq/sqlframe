@@ -2068,7 +2068,7 @@ def test_stored_value_allowlist_and_floor_ceil_extremes(session):
         (F.call_function("same", F.col("s")), "same"),
         (F.expr("custom_macro(id)"), "custom_macro"),
     ]
-    if is_duck:
+    if is_duck or is_pg:
         unverified_vals.append((F.unix_seconds("ts"), "unix_seconds"))
     for col, name in unverified_vals:
         reasons = stored_unverified(col)
