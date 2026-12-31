@@ -131,7 +131,7 @@ KNOWN = {
     "map_keys": ("lists", lambda t: F.map_keys(t["m"])[1] == 2, [1]),
     "cast json": (
         "orders2",
-        lambda t: F.expr("CAST(j AS string[])[0] = '\"one\"'"),
+        lambda t: F.expr("CAST(j AS string[])[0] = 'one'"),
         [1],
     ),
 }
@@ -1128,13 +1128,16 @@ DUCKDB_SQL = {
 
 
 @pytest.mark.parametrize("condition, ids", DUCKDB_SQL.values(), ids=DUCKDB_SQL)
-def test_condition_in_sql_of_duckdb(session, condition, ids):
+def test_condition_in_sql_of_duckdb(session, sent, condition, ids):
     session.input_dialect = Dialect.get_or_raise("duckdb")
     assert native(session, condition, "orders2") == ids
     check(session, "orders2", lambda t: F.expr(condition), ids)
     # Next to lookups in Python, which are the same as in Spark for every dialect
     lookups = lambda t: (t["a"][0] != "three") & (t["m"][1] != "three") & (t["j"][0] != '"three"')
-    check(session, "unread", lambda t: lookups(t) & F.expr(condition), ids)
+    if "same(" in condition:
+        check_refused(session, sent, "unread", lambda t: lookups(t) & F.expr(condition), "same")
+    else:
+        check(session, "unread", lambda t: lookups(t) & F.expr(condition), ids)
 
 
 def test_merge_with_source_in_sql_of_duckdb(session):
@@ -2076,7 +2079,12 @@ def test_verified_controls_and_unaffected_writes_still_run(session):
     # Reads (SELECT) and unaffected writes (no lookup / element_at) still allow unverified functions.
     _create_fn_policy_table(session)
     df = session.table("fn_t")
-    assert df.where(F.ln(df["k"]).isNotNull()).select("id").orderBy("id").collect()
+    assert df.where((df["k"] > 0) & F.ln(df["k"]).isNotNull()).select("id").collect() == [(2,)]
+    assert df.where(F.typeof(df["id"]).isNotNull()).select("id").orderBy("id").collect() == [
+        (1,),
+        (2,),
+        (9,),
+    ]
     df.update({"x": F.lit(5)}, where=(df["id"] == 1) & (F.rint(df["v"]) == 3)).execute()
     df.update(
         {"x": F.lit(7)},
