@@ -2105,3 +2105,157 @@ def test_pivot_integer_cast_first_ignore_nulls_and_wide_threshold_strategies(
         assert [
             (d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_wn}").fetchall()
         ] == expected_schema
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+def test_pivot_integer_cast_decimal_string_alias_and_float32_precision(
+    duckdb_session: DuckDBSession, qualify, registered, cast_kw
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cdec_str AS SELECT * FROM "
+        "(VALUES (3.9::DOUBLE, CAST(0.50 AS DECIMAL(3, 2))), "
+        "(7.8::DOUBLE, CAST(0.20 AS DECIMAL(3, 2)))) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_ctxt_dist AS SELECT * FROM "
+        "(VALUES (3.9::DOUBLE, '0.5'), (7.8::DOUBLE, '0.50')) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cflt AS SELECT * FROM "
+        "(VALUES (3.9::DOUBLE, CAST(0.1 AS FLOAT)), (7.8::DOUBLE, CAST(0.2 AS FLOAT))) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cdbl AS SELECT * FROM "
+        "(VALUES (3.9::DOUBLE, CAST(0.1 AS DOUBLE)), (7.8::DOUBLE, CAST(0.2 AS DOUBLE))) AS v(x, y)"
+    )
+    if registered:
+        for tbl in ("t_cdec_str", "t_ctxt_dist", "t_cflt", "t_cdbl"):
+            duckdb_session.catalog.add_table(tbl, duckdb_session.catalog.get_columns(tbl))
+
+    for tbl, in_clause, expected, cols in (
+        (
+            "t_cdec_str",
+            "'0.50' AS a, 0.20 AS b",
+            [(3, 7)],
+            [("a", "INTEGER"), ("b", "INTEGER")],
+        ),
+        (
+            "t_cdec_str",
+            "0.5 AS a, 0.50 AS b",
+            [(3, 3)],
+            [("a", "INTEGER"), ("b", "INTEGER")],
+        ),
+        (
+            "t_ctxt_dist",
+            "0.5 AS a, 0.50 AS b",
+            [(3, 7)],
+            [("a", "INTEGER"), ("b", "INTEGER")],
+        ),
+        (
+            "t_cflt",
+            "1.0 / 10.0 AS b",
+            [(3,)],
+            [("b", "INTEGER")],
+        ),
+        (
+            "t_cflt",
+            "0.1 AS a, 0.10 AS b, 0.10000000894069672 AS c",
+            [(3, 3, None)],
+            [("a", "INTEGER"), ("b", "INTEGER"), ("c", "INTEGER")],
+        ),
+        (
+            "t_cdbl",
+            "CAST(0.1 AS FLOAT) AS f, 1.0 / 10.0 AS d",
+            [(None, 3)],
+            [("f", "INTEGER"), ("d", "INTEGER")],
+        ),
+    ):
+        q = f"SELECT * FROM {tbl} PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({in_clause}))"
+        df = duckdb_session.sql(q, qualify=qualify)
+        assert [tuple(r) for r in df.collect()] == expected
+        sqls = [df.sql(dialect="duckdb", optimize=False)]
+        if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+            sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+        for sql in sqls:
+            assert conn.execute(sql).fetchall() == expected
+            assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql}").fetchall()] == cols
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+def test_pivot_integer_cast_coalesce_first_filter_presence_separation(
+    duckdb_session: DuckDBSession, qualify, registered, cast_kw
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_ccf AS SELECT * FROM "
+        "(VALUES (2.9::DOUBLE, 9), (3.9::DOUBLE, 9)) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_ccf3 AS SELECT * FROM "
+        "(VALUES (CAST(NULL AS DOUBLE), 9), (6.9::DOUBLE, 10)) AS v(x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_ccfg AS SELECT * FROM "
+        "(VALUES (1, 2.9::DOUBLE, 9), (2, CAST(NULL AS DOUBLE), 9), (2, 6.9::DOUBLE, 10)) "
+        "AS v(g, x, y)"
+    )
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_ccfs AS SELECT * FROM "
+        "(VALUES (2.9::DOUBLE, 'a', 9), (3.9::DOUBLE, 'b', 9)) AS v(x, s, y)"
+    )
+    if registered:
+        for tbl in ("t_ccf", "t_ccf3", "t_ccfg", "t_ccfs"):
+            duckdb_session.catalog.add_table(tbl, duckdb_session.catalog.get_columns(tbl))
+
+    try:
+        conn.execute("SET pivot_filter_threshold=1")
+        df = duckdb_session.sql(
+            f"SELECT * FROM t_ccf PIVOT ("
+            f"{cast_kw}(COALESCE(FIRST(x) FILTER (WHERE x < 4), -1.9) AS INT) "
+            "FOR y IN (9 AS k9, 10 AS k10))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df.collect()] == [(2, None)]
+        sql_raw = df.sql(dialect="duckdb", optimize=False)
+        assert conn.execute(sql_raw).fetchall() == [(2, None)]
+        assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_raw}").fetchall()] == [
+            ("k9", "INTEGER"),
+            ("k10", "INTEGER"),
+        ]
+
+        df3 = duckdb_session.sql(
+            f"SELECT * FROM t_ccf3 PIVOT ("
+            f"{cast_kw}(COALESCE(FIRST(x) FILTER (WHERE x < 4), -1.9) AS INT) "
+            "FOR y IN (9 AS k9, 10 AS k10, 11 AS k11))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df3.collect()] == [(-1, -1, None)]
+
+        df_g = duckdb_session.sql(
+            f"SELECT * FROM t_ccfg PIVOT ("
+            f"{cast_kw}(COALESCE(FIRST(x) FILTER (WHERE x < 4), -1.9) AS INT) "
+            "FOR y IN (9 AS k9, 10 AS k10, 11 AS k11)) ORDER BY g",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df_g.collect()] == [(1, 2, None, None), (2, -1, -1, None)]
+
+        df_s = duckdb_session.sql(
+            f"SELECT * FROM t_ccfs PIVOT ("
+            f"{cast_kw}(COALESCE(FIRST(x) FILTER (WHERE x < 4), -1.9) AS INT) AS c1, "
+            "MAX(s) AS m FOR y IN (9 AS k9, 10 AS k10))",
+            qualify=qualify,
+        )
+        assert [tuple(r) for r in df_s.collect()] == [(2, "b", -1, None)]
+    finally:
+        conn.execute("SET pivot_filter_threshold=20")

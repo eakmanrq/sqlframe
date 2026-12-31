@@ -17,6 +17,9 @@ from sqlglot import exp
 
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.transforms import (
+    _aggregate_is_null_preserving,
+    _find_or_add_presence_agg,
+    _is_duckdb_pivot_first_type_expr,
     _top_level_aggregates,
     fold_pivot_in_constants,
     wrap_pivot_preserving_native,
@@ -256,15 +259,25 @@ def _lift_unknown_pivot_casts(
             continue
 
         inner_agg_exprs: t.List[exp.Expr] = []
-        # Each entry: (orig_agg, template_or_None, [(placeholder_name, inner_agg_index), ...])
-        agg_specs: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr], t.List[t.Tuple[str, int]]]] = []
+        # Each entry: (orig_agg, template_or_None, [(placeholder_name, inner_agg_index), ...], is_internal, is_null_pres)
+        agg_specs: t.List[
+            t.Tuple[exp.Expr, t.Optional[exp.Expr], t.List[t.Tuple[str, int]], bool, bool]
+        ] = []
         placeholder_counter = 0
 
         for agg in pivot.expressions:
+            is_internal = bool(
+                agg.meta.get("spark_internal_agg")
+                or (isinstance(agg, exp.Alias) and agg.this.meta.get("spark_internal_agg"))
+            )
+            _, is_null_pres = _aggregate_is_null_preserving(pivot, agg)
             if id(agg) not in lifted_agg_ids:
                 idx = len(inner_agg_exprs)
-                inner_agg_exprs.append(agg.unalias().copy())
-                agg_specs.append((agg, None, [("", idx)]))
+                copied = agg.unalias().copy()
+                if is_internal:
+                    copied.meta["spark_internal_agg"] = True
+                inner_agg_exprs.append(copied)
+                agg_specs.append((agg, None, [("", idx)], is_internal, is_null_pres))
                 continue
 
             template = agg.unalias().copy()
@@ -272,7 +285,7 @@ def _lift_unknown_pivot_casts(
             if not top_aggs:
                 idx = len(inner_agg_exprs)
                 inner_agg_exprs.append(agg.unalias().copy())
-                agg_specs.append((agg, None, [("", idx)]))
+                agg_specs.append((agg, None, [("", idx)], is_internal, is_null_pres))
                 continue
 
             placeholders: t.List[t.Tuple[str, int]] = []
@@ -287,39 +300,90 @@ def _lift_unknown_pivot_casts(
                 else:
                     agg_node.replace(ph_col)
                 placeholders.append((ph_name, idx))
-            agg_specs.append((agg, template, placeholders))
+            agg_specs.append((agg, template, placeholders, is_internal, is_null_pres))
+
+        pivot_mode = pivot.args.get("spark_pivot_mode")
+        needs_presence = (
+            bool(pivot.args.get("spark_pivot"))
+            and pivot_mode != "cond_agg"
+            and any(
+                template is not None and (not is_internal) and (not is_null_pres)
+                for _, template, _, is_internal, is_null_pres in agg_specs
+            )
+        )
+        pres_idx: t.Optional[int] = (
+            _find_or_add_presence_agg(inner_agg_exprs) if needs_presence else None
+        )
 
         def build_post_projections(
             buckets: t.Sequence[t.Tuple[str, str]],
             agg_aliases: t.Sequence[str],
             _pivot: exp.Pivot = pivot,
             _agg_specs: t.Sequence[
-                t.Tuple[exp.Expr, t.Optional[exp.Expr], t.List[t.Tuple[str, int]]]
+                t.Tuple[exp.Expr, t.Optional[exp.Expr], t.List[t.Tuple[str, int]], bool, bool]
             ] = agg_specs,
+            _pivot_mode: t.Optional[str] = pivot_mode,
+            _pres_idx: t.Optional[int] = pres_idx,
         ) -> t.Sequence[t.Tuple[exp.Expr, str]]:
+            def _raw_expr_for(
+                v_alias: str,
+                template: t.Optional[exp.Expr],
+                placeholders: t.Sequence[t.Tuple[str, int]],
+            ) -> exp.Expr:
+                if template is None:
+                    return exp.column(f"{v_alias}_{agg_aliases[placeholders[0][1]]}", quoted=True)
+                expr = template.copy()
+                repl_map = {
+                    ph_name: exp.column(f"{v_alias}_{agg_aliases[idx]}", quoted=True)
+                    for ph_name, idx in placeholders
+                }
+                if isinstance(expr, exp.Column) and not expr.table and expr.name in repl_map:
+                    return repl_map[expr.name].copy()
+                for col in list(expr.find_all(exp.Column)):
+                    if not col.table and col.name in repl_map:
+                        col.replace(repl_map[col.name].copy())
+                return expr
+
+            pivot_first_cond: t.Optional[exp.Expr] = None
+            if _pres_idx is not None and _pivot_mode != "pivot_first" and buckets:
+                first_v = buckets[0][0]
+                typeof_conds = [
+                    _is_duckdb_pivot_first_type_expr(_raw_expr_for(first_v, template, placeholders))
+                    for _, template, placeholders, is_internal, _ in _agg_specs
+                    if not is_internal
+                ]
+                if typeof_conds:
+                    pivot_first_cond = typeof_conds[0]
+                    for cond in typeof_conds[1:]:
+                        pivot_first_cond = exp.and_(pivot_first_cond, cond)
+
             projections: t.List[t.Tuple[exp.Expr, str]] = []
             for v_alias, pub_prefix in buckets:
-                for orig_agg, template, placeholders in _agg_specs:
+                for orig_agg, template, placeholders, is_internal, is_null_pres in _agg_specs:
                     pub_name = _pivot_public_name(_pivot, orig_agg, pub_prefix)
-                    if template is None:
-                        idx = placeholders[0][1]
-                        expr: exp.Expr = exp.column(f"{v_alias}_{agg_aliases[idx]}", quoted=True)
-                    else:
-                        expr = template.copy()
-                        repl_map = {
-                            ph_name: exp.column(f"{v_alias}_{agg_aliases[idx]}", quoted=True)
-                            for ph_name, idx in placeholders
-                        }
-                        if (
-                            isinstance(expr, exp.Column)
-                            and not expr.table
-                            and expr.name in repl_map
-                        ):
-                            expr = repl_map[expr.name].copy()
+                    raw_expr = _raw_expr_for(v_alias, template, placeholders)
+                    if (
+                        _pres_idx is not None
+                        and template is not None
+                        and not is_internal
+                        and not is_null_pres
+                    ):
+                        pres_gt_zero = exp.GT(
+                            this=exp.column(f"{v_alias}_{agg_aliases[_pres_idx]}", quoted=True),
+                            expression=exp.Literal.number(0),
+                        )
+                        if _pivot_mode == "pivot_first" or pivot_first_cond is None:
+                            expr: exp.Expr = exp.case().when(pres_gt_zero, raw_expr)
                         else:
-                            for col in list(expr.find_all(exp.Column)):
-                                if not col.table and col.name in repl_map:
-                                    col.replace(repl_map[col.name].copy())
+                            expr = exp.case().when(
+                                exp.or_(
+                                    pres_gt_zero,
+                                    exp.Not(this=exp.Paren(this=pivot_first_cond.copy())),
+                                ),
+                                raw_expr,
+                            )
+                    else:
+                        expr = raw_expr
                     projections.append((expr, pub_name))
             return projections
 
