@@ -97,6 +97,8 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
             exp.RegexpExtractAll: texts,
             exp.RegexpSplit: texts,
         }
+        if hasattr(exp, "Cardinality"):
+            self.expression_metadata[exp.Cardinality] = {"returns": exp.DataType.Type.INT}
         if session._is_duckdb:
             # SQLGlot merges the types of `x` and `path` in `x -> path`. For any `x`, DuckDB returns
             # JSON or, if the path has a wildcard, an array.
@@ -107,6 +109,8 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
         name = function.name.upper()
         if name == "REGEXP_SPLIT_TO_ARRAY":
             return exp.DataType.build("ARRAY<VARCHAR>")
+        if name == "CARDINALITY":
+            return exp.DataType.build("INT")
         if self._session._is_duckdb and name in ("GENERATE_SERIES", "LIST_SORT"):
             element = self._get_content_types(function)[0] if name == "LIST_SORT" else None
             return _array_of(element)
@@ -483,7 +487,7 @@ def _is_in_json_of_array(chain: t.List[exp.Bracket]) -> bool:
 
 def _look_up_json_in_array(
     chain: t.List[exp.Bracket], typed: t.List[exp.Bracket], session: _BaseSession
-) -> t.Tuple[exp.Expr, exp.Expr, int]:
+) -> t.Tuple[exp.Expr, t.List[exp.Bracket], t.List[t.List[exp.Bracket]], int]:
     """
     Write lookups such as `js[0][1]` for Postgres.
 
@@ -495,24 +499,39 @@ def _look_up_json_in_array(
     keys = (number for number, lookup in enumerate(typed) if not _has_number(lookup))
     max_dimensions = next(keys, len(typed))
     results: t.List[exp.Expr] = []
+    first_array_brackets: t.List[exp.Bracket] = []
+    all_array_brackets: t.List[t.List[exp.Bracket]] = []
     for dimensions in range(max_dimensions, 0, -1):
         result = chain[-1].copy()
-        for number, lookup in enumerate(_get_chain(result)):
+        branch_chain = _get_chain(result)
+        array_brackets = branch_chain[:dimensions]
+        if not first_array_brackets:
+            first_array_brackets = array_brackets
+        all_array_brackets.append(array_brackets)
+        for number, lookup in enumerate(branch_chain):
             if number < dimensions:
                 _count_from_one(lookup, session)
             else:
                 lookup.set("offset", 1)  # JSON counts from 0, so this keeps the number.
             if number == dimensions:
                 # Only JSONB has positions.
-                part = exp.cast(lookup.this.unnest(), "jsonb") if is_json else lookup.this.unnest()
+                part = (
+                    exp.cast(lookup.this.unnest(), "jsonb", copy=False)
+                    if is_json
+                    else lookup.this.unnest()
+                )
                 lookup.set("this", exp.paren(part, copy=False))
             elif number:
                 lookup.set("this", lookup.this.unnest())
         is_cast = is_json and dimensions < len(chain)
-        results.append(exp.cast(result, "json") if is_cast else result)
-    replacement = exp.func("COALESCE", *results) if len(results) > 1 else exp.paren(results[0])
+        results.append(exp.cast(result, "json", copy=False) if is_cast else result)
+    replacement = (
+        exp.func("COALESCE", *results, copy=False)
+        if len(results) > 1
+        else exp.paren(results[0], copy=False)
+    )
     chain[-1].replace(replacement)
-    return replacement, results[0], max_dimensions
+    return replacement, first_array_brackets, all_array_brackets, max_dimensions
 
 
 def _unwrap_parens(expr: exp.Expr) -> exp.Expr:
@@ -538,6 +557,51 @@ def _ensure_one_based(lookup: exp.Bracket, session: _BaseSession) -> None:
         _count_from_one(lookup, session)
     lookup.set("offset", session.execution_dialect.INDEX_OFFSET)
     lookup.set("source_offset", None)
+
+
+def _postgres_lower_position(array: exp.Expr, dim: int, one_based_pos: exp.Expr) -> exp.Expr:
+    """Offset a 1-based Spark position by `ARRAY_LOWER(array, dim)` for custom lower bounds."""
+    lower = exp.Anonymous(this="ARRAY_LOWER", expressions=[array.copy(), exp.Literal.number(dim)])
+    if one_based_pos.is_int:
+        delta = one_based_pos.to_py() - 1
+        if delta == 0:
+            return lower
+        return exp.Add(this=lower, expression=exp.Literal.number(delta))
+    delta_expr = exp.Sub(
+        this=exp.paren(one_based_pos.copy(), copy=False),
+        expression=exp.Literal.number(1),
+    )
+    return exp.Add(this=lower, expression=delta_expr)
+
+
+def _multidim_runtime_error(
+    array: exp.Expr, detail: str, ndims_expr: exp.Expr, session: _BaseSession
+) -> exp.Expr:
+    """Build a Postgres runtime error message for multidimensional arrays with unreliable attndims."""
+    col = array.sql(session.input_dialect)
+    prefix = (
+        f"SQLFrame Postgres runtime guard stopped this statement because `{col}` {detail} (ndims="
+    )
+    suffix = (
+        "). Rows from this statement were rolled back; if inside an open transaction, roll back "
+        "the transaction. Declare array dimensions on the table or use F.element_at() / explicit "
+        "Postgres indexing to avoid runtime aborts."
+    )
+    return exp.DPipe(
+        this=exp.DPipe(this=exp.Literal.string(prefix), expression=ndims_expr.copy()),
+        expression=exp.Literal.string(suffix),
+    )
+
+
+def _get_size_array(node: exp.Expr) -> t.Optional[exp.Expr]:
+    """Return the array argument of `size(v)` or `cardinality(v)` across SQLGlot versions."""
+    if isinstance(node, exp.ArraySize) or (
+        hasattr(exp, "Cardinality") and isinstance(node, exp.Cardinality)
+    ):
+        return node.this
+    if isinstance(node, exp.Anonymous) and node.name.upper() == "CARDINALITY" and node.expressions:
+        return node.expressions[0]
+    return None
 
 
 def _get_null_check(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
@@ -594,20 +658,16 @@ def _wrap_multidim_null_check(
     check_node.replace(exp.paren(case, copy=False))
 
 
-def _guard_multidim_subscript(lookup: exp.Bracket, array: exp.Expr, dims: int) -> None:
+def _guard_multidim_subscript(
+    lookup: exp.Bracket, array: exp.Expr, dims: int, session: _BaseSession
+) -> None:
     """
     Abort the statement atomically with 0 rows changed if a Postgres array with unreliable
     `attndims` actually has more than `dims` dimensions at runtime, while leaving 1D (or `dims`-D)
     arrays, NULL arrays, and empty arrays untouched.
     """
     ndims = exp.Anonymous(this="ARRAY_NDIMS", expressions=[array.copy()])
-    error_msg = exp.DPipe(
-        this=exp.DPipe(
-            this=exp.Literal.string(f"SQLFrame: array has more than {dims} dimension(s) (ndims="),
-            expression=ndims.copy(),
-        ),
-        expression=exp.Literal.string(")"),
-    )
+    error_msg = _multidim_runtime_error(array, f"has more than {dims} dimension(s)", ndims, session)
     guarded = exp.Case(
         ifs=[
             exp.If(
@@ -620,29 +680,56 @@ def _guard_multidim_subscript(lookup: exp.Bracket, array: exp.Expr, dims: int) -
     lookup.set("expressions", [guarded])
 
 
+def _get_unnest_arrays(select: exp.Select) -> t.List[exp.Expr]:
+    """Return array expressions passed to `UNNEST(...)` in a `SELECT`'s `FROM` or `JOIN` clauses."""
+    arrays: t.List[exp.Expr] = []
+    sources: t.List[exp.Expr] = []
+    if select.args.get("from_"):
+        sources.append(select.args["from_"])
+    sources.extend(select.args.get("joins") or [])
+    for source in sources:
+        for node in source.walk(prune=lambda n: isinstance(n, exp.Select)):
+            if isinstance(node, exp.Explode) and node.this is not None:
+                arrays.append(node.this)
+            elif isinstance(node, exp.Unnest) and node.expressions:
+                arrays.extend(node.expressions)
+    return arrays
+
+
 def _protect_postgres_multidimensional(
     checks: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr]]],
-    json_chains: t.Dict[int, t.Tuple[exp.Expr, exp.Expr, int, t.List[exp.Bracket]]],
+    json_chains: t.Dict[
+        int,
+        t.Tuple[
+            exp.Expr, t.List[exp.Bracket], t.List[t.List[exp.Bracket]], int, t.List[exp.Bracket]
+        ],
+    ],
     node_map: t.Dict[int, exp.Expr],
     session: _BaseSession,
 ) -> None:
     """
     Protect checked Postgres statements against arrays whose runtime dimensionality exceeds what
-    `pg_attribute.attndims` reports (CTAS, saveAsTable, LIKE, or 2D values inserted into `T[]`).
+    `pg_attribute.attndims` reports (CTAS, saveAsTable, LIKE, or 2D values inserted into `T[]`),
+    and adjust Postgres array subscripts for non-default lower bounds (`ARRAY_LOWER`).
     """
     size_nodes: t.List[exp.Expr] = []
     overlap_nodes: t.List[t.Tuple[exp.Expr, t.List[exp.Expr]]] = []
+    unnest_selects: t.List[t.Tuple[exp.Select, t.List[exp.Expr]]] = []
+    contains_nodes: t.List[t.Tuple[exp.Expr, exp.Expr]] = []
+    join_nodes: t.List[t.Tuple[exp.Expr, exp.Expr]] = []
     bracket_entries: t.List[
         t.Tuple[str, t.Any]
     ] = []  # ("json", ...) or ("array", (prepared_chain, typed_chain))
     seen_brackets: t.Set[int] = set()
+    seen_selects: t.Set[int] = set()
 
     for part, _ in checks:
         for node in part.walk():
+            size_arr = _get_size_array(node)
             if (
-                isinstance(node, exp.ArraySize)
-                and node.this.is_type(ARRAY)
-                and not _is_known_1d_array(node.this)
+                size_arr is not None
+                and size_arr.is_type(ARRAY)
+                and not _is_known_1d_array(size_arr)
             ):
                 prepared_node = node_map.get(id(node))
                 if prepared_node is not None:
@@ -660,6 +747,50 @@ def _protect_postgres_multidimensional(
                     ]
                     if ops:
                         overlap_nodes.append((prepared_node, ops))
+            elif isinstance(node, exp.Select) and id(node) not in seen_selects:
+                typed_arrs = [
+                    arr
+                    for arr in _get_unnest_arrays(node)
+                    if arr.is_type(ARRAY) and not _is_known_1d_array(arr)
+                ]
+                if typed_arrs:
+                    prepared_select = node_map.get(id(node))
+                    if isinstance(prepared_select, exp.Select):
+                        prep_arrs = _get_unnest_arrays(prepared_select)
+                        if prep_arrs:
+                            seen_selects.add(id(node))
+                            unnest_selects.append((prepared_select, prep_arrs))
+            elif (
+                isinstance(node, exp.ArrayContains)
+                and node.this.is_type(ARRAY)
+                and not _is_known_1d_array(node.this)
+            ):
+                prepared_node = node_map.get(id(node))
+                if isinstance(prepared_node, exp.ArrayContains):
+                    contains_nodes.append((prepared_node, prepared_node.this))
+            elif (
+                isinstance(node, exp.EQ)
+                and isinstance(node.expression, exp.Anonymous)
+                and node.expression.name.upper() == "ANY"
+                and node.expression.expressions
+                and node.expression.expressions[0].is_type(ARRAY)
+                and not _is_known_1d_array(node.expression.expressions[0])
+            ):
+                prepared_node = node_map.get(id(node))
+                if (
+                    isinstance(prepared_node, exp.EQ)
+                    and isinstance(prepared_node.expression, exp.Anonymous)
+                    and prepared_node.expression.expressions
+                ):
+                    contains_nodes.append((prepared_node, prepared_node.expression.expressions[0]))
+            elif (
+                isinstance(node, exp.ArrayToString)
+                and node.this.is_type(ARRAY)
+                and not _is_known_1d_array(node.this)
+            ):
+                prepared_node = node_map.get(id(node))
+                if isinstance(prepared_node, exp.ArrayToString):
+                    join_nodes.append((prepared_node, prepared_node.this))
             elif isinstance(node, exp.Bracket) and id(node) not in seen_brackets:
                 typed_chain = _get_chain(node)
                 seen_brackets.update(id(b) for b in typed_chain)
@@ -677,9 +808,11 @@ def _protect_postgres_multidimensional(
                             ("array", (t.cast(t.List[exp.Bracket], prepared_chain), typed_chain))
                         )
 
-    # Rewrite ArraySize & ArrayOverlaps first (innermost first) so outer lookups see updated ASTs.
+    # Rewrite size/cardinality, overlaps, unnest, contains, and join first (innermost first).
     for prepared_size in reversed(size_nodes):
-        arr = prepared_size.this
+        arr = _get_size_array(prepared_size)
+        if arr is None:
+            continue
         exact_size = exp.func(
             "COALESCE",
             exp.Anonymous(this="ARRAY_LENGTH", expressions=[arr.copy(), exp.Literal.number(1)]),
@@ -698,14 +831,8 @@ def _protect_postgres_multidimensional(
             if len(ndims_exprs) == 1
             else exp.func("COALESCE", *(nd.copy() for nd in ndims_exprs))
         )
-        err = exp.DPipe(
-            this=exp.DPipe(
-                this=exp.Literal.string(
-                    "SQLFrame: arrays_overlap on multidimensional array (ndims="
-                ),
-                expression=ndims_any,
-            ),
-            expression=exp.Literal.string(")"),
+        err = _multidim_runtime_error(
+            ops[0], "has more than 1 dimension(s) in `arrays_overlap`", ndims_any, session
         )
         guarded_overlap = exp.Case(
             ifs=[exp.If(this=cond, true=exp.cast(err, "boolean"))],
@@ -713,35 +840,106 @@ def _protect_postgres_multidimensional(
         )
         prepared_overlap.replace(exp.paren(guarded_overlap, copy=False))
 
+    for prepared_select, prep_arrs in reversed(unnest_selects):
+        cond = None
+        ndims_exprs = [exp.Anonymous(this="ARRAY_NDIMS", expressions=[a.copy()]) for a in prep_arrs]
+        for nd in ndims_exprs:
+            gt = exp.GT(this=nd, expression=exp.Literal.number(1))
+            cond = gt if cond is None else exp.Or(this=cond, expression=gt)
+        ndims_any = (
+            ndims_exprs[0].copy()
+            if len(ndims_exprs) == 1
+            else exp.func("COALESCE", *(nd.copy() for nd in ndims_exprs))
+        )
+        err = _multidim_runtime_error(
+            prep_arrs[0], "has more than 1 dimension(s) in `UNNEST`", ndims_any, session
+        )
+        guard_pred = exp.Case(
+            ifs=[exp.If(this=cond, true=exp.cast(err, "boolean"))],
+            default=exp.Boolean(this=True),
+        )
+        existing_where = prepared_select.args.get("where")
+        if existing_where is not None and existing_where.this is not None:
+            existing_where.set(
+                "this", exp.And(this=existing_where.this.copy(), expression=guard_pred)
+            )
+        else:
+            prepared_select.set("where", exp.Where(this=guard_pred))
+
+    for prepared_contains, arr in reversed(contains_nodes):
+        ndims = exp.Anonymous(this="ARRAY_NDIMS", expressions=[arr.copy()])
+        err = _multidim_runtime_error(
+            arr, "has more than 1 dimension(s) in `array_contains`", ndims, session
+        )
+        guarded_contains = exp.Case(
+            ifs=[
+                exp.If(
+                    this=exp.GT(this=ndims, expression=exp.Literal.number(1)),
+                    true=exp.cast(err, "boolean"),
+                )
+            ],
+            default=prepared_contains.copy(),
+        )
+        prepared_contains.replace(exp.paren(guarded_contains, copy=False))
+
+    for prepared_join, arr in reversed(join_nodes):
+        ndims = exp.Anonymous(this="ARRAY_NDIMS", expressions=[arr.copy()])
+        err = _multidim_runtime_error(
+            arr, "has more than 1 dimension(s) in `array_join`", ndims, session
+        )
+        guarded_join = exp.Case(
+            ifs=[
+                exp.If(
+                    this=exp.GT(this=ndims, expression=exp.Literal.number(1)),
+                    true=exp.cast(exp.cast(err, "int"), "text"),
+                )
+            ],
+            default=prepared_join.copy(),
+        )
+        prepared_join.replace(exp.paren(guarded_join, copy=False))
+
     # Process bracket chains innermost first so nested lookups (e.g. a[v[0]]) compose cleanly.
     for kind, payload in reversed(bracket_entries):
         if kind == "json":
-            replacement, first_result, max_dims, typed_chain = payload
+            replacement, first_array_brackets, all_array_brackets, max_dims, typed_chain = payload
             if _is_known_1d_array(typed_chain[0].this):
                 continue
-            first_chain = _get_chain(first_result)
-            array = _unwrap_parens(first_chain[0].this)
+            array = _unwrap_parens(first_array_brackets[0].this)
+            positions = [b.expressions[0].copy() for b in first_array_brackets]
+            for branch_brackets in all_array_brackets:
+                branch_arr = _unwrap_parens(branch_brackets[0].this)
+                for dim, bracket in enumerate(branch_brackets, 1):
+                    bracket.set(
+                        "expressions",
+                        [_postgres_lower_position(branch_arr, dim, bracket.expressions[0])],
+                    )
             null_check = (
                 _get_null_check(replacement) if all(_has_number(b) for b in typed_chain) else None
             )
             if null_check is not None:
                 check_node, is_null = null_check
-                positions = [b.expressions[0] for b in first_chain[:max_dims]]
                 _wrap_multidim_null_check(check_node, is_null, array, positions)
             else:
-                _guard_multidim_subscript(first_chain[max_dims - 1], array, max_dims)
+                _guard_multidim_subscript(
+                    first_array_brackets[max_dims - 1], array, max_dims, session
+                )
         else:
             prepared_chain, _ = payload
             for bracket in prepared_chain:
                 _ensure_one_based(bracket, session)
             array = _unwrap_parens(prepared_chain[0].this)
+            positions = [b.expressions[0].copy() for b in prepared_chain]
+            for dim, bracket in enumerate(prepared_chain, 1):
+                bracket.set(
+                    "expressions",
+                    [_postgres_lower_position(array, dim, bracket.expressions[0])],
+                )
             null_check = _get_null_check(prepared_chain[-1])
             if null_check is not None:
                 check_node, is_null = null_check
-                positions = [b.expressions[0] for b in prepared_chain]
                 _wrap_multidim_null_check(check_node, is_null, array, positions)
             else:
-                _guard_multidim_subscript(prepared_chain[-1], array, len(prepared_chain))
+                _guard_multidim_subscript(prepared_chain[-1], array, len(prepared_chain), session)
 
 
 def _rewrite_char_class(
@@ -842,6 +1040,7 @@ def _check_destination_type(
 ) -> None:
     if not target_type or target_type.is_type(UNKNOWN):
         return
+    typed_val = typed_val.unalias()
     if has_unknown_lookup and (not typed_val.type or typed_val.is_type(UNKNOWN)):
         return
     engine = session.execution_dialect
@@ -921,10 +1120,23 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 typed_lookup.meta[DIFFERENCE] = (
                     "positions start at 1 there, and SQLFrame only converts plain numbers"
                 )
-    json_chains: t.Dict[int, t.Tuple[exp.Expr, exp.Expr, int, t.List[exp.Bracket]]] = {}
+    json_chains: t.Dict[
+        int,
+        t.Tuple[
+            exp.Expr, t.List[exp.Bracket], t.List[t.List[exp.Bracket]], int, t.List[exp.Bracket]
+        ],
+    ] = {}
     for chain, typed_chain in reversed(chains):
-        replacement, first_result, max_dims = _look_up_json_in_array(chain, typed_chain, session)
-        json_chains[id(typed_chain[-1])] = (replacement, first_result, max_dims, typed_chain)
+        replacement, first_brackets, all_brackets, max_dims = _look_up_json_in_array(
+            chain, typed_chain, session
+        )
+        json_chains[id(typed_chain[-1])] = (
+            replacement,
+            first_brackets,
+            all_brackets,
+            max_dims,
+            typed_chain,
+        )
     conditions, values = (
         list(zip(get_parts(statement), get_parts(prepared), parts))
         for get_parts, parts in zip((_get_conditions, _get_values), typed_parts)
