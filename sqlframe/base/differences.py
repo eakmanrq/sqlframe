@@ -127,6 +127,8 @@ _STRPTIME_PARTS: t.Dict[str, t.Tuple[str, str]] = {
 }
 # Functions that read trailing spaces of Postgres fixed-width CHAR(n) columns differently from Spark.
 CHAR_SENSITIVE_FUNCS = (
+    exp.Lower,
+    exp.Upper,
     exp.Length,
     exp.Concat,
     exp.ConcatWs,
@@ -214,6 +216,8 @@ def _get_shared_difference(
     node: exp.Expr, condition: t.Optional[exp.Expr], is_duckdb: bool
 ) -> t.Optional[str]:
     name = _get_name(node)
+    if isinstance(node, (exp.Like, exp.ILike)):
+        return _get_like_difference(node, is_duckdb)
     if _is_wrong_slice(node):
         return "`slice` can return more or fewer elements"
     is_split = isinstance(node, exp.RegexpSplit) or name == "REGEXP_SPLIT_TO_ARRAY"
@@ -517,6 +521,8 @@ def _compare_types(
     if is_double and source.is_type(TYPE.DATE):
         source = exp.DataType(this=TYPE.DOUBLE)
     if target.is_type(*TEXTS):
+        if not is_duckdb and source.is_type(TYPE.CHAR) and not target.is_type(TYPE.CHAR):
+            return "Postgres discards `char(n)` padding when converting to text"
         others = (*exp.DataType.NESTED_TYPES, TYPE.BINARY, TYPE.VARBINARY, *TIMES_WITH_ZONE)
         if is_unknown or is_double or source.is_type(*others):
             return LOOKS_DIFFERENT
@@ -628,6 +634,60 @@ def _get_division_difference(
     return None
 
 
+def _get_like_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
+    pattern = node.expression
+    if isinstance(node.parent, exp.Escape):
+        escape = node.parent.expression
+        if not escape.is_string or len(escape.name) != 1:
+            return "`LIKE` needs a single known escape character"
+        char = escape.name
+    else:
+        char = "\\"
+        if is_duckdb and (not pattern.is_string or char in pattern.name):
+            return "`LIKE` has no escape character"
+    if not pattern.is_string:
+        return f"`{node.key.upper()}` can have a pattern with an invalid Spark escape"
+    escaped = False
+    for c in pattern.name:
+        if escaped:
+            if c not in ("_", "%", char):
+                return "Spark rejects this `LIKE` escape"
+            escaped = False
+        elif c == char:
+            escaped = True
+    if escaped:
+        return "Spark rejects a trailing `LIKE` escape"
+    # Lowercasing İ expands to two code points in Spark. Even an ASCII pattern
+    # with a one-character wildcard can select a different row on either engine.
+    if isinstance(node, exp.ILike) and (
+        not pattern.name.isascii()
+        or (
+            not (node.this.is_string and node.this.name.isascii())
+            and set(pattern.name) & set("iIkK_")
+        )
+    ):
+        return "`ILIKE` can fold Unicode characters differently from Spark"
+    return None
+
+
+def _float_operands(node: exp.Expr) -> t.List[exp.Expr]:
+    """Operands that DuckDB can coerce to a common REAL before a comparison."""
+    if isinstance(node, exp.If):
+        return [v for key in ("true", "false") if (v := node.args.get(key)) is not None]
+    if isinstance(node, exp.Case):
+        results = [branch.args["true"] for branch in node.args["ifs"]]
+        if node.args.get("default"):
+            results.append(node.args["default"])
+        return results
+    if isinstance(node, exp.ArrayContains) and isinstance(node.this.unnest(), exp.Array):
+        return [*node.this.unnest().expressions, node.expression]
+    if isinstance(
+        node, (exp.Coalesce, exp.Greatest, exp.Least, exp.Add, exp.Sub, exp.Mul, exp.Mod)
+    ):
+        return list(node.iter_expressions())
+    return []
+
+
 def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
     name = _get_name(node)
     if isinstance(node, exp.In) and node.this.is_type(TYPE.FLOAT):
@@ -636,15 +696,8 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
     values = _get_compared_values(node)
     if any(x.is_type(TYPE.FLOAT) for x in values) and any(x.is_type(TYPE.DECIMAL) for x in values):
         return "a decimal is compared with a `real` differently than in Spark"
-    if isinstance(node, exp.ILike):
-        pat = node.expression
-        if not (
-            pat is not None
-            and pat.is_string
-            and pat.name.isascii()
-            and not ({"k", "K"} & set(pat.name))
-        ):
-            return "`ILIKE` does not fold non-ASCII case in a C-locale Postgres database"
+    if any(x.is_type(TYPE.CHAR) for x in values):
+        return "Postgres can discard `char(n)` padding in a comparison"
     if isinstance(node, CHAR_SENSITIVE_FUNCS):
         if any(x.is_type(TYPE.CHAR) for x in node.iter_expressions()):
             return "`char(n)` strips trailing spaces on Postgres instead of padding like Spark"
@@ -723,13 +776,11 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
 
 def _get_duckdb_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
     name = _get_name(node)
-    if isinstance(node, (exp.Like, exp.ILike)) and not isinstance(node.parent, exp.Escape):
-        if not node.expression.is_string or "\\" in node.expression.name:
-            return "`LIKE` has no escape character"
-    values = _get_compared_values(node)
-    if any(x.is_type(TYPE.FLOAT) for x in values):
-        if any(x.is_type(TYPE.DECIMAL) or _is_rounded_float(x) for x in values):
-            return "a decimal is rounded to a `float` there before it's compared with one"
+    for values in (_get_compared_values(node), _float_operands(node)):
+        if any(x.is_type(TYPE.FLOAT) for x in values) and any(
+            x.is_type(TYPE.DECIMAL) or _is_rounded_float(x) for x in values
+        ):
+            return "a decimal can be rounded to a `float` before Spark would round it"
     if isinstance(node, _LOG_FUNCS) or name in ("LN", "LOG", "LOG2", "LOG10", "LOG1P"):
         return "`ln`/`log` returns `-Infinity` or `NaN` instead of NULL on DuckDB"
     if isinstance(node, _DAY_MONTH_NAME_FUNCS) or name in ("DAYNAME", "MONTHNAME"):

@@ -734,6 +734,7 @@ _ARRAY_CMP_OPS: t.Tuple[t.Type[exp.Expr], ...] = (
     exp.Greatest,
     exp.Least,
 )
+# append, prepend, concat and remove can inherit a nonstandard lower bound.
 _ONE_BASED_ARRAY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = (
     exp.Array,
     exp.RegexpSplit,
@@ -742,11 +743,7 @@ _ONE_BASED_ARRAY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = (
     exp.GenerateSeries,
     exp.ArrayFilter,
     exp.Transform,
-    exp.ArrayRemove,
-    exp.ArrayConcat,
     exp.ArrayDistinct,
-    exp.ArrayAppend,
-    exp.ArrayPrepend,
 )
 
 
@@ -866,6 +863,15 @@ def _protect_postgres_multidimensional(
             seen_rebase_projs.add(id(prep_proj))
             rebase_projs.append(prep_proj)
 
+    def _add_typed_projection(proj: exp.Expr) -> None:
+        inner = proj.unalias()
+        if inner.is_type(ARRAY) and not _is_one_based_array(inner):
+            original = node_map.get(id(proj)) or node_map.get(id(inner))
+            if original is not None:
+                _add_rebase_proj(
+                    original.parent if isinstance(original.parent, exp.Alias) else original
+                )
+
     for part, _ in checks:
         for node in part.walk():
             if (
@@ -917,42 +923,31 @@ def _protect_postgres_multidimensional(
                         if prep_arrs:
                             unnest_selects.append((prepared_select, prep_arrs))
                     distinct = node.args.get("distinct")
-                    if distinct is not None:
+                    # Both sides of an IN (SELECT ...) compare by value in Spark.
+                    parent = node.parent
+                    if isinstance(parent, exp.Subquery):
+                        parent = parent.parent
+                    if distinct is not None or isinstance(parent, exp.In):
                         for typed_proj in node.expressions:
-                            inner = typed_proj.unalias()
-                            if inner.is_type(ARRAY) and not _is_one_based_array(inner):
-                                prep_proj = node_map.get(id(typed_proj)) or node_map.get(id(inner))
-                                if prep_proj is not None:
-                                    if isinstance(prep_proj.parent, exp.Alias):
-                                        prep_proj = prep_proj.parent
-                                    _add_rebase_proj(prep_proj)
-                        on_expr = distinct.args.get("on")
-                        if on_expr is not None:
-                            for on_item in on_expr.expressions:
-                                _add_rebase(on_item)
+                            _add_typed_projection(typed_proj)
+                    if distinct is not None and (on_expr := distinct.args.get("on")) is not None:
+                        for on_item in on_expr.expressions:
+                            _add_rebase(on_item)
                     group = node.args.get("group")
-                    if group is not None:
-                        for g in group.expressions:
-                            if g.is_int:
-                                idx = g.to_py() - 1
+                    original_group = prepared_select.args.get("group")
+                    if group is not None and original_group is not None:
+                        # qualify() expands GROUP BY 1 into a new column in the typed
+                        # copy. Use the original ordinal to normalize its projection.
+                        for g, original in zip(group.expressions, original_group.expressions):
+                            if original.is_int:
+                                idx = original.to_py() - 1
                                 if 0 <= idx < len(node.expressions):
-                                    typed_proj = node.expressions[idx]
-                                    inner = typed_proj.unalias()
-                                    if inner.is_type(ARRAY) and not _is_one_based_array(inner):
-                                        prep_proj = node_map.get(id(typed_proj)) or node_map.get(
-                                            id(inner)
-                                        )
-                                        if prep_proj is not None:
-                                            if isinstance(prep_proj.parent, exp.Alias):
-                                                prep_proj = prep_proj.parent
-                                            _add_rebase_proj(prep_proj)
+                                    _add_typed_projection(node.expressions[idx])
                             elif g.is_type(ARRAY) and not _is_one_based_array(g):
                                 _add_rebase(g)
-                                prep_g = node_map.get(id(g))
-                                if prep_g is not None:
-                                    for prep_proj in prepared_select.expressions:
-                                        if prep_proj.unalias() == prep_g:
-                                            _add_rebase_proj(prep_proj)
+                                for prep_proj in prepared_select.expressions:
+                                    if prep_proj.unalias() == original:
+                                        _add_rebase_proj(prep_proj)
             elif (
                 isinstance(node, exp.ArrayContains)
                 and node.this.is_type(ARRAY)
@@ -1013,6 +1008,10 @@ def _protect_postgres_multidimensional(
                 else:
                     _add_rebase(node.this)
                     _add_rebase(node.expression)
+            elif isinstance(node, exp.Case) and node.this is not None:
+                _add_rebase(node.this)
+                for branch in node.args["ifs"]:
+                    _add_rebase(branch.this)
             elif isinstance(node, exp.ArrayPosition):
                 _add_rebase(node.this)
             elif (
@@ -1432,23 +1431,16 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     def is_changed(part: t.Tuple[exp.Expr, exp.Expr, exp.Expr]) -> bool:
         return to_sql(part[0]) != to_sql(part[1])
 
-    # Values that are the same as before can still be wrong for the rows that a statement selects now.
-    selects_new_rows = is_new or any(map(is_changed, conditions))
-    checked_value_entries = [
-        (col_name, part)
-        for col_name, part in zip(value_targets, values)
-        if selects_new_rows or is_changed(part)
-    ]
-    checked_values = [part for _, part in checked_value_entries]
-    checks = [(part, part) for *_, part in conditions if selects_new_rows or checked_values]
+    # A write is atomic. A corrected lookup in one assignment or clause requires
+    # checking the functions in every other assignment before submitting any of it.
+    affected = is_new or any(map(is_changed, conditions)) or any(map(is_changed, values))
+    checked_values = values if affected else []
+    checks = [(part, part) for *_, part in conditions if affected]
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
     float_rewrites: t.Dict[int, exp.Expr] = {}
-    pg_round_rewrites: t.List[exp.Round] = []
-    seen_pg_round: t.Set[int] = set()
-    floor_ceil_rewrites: t.List[exp.Expr] = []
-    seen_floor_ceil: t.Set[int] = set()
+    rounding_rewrites: t.Dict[int, exp.Expr] = {}
     for part, condition in checks:
         for node in part.walk():
             if _is_regex_list_function(node):
@@ -1479,12 +1471,8 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     )
                 ):
                     prepared_node = node_map.get(id(node))
-                    if (
-                        isinstance(prepared_node, exp.Round)
-                        and id(prepared_node) not in seen_pg_round
-                    ):
-                        seen_pg_round.add(id(prepared_node))
-                        pg_round_rewrites.append(prepared_node)
+                    if isinstance(prepared_node, exp.Round):
+                        rounding_rewrites[id(prepared_node)] = prepared_node
             if (
                 isinstance(node, (exp.Floor, exp.Ceil))
                 and not node.args.get("decimals")
@@ -1497,9 +1485,8 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 )
             ):
                 prepared_node = node_map.get(id(node))
-                if prepared_node is not None and id(prepared_node) not in seen_floor_ceil:
-                    seen_floor_ceil.add(id(prepared_node))
-                    floor_ceil_rewrites.append(prepared_node)
+                if prepared_node is not None:
+                    rounding_rewrites[id(prepared_node)] = prepared_node
             if session._is_postgres and isinstance(node, exp.Select):
                 prepared_sel = node_map.get(id(node))
                 if isinstance(prepared_sel, exp.Select):
@@ -1558,11 +1545,38 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     )
     if target_types:
         has_unknown_lookup = bool(problem)
-        for col_name, (_, prepared_val, typed_val) in checked_value_entries:
+        for col_name, (_, prepared_val, typed_val) in zip(value_targets, checked_values):
             if col_name is not None:
+                target_type = target_types.get(_normalize(col_name, engine))
+                # DuckDB rounds the exact literal 1.005 to 1.01 for DECIMAL. Forcing
+                # it through binary DOUBLE first would store 1.00 instead.
+                if (
+                    session._is_duckdb
+                    and target_type
+                    and target_type.is_type(exp.DataType.Type.DECIMAL)
+                ):
+                    literal = prepared_val.unalias().unnest()
+                    if isinstance(literal, exp.Neg):
+                        literal = literal.this
+                    if literal.is_number:
+                        float_rewrites.pop(id(literal), None)
+                # Spark stores a rounded DOUBLE NaN as NULL in DECIMAL. Postgres
+                # NUMERIC can store NaN. Preserve NaN in floating destinations.
+                if (
+                    session._is_postgres
+                    and target_type
+                    and target_type.is_type(exp.DataType.Type.DECIMAL)
+                    and any(id(r) in rounding_rewrites for r in prepared_val.find_all(exp.Round))
+                ):
+                    amount = prepared_val.unalias()
+                    null_if_nan = exp.Nullif(
+                        expression=exp.cast(exp.Literal.string("NaN"), "double")
+                    )
+                    amount.replace(null_if_nan)
+                    null_if_nan.set("this", amount)
                 _check_destination_type(
                     col_name,
-                    target_types.get(_normalize(col_name, engine)),
+                    target_type,
                     typed_val,
                     prepared_val,
                     session,
@@ -1570,7 +1584,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     has_unknown_lookup,
                 )
         has_update_all, has_insert_all = _get_star_assignments(statement)
-        if selects_new_rows and (has_update_all or has_insert_all):
+        if affected and (has_update_all or has_insert_all):
             src_cols = _get_source_columns(typed_using, schema, engine)
             if has_update_all:
                 for src_name, src_expr in src_cols:
@@ -1618,10 +1632,13 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         prepared_float.replace(exp.cast(prepared_float.copy(), "double"))
     if session._is_postgres and checks:
         _protect_postgres_multidimensional(checks, json_chains, node_map, session)
-    for prepared_round in reversed(pg_round_rewrites):
-        prepared_round.replace(_rewrite_postgres_round_double(prepared_round))
-    for prepared_fc in reversed(floor_ceil_rewrites):
-        prepared_fc.replace(_rewrite_floor_ceil_nan(prepared_fc))
+    # Each rewrite copies its argument. Apply nested corrections first, regardless
+    # of whether ROUND or FLOOR/CEIL is on the outside.
+    for rounding in reversed(rounding_rewrites.values()):
+        if isinstance(rounding, exp.Round):
+            rounding.replace(_rewrite_postgres_round_double(rounding))
+        else:
+            rounding.replace(_rewrite_floor_ceil_nan(rounding))
     # A function's output name belongs in SELECT, never on the RHS of SET or in VALUES.
     for _, value, _ in checked_values:
         if isinstance(value, exp.Alias):

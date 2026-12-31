@@ -19,6 +19,9 @@ from tests.statement_checks import (
     check,
     check_floor_ceil,
     check_refused,
+    check_sibling_functions,
+    check_stopped,
+    check_unicode_like,
     get_statements,
     record_sql,
     stored,
@@ -879,21 +882,22 @@ def test_unaffected_scalar_controls_still_run(postgres_session, monkeypatch):
     t.update({"out_dbl": F.element_at(t["d"], 1).cast("int") + 0}, where=t["id"] == 1).execute()
     assert stored(postgres_session, "sv", "id, out_dbl") == [(1, 3.0), (2, -1.0), (9, -1.0)]
 
-    # Independent unchanged scalar assignment alongside a safe changed assignment: untouched.
+    # The same cast in a sibling is unsafe once x needs a lookup correction.
     _create_scalar_values_tables(postgres_session)
     t = postgres_session.table("sv")
-    t.update(
-        {
-            "x": t["a"][0] + F.length(t["j"][0].cast("string")),
-            "out_dbl": t["v"].cast("int") + 0,
-        },
-        where=t["id"] == 1,
-    ).execute()
-    assert stored(postgres_session, "sv", "id, x, out_dbl") == [
-        (1, 35, 3.0),
-        (2, 0, -1.0),
-        (9, 0, -1.0),
-    ]
+    check_stopped(
+        postgres_session,
+        sent,
+        "sv",
+        lambda: t.update(
+            {
+                "x": t["a"][0] + F.length(t["j"][0].cast("string")),
+                "out_dbl": t["v"].cast("int") + 0,
+            },
+            where=t["id"] == 1,
+        ),
+        "rounds a fraction",
+    )
 
     # Standalone array-only cast in value: refused on SQLGlot >= 30.41 (where d[0] changed),
     # unchanged on SQLGlot < 30.41 (where d[0] was already d[1]).
@@ -1737,7 +1741,8 @@ def test_pg_merge_implicit_destination_conversion_is_refused(postgres_session, m
         assert stored(postgres_session, "pg_dt", "*") == before
 
 
-def test_pg_update_safe_destination_conversions_still_run(postgres_session):
+def test_pg_update_safe_destination_conversions_still_run(postgres_session, monkeypatch):
+    sent = record_sql(postgres_session, monkeypatch)
     _create_pg_dest_type_table(postgres_session)
     df = postgres_session.table("pg_dt")
 
@@ -1753,13 +1758,19 @@ def test_pg_update_safe_destination_conversions_still_run(postgres_session):
         (9, 0, 0),
     ]
 
-    # Independent unchanged assignment into INT alongside a safe changed assignment stays allowed.
-    df.update({"x": df["a"][0], "n": df["v"]}, where=df["id"] == 1).execute()
-    assert stored(postgres_session, "pg_dt", "id, x, n") == [
-        (1, 30, 3),
-        (2, 0, ord("c") + 30),
-        (9, 0, 0),
-    ]
+    # The implicit cast previously rounded 2.7 to 3. Only check it when a lookup changes.
+    def write():
+        return df.update({"x": df["a"][0], "n": df["v"]}, where=df["id"] == 1)
+
+    if UNKNOWN_IS_JSON:
+        check_stopped(postgres_session, sent, "pg_dt", write, "rounds a fraction")
+    else:
+        write().execute()
+        assert stored(postgres_session, "pg_dt", "id,x,n") == [
+            (1, 30, 3),
+            (2, 0, ord("c") + 30),
+            (9, 0, 0),
+        ]
 
     # Narrowing overflow raises a database error (0 rows changed), matching Spark INSERT.
     before = stored(postgres_session, "pg_dt", "*")
@@ -2948,19 +2959,25 @@ def test_pg_verified_and_independent_values(session, sent, function_table):
         (2, 13, 2.7, "cd!"),
         (9, 0, 0.0, "xy"),
     ]
-    # Only x needs a correction. The independent assignment and ordinary reads/writes still work.
+    # Only x needs a correction. An unverified sibling stops this whole UPDATE.
     assert len(t.select(F.md5(t.txt)).collect()) == 3
+    check_stopped(
+        session,
+        sent,
+        "fn_values",
+        lambda: t.update(
+            {"x": t.a[0] + F.length(t.j[0].cast("string")), "out_d": F.cos(t.v) + 0},
+            where=t.id == 1,
+        ),
+        "`cos`",
+    )
     sent.clear()
-    t.update(
-        {"x": t.a[0] + F.length(t.j[0].cast("string")), "out_d": F.cos(t.v) + 0},
-        where=t.id == 1,
-    ).execute()
     t.update({"out_d": F.cos(t.v) + 0}, where=t.id == 2).execute()
     t.update({"out_d": F.cos(t.v) + 0}, where=F.element_at(t.a, 1) == 7).execute()
-    assert sum(sql.startswith("UPDATE") for sql in sent) == 3
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 2
     out = pytest.approx(-0.9040721420170612)
     assert stored(session, "fn_values", "id, x, out_d, txt") == [
-        (1, 35, out, "ab!"),
+        (1, 59, 2.7, "ab!"),
         (2, 13, out, "cd!"),
         (9, 0, out, "xy"),
     ]
@@ -2968,3 +2985,153 @@ def test_pg_verified_and_independent_values(session, sent, function_table):
 
 def test_pg_floor_ceil_extremes_and_bigint_overflow(session, sent):
     check_floor_ceil(session, sent, F, psycopg2.errors.NumericValueOutOfRange)
+
+
+def test_sibling_functions(session, sent):
+    check_sibling_functions(session, sent, F)
+
+
+def test_unicode_like(session, sent):
+    check_unicode_like(session, sent, F)
+
+
+def _array_json_condition(t):
+    return (t.a[0] == 30) & (t.j[0].cast("int") == 1)
+
+
+def test_char_padding(session, sent):
+    session._execute("""
+        CREATE TABLE padded(id INT, a INT[], j JSONB, c CHAR(5), u TEXT, x VARCHAR(5));
+        INSERT INTO padded VALUES (1,ARRAY[30],'[1]','ab','ab',NULL),(2,ARRAY[30],'[1]','','',NULL),
+            (3,ARRAY[7],'[1]','ab','ab',NULL);
+        CREATE TABLE copy_pad AS SELECT * FROM padded WHERE id <> 2
+    """)
+    t, dst = session.table("padded"), session.table("copy_pad")
+    for value in (t.c, t.c.cast("string"), F.upper(t.c)):
+        check_stopped(
+            session,
+            sent,
+            "padded",
+            lambda: t.update({"x": value}, where=_array_json_condition(t)),
+            "char",
+        )
+    for cond in (
+        t.c == t.u,
+        F.length(t.c) == 5,
+        F.length(t.c.cast("string")) == 5,
+        F.upper(t.c) == "AB",
+    ):
+        check_stopped(
+            session, sent, "padded", lambda: t.delete(_array_json_condition(t) & cond), "char"
+        )
+    for clause in (
+        WhenMatched(_array_json_condition(t)).update({"x": t.c}),
+        WhenNotMatched(_array_json_condition(t)).insert({"id": t.id, "x": t.c}),
+    ):
+        check_stopped(
+            session, sent, "copy_pad", lambda: dst.merge(t, t.id == dst.id, [clause]), "char"
+        )
+    t.update({"x": t.u, "c": t.c}, where=_array_json_condition(t)).execute()
+    assert stored(session, "padded", "id,c,x") == [
+        (1, "ab   ", "ab"),
+        (2, "     ", ""),
+        (3, "ab   ", None),
+    ]
+
+
+@pytest.mark.parametrize("fn", [F.floor, F.ceil])
+def test_nested_round_nan(session, sent, fn):
+    session._execute("""
+        CREATE TABLE nested_round(id INT, a INT[], j JSONB, v DOUBLE PRECISION, x DOUBLE PRECISION, n NUMERIC(10,2));
+        INSERT INTO nested_round VALUES (1,ARRAY[30],'[1]','NaN',-1,-1),(2,ARRAY[30],'[1]',2.5,-1,-1),
+            (3,ARRAY[7],'[1]','NaN',-1,-1),(4,ARRAY[30],'[1]',NULL,-1,-1);
+        CREATE TABLE dst_round AS SELECT id,x,n FROM nested_round WHERE id IN (2,3)
+    """)
+    t, dst = session.table("nested_round"), session.table("dst_round")
+    want = 2 if fn is F.floor else 3
+    sent.clear()
+    t.update(
+        {"x": F.round(fn(t.v)) + 0, "n": F.round(t.v) + 0}, where=_array_json_condition(t)
+    ).execute()
+    assert sum(q.startswith("UPDATE") for q in sent) == 1
+    expected = [(1, 0, None), (2, want, 3), (3, -1, -1), (4, None, None)]
+    assert stored(session, "nested_round", "id,x,n") == expected
+    for preexisting in (1, 2):
+        session._execute(
+            f"TRUNCATE dst_round; INSERT INTO dst_round VALUES ({preexisting},-1,-1),(3,-1,-1)"
+        )
+
+        def values():
+            return {"x": F.round(fn(t.v)) + 0, "n": F.round(t.v)}
+
+        sent.clear()
+        dst.merge(
+            t,
+            dst.id == t.id,
+            [
+                WhenMatched(_array_json_condition(t)).update(values()),
+                WhenNotMatched(_array_json_condition(t)).insert({"id": t.id, **values()}),
+            ],
+        ).execute()
+        assert sum(q.startswith("MERGE") for q in sent) == 1
+        assert stored(session, "dst_round", "id,x,n") == expected
+    t.update({"x": fn(F.round(t.v))}, where=_array_json_condition(t)).execute()
+    assert stored(session, "nested_round") == [(1, 0), (2, 3), (3, -1), (4, None)]
+    t.delete(_array_json_condition(t) & (F.round(fn(t.v)) > 0)).execute()
+    assert stored(session, "nested_round", "id") == [(1,), (3,), (4,)]
+
+
+def test_array_origins_in_expressions(session, sent):
+    session._execute("""
+        CREATE TABLE origins(id INT, a INT[], j JSONB, lb INT[], v INT[], x BOOLEAN);
+        INSERT INTO origins VALUES (1,ARRAY[30],'[1]','[0:1]={30,10}',ARRAY[30,10],NULL),
+            (2,ARRAY[30],'[1]','{30,10}',ARRAY[30,10],NULL),
+            (3,ARRAY[30],'[1]','[5:6]={30,10}',ARRAY[30,10],NULL),
+            (4,ARRAY[7],'[1]','{7,10}',ARRAY[30,10],NULL);
+        CREATE TABLE selected_arrays AS SELECT * FROM origins WHERE id<4;
+        CREATE TABLE first_array AS SELECT lb FROM origins WHERE id=1;
+        CREATE TABLE outputs AS SELECT id,x FROM origins
+    """)
+    t, out = session.table("origins"), session.table("outputs")
+
+    def position():
+        return F.array_position(F.array_append(t.lb, 77), 77) == 3
+
+    def equal():
+        return F.array_remove(t.lb, 99) == t.v
+
+    expected = [(1, True), (2, True), (3, True), (4, None)]
+    for cond in [
+        position(),
+        equal(),
+        F.expr("case lb when v then true else false end"),
+        ~F.expr("v not in (select lb from first_array)"),
+        F.expr("(select count(*) from (select lb from selected_arrays group by 1) r) = 1"),
+        F.expr(
+            "(select count(*) from (select distinct array_append(lb,77) from selected_arrays) r) = 1"
+        ),
+        F.expr(
+            "(select count(*) from (select array_append(lb,77) from selected_arrays group by array_append(lb,77)) r) = 1"
+        ),
+    ]:
+        session._execute("UPDATE origins SET x=NULL")
+        sent.clear()
+        t.update({"x": F.lit(True)}, where=_array_json_condition(t) & cond).execute()
+        assert sum(q.startswith("UPDATE") for q in sent) == 1
+        assert stored(session, "origins") == expected, sent
+    for source, on, clause in [
+        (
+            t.where(_array_json_condition(t) & position()).select("id"),
+            None,
+            WhenMatched().update({"x": F.lit(True)}),
+        ),
+        (t, _array_json_condition(t) & position(), WhenMatched().update({"x": F.lit(True)})),
+        (t, None, WhenMatched(_array_json_condition(t) & position()).update({"x": F.lit(True)})),
+        (t, None, WhenMatched(_array_json_condition(t)).update({"x": equal()})),
+    ]:
+        session._execute("UPDATE outputs SET x=NULL")
+        match = out.id == source.id
+        sent.clear()
+        out.merge(source, match if on is None else match & on, [clause]).execute()
+        assert sum(q.startswith("MERGE") for q in sent) == 1
+        assert stored(session, "outputs") == expected, sent
