@@ -7,6 +7,7 @@ import typing as t
 from collections import Counter
 from decimal import Decimal
 
+import duckdb
 import pandas as pd
 import pytest
 import pytz
@@ -2306,6 +2307,58 @@ def test_date_trunc_aliases(get_session_and_func, get_func):
     date = to_date(df.t)
     assert df.select(trunc(date, "YYYY").alias("y")).first()[0] == datetime.date(2024, 1, 1)
     assert df.select(trunc(date, "MM").alias("m")).first()[0] == datetime.date(2024, 3, 1)
+
+
+def test_trunc_rejects_time_units(get_session_and_func, get_func):
+    session, trunc = get_session_and_func("trunc")
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
+        pytest.skip("Spark semantics are only asserted on DuckDB and PySpark")
+    date_trunc = get_func("date_trunc", session)
+    to_timestamp = get_func("to_timestamp", session)
+    to_date = get_func("to_date", session)
+    df = session.createDataFrame([("2024-03-05", "2024-03-05 13:45:30")], ("d", "t"))
+    date = to_date(df.d)
+    timestamp = to_timestamp(df.t)
+    row = df.select(
+        trunc(date, "dD").alias("trunc_day"),
+        date_trunc("dD", timestamp).alias("date_trunc_day"),
+    ).first()
+    # trunc() only truncates a date to a year, quarter, month or week, so a time unit gives null.
+    assert row.trunc_day is None
+    # date_trunc() accepts the time units, so the same alias truncates to midnight.
+    assert row.date_trunc_day == datetime.datetime(2024, 3, 5)
+
+
+def test_date_trunc_null_format(get_session_and_func, get_func):
+    session, date_trunc = get_session_and_func("date_trunc")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the null unit is only asserted where the aliases are handled")
+    trunc = get_func("trunc", session)
+    to_timestamp = get_func("to_timestamp", session)
+    to_date = get_func("to_date", session)
+    df = session.createDataFrame([("2024-03-05", "2024-03-05 13:45:30")], ("d", "t"))
+    date = to_date(df.d)
+    timestamp = to_timestamp(df.t)
+    row = df.select(
+        trunc(date, None).alias("trunc_null"),
+        date_trunc(None, timestamp).alias("date_trunc_null"),
+    ).first()
+    assert row.trunc_null is None
+    assert row.date_trunc_null is None
+
+
+def test_trunc_keeps_date_type_in_exported_sql(get_session_and_func, get_func):
+    session, trunc = get_session_and_func("trunc")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("checks the SQL exported for DuckDB")
+    to_date = get_func("to_date", session)
+    df = session.createDataFrame([("2024-03-05",)], ("d",))
+    date = to_date(df.d)
+    for unit in ("MON", "MM"):
+        query = df.select(trunc(date, unit).alias("x"))
+        assert query.first()[0] == datetime.date(2024, 3, 1)
+        # The optimized SQL keeps the cast to DATE: DuckDB's date_trunc returns a timestamp.
+        assert duckdb.sql(query.sql(dialect="duckdb")).fetchone()[0] == datetime.date(2024, 3, 1)
 
 
 def test_slice(get_session_and_func, get_func):
