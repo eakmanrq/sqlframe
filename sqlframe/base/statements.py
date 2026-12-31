@@ -35,6 +35,7 @@ from sqlframe.base.differences import (
     OTHER_FLAGS,
     PATTERN_PART,
     SQLGLOT_VERSION,
+    _is_double,
     get_difference,
     get_unverified_function_difference,
     has_digit_class,
@@ -56,6 +57,17 @@ ARRAY = exp.DataType.Type.ARRAY
 UNKNOWN = exp.DataType.Type.UNKNOWN
 _SPARK_WHITESPACE = r" \t\n\x0b\f\r"
 _SPARK_DIGITS = "0-9"
+_INTERNAL_TABLE_ALIAS = re.compile(r"t\d{6,9}|r[0-9a-f]{32}")
+
+
+def _clean_display_sql(expr: exp.Expr, dialect: t.Any) -> str:
+    """Render an expression for error messages without internal generated table aliases."""
+    copy = expr.copy()
+    for col in copy.find_all(exp.Column):
+        if col.table and _INTERNAL_TABLE_ALIAS.fullmatch(col.table):
+            col.set("table", None)
+    return copy.sql(dialect)
+
 
 WAY_OUT = (
     " To run it anyway, use `F.element_at(array, position + 1)` or `F.element_at(map, key)` instead of "
@@ -541,15 +553,40 @@ def _check_destination_type(
     if has_unknown_lookup and (not typed_val.type or typed_val.is_type(UNKNOWN)):
         return
     engine = session.execution_dialect
-    stored = exp.Cast(this=typed_val.copy(), to=target_type.copy())
+    # Postgres raises an error for text exceeding `varchar(n)`/`char(n)` (matching Spark INSERT),
+    # rather than silently cutting it off like an explicit `CAST(... AS VARCHAR(n))`.
+    check_type = (
+        exp.DataType(this=target_type.this)
+        if target_type.is_type(*exp.DataType.TEXT_TYPES) and target_type.expressions
+        else target_type.copy()
+    )
+    stored = exp.Cast(this=typed_val.copy(), to=check_type)
     difference = get_difference(stored, session)
     if difference:
+        rendered = _clean_display_sql(display_val, session.input_dialect)
         raise _refuse(
-            f"storing `{display_val.sql(session.input_dialect)}` into column `{col_name}` of type "
+            f"Storing `{rendered}` into column `{col_name}` of type "
             f"`{target_type.sql(engine)}` can have another result on {type(engine).__name__} than "
             f"in Spark: {difference}. The statement could then write other rows or values."
             + ("" if is_new else WAY_OUT)
         )
+
+
+def _rewrite_floor_ceil_nan(node: exp.Expr) -> exp.Expr:
+    """Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on)."""
+    arg = node.this.copy()
+    return exp.Case(
+        ifs=[
+            exp.If(
+                this=exp.EQ(
+                    this=exp.paren(arg, copy=False),
+                    expression=exp.cast(exp.Literal.string("NaN"), "double"),
+                ),
+                true=exp.Literal.number(0),
+            )
+        ],
+        default=node.copy(),
+    )
 
 
 def _is_regex_list_function(node: exp.Expr) -> bool:
@@ -628,6 +665,9 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
+    float_rewrites: t.Dict[int, exp.Expr] = {}
+    floor_ceil_rewrites: t.List[exp.Expr] = []
+    seen_floor_ceil: t.Set[int] = set()
     for part, condition in checks:
         for node in part.walk():
             if _is_regex_list_function(node):
@@ -639,13 +679,32 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                         if prepared_pattern is not None:
                             pattern_rewrites.append((prepared_pattern, normalized))
                             pattern.meta[IS_RIGHT] = True
+            if node.meta.get("is_double"):
+                prepared_node = node_map.get(id(node))
+                if prepared_node is not None and not isinstance(prepared_node.parent, exp.Cast):
+                    float_rewrites[id(prepared_node)] = prepared_node
+            if (
+                isinstance(node, (exp.Floor, exp.Ceil))
+                and not node.args.get("decimals")
+                and node.this is not None
+                and _is_double(node.this)
+                and not node.this.is_type(
+                    *exp.DataType.INTEGER_TYPES,
+                    exp.DataType.Type.DECIMAL,
+                    *exp.DataType.TEXT_TYPES,
+                )
+            ):
+                prepared_node = node_map.get(id(node))
+                if prepared_node is not None and id(prepared_node) not in seen_floor_ceil:
+                    seen_floor_ceil.add(id(prepared_node))
+                    floor_ceil_rewrites.append(prepared_node)
             difference = get_difference(node, session, condition)
             if difference:
-                node = node_map.get(id(node), node)
+                display = node_map.get(id(node), node)
                 raise _refuse(
-                    f"`{node.sql(session.input_dialect)}` can have another result on "
-                    f"{type(engine).__name__} than in Spark: {difference}. The statement could "
-                    "then write other rows or values." + ("" if is_new else WAY_OUT)
+                    f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
+                    f"result on {type(engine).__name__} than in Spark: {difference}. The "
+                    "statement could then write other rows or values." + ("" if is_new else WAY_OUT)
                 )
 
     problem = next(filter(None, problems), None)
@@ -713,12 +772,16 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             if unverified:
                 display = node_map.get(id(node), node)
                 raise _refuse(
-                    f"`{display.sql(session.input_dialect)}` can have another result on "
-                    f"{type(engine).__name__} than in Spark: {unverified}. The statement could "
-                    "then write other rows or values." + ("" if is_new else WAY_OUT)
+                    f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
+                    f"result on {type(engine).__name__} than in Spark: {unverified}. The "
+                    "statement could then write other rows or values." + ("" if is_new else WAY_OUT)
                 )
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
+    for prepared_float in float_rewrites.values():
+        prepared_float.replace(exp.cast(prepared_float.copy(), "double"))
+    for prepared_fc in reversed(floor_ceil_rewrites):
+        prepared_fc.replace(_rewrite_floor_ceil_nan(prepared_fc))
     return prepared
 
 
