@@ -1404,11 +1404,15 @@ def lower_spark_pivot_first_ignore_nulls(expression: exp.Expr, *, legacy_filter:
     """
     Lower Spark `FIRST(x) [FILTER (WHERE p)] IGNORE NULLS` inside PIVOT to DuckDB `ANY_VALUE(...)`
     across all DuckDB versions. DuckDB does not support `IGNORE NULLS` on non-window `FIRST`, and
-    SQLGlot strips the `IGNORE NULLS` modifier when generating DuckDB SQL.
+    SQLGlot strips the `IGNORE NULLS` modifier when generating DuckDB SQL. When wrapped in a
+    non-null-preserving expression (such as `COALESCE(..., -1)`), separate bucket presence
+    (`COUNT(*) > 0`) from aggregate nullness so PivotFirst absent buckets remain `NULL` across
+    all DuckDB versions and `pivot_filter_threshold` strategies.
     """
-    for pivot in expression.find_all(exp.Pivot):
+    for pivot in reversed(list(expression.find_all(exp.Pivot))):
         if pivot.unpivot or not pivot.args.get("spark_pivot"):
             continue
+        lowered_any = False
         for ign in list(pivot.find_all(exp.IgnoreNulls)):
             if ign.find_ancestor(exp.Pivot, exp.Query) is not pivot:
                 continue
@@ -1435,6 +1439,7 @@ def lower_spark_pivot_first_ignore_nulls(expression: exp.Expr, *, legacy_filter:
                             expression=exp.Where(this=pred.copy()),
                         )
                     )
+                lowered_any = True
                 continue
             if (
                 isinstance(target, exp.First)
@@ -1458,8 +1463,89 @@ def lower_spark_pivot_first_ignore_nulls(expression: exp.Expr, *, legacy_filter:
                                     expression=exp.Where(this=pred.copy()),
                                 )
                             )
+                        lowered_any = True
                         continue
                 ign.replace(exp.AnyValue(this=target.this.copy()))
+                lowered_any = True
+
+        if not lowered_any or pivot.args.get("spark_pivot_mode") == "cond_agg":
+            continue
+        if _pivot_value_entries(pivot) is None:
+            continue
+
+        agg_meta_specs: t.List[t.Tuple[exp.Expr, bool, bool]] = []
+        for agg_expr in pivot.expressions:
+            is_internal = bool(
+                agg_expr.meta.get("spark_internal_agg")
+                or (
+                    isinstance(agg_expr, exp.Alias) and agg_expr.this.meta.get("spark_internal_agg")
+                )
+            )
+            _, is_null_pres = _aggregate_is_null_preserving(pivot, agg_expr)
+            agg_meta_specs.append((agg_expr, is_internal, is_null_pres))
+
+        if not any(
+            (not is_internal) and (not is_null_pres)
+            for _, is_internal, is_null_pres in agg_meta_specs
+        ):
+            continue
+
+        inner_agg_exprs: t.List[exp.Expr] = []
+        for agg_expr, is_internal, _ in agg_meta_specs:
+            copied = agg_expr.unalias().copy()
+            if is_internal:
+                copied.meta["spark_internal_agg"] = True
+            inner_agg_exprs.append(copied)
+        pres_idx = _find_or_add_presence_agg(inner_agg_exprs)
+        pivot_mode = pivot.args.get("spark_pivot_mode")
+
+        def build_ign_post_projections(
+            buckets: t.Sequence[t.Tuple[str, str]],
+            agg_aliases: t.Sequence[str],
+            _pivot: exp.Pivot = pivot,
+            _specs: t.Sequence[t.Tuple[exp.Expr, bool, bool]] = agg_meta_specs,
+            _pivot_mode: t.Optional[str] = pivot_mode,
+            _pres_idx: int = pres_idx,
+        ) -> t.Sequence[t.Tuple[exp.Expr, str]]:
+            pivot_first_cond: t.Optional[exp.Expr] = None
+            if _pivot_mode != "pivot_first" and buckets:
+                first_v = buckets[0][0]
+                typeof_conds = [
+                    _is_duckdb_pivot_first_type(f"{first_v}_{agg_aliases[i]}")
+                    for i, (_, is_internal, _) in enumerate(_specs)
+                    if not is_internal
+                ]
+                if typeof_conds:
+                    pivot_first_cond = typeof_conds[0]
+                    for cond in typeof_conds[1:]:
+                        pivot_first_cond = exp.and_(pivot_first_cond, cond)
+
+            projs: t.List[t.Tuple[exp.Expr, str]] = []
+            for v_alias, pub_prefix in buckets:
+                pres_gt_zero = exp.GT(
+                    this=exp.column(f"{v_alias}_{agg_aliases[_pres_idx]}", quoted=True),
+                    expression=exp.Literal.number(0),
+                )
+                for (orig_agg, is_internal, is_null_pres), a_alias in zip(_specs, agg_aliases):
+                    col_ref = exp.column(f"{v_alias}_{a_alias}", quoted=True)
+                    pub_name = _pivot_public_name(_pivot, orig_agg, pub_prefix)
+                    if not is_internal and not is_null_pres:
+                        if _pivot_mode == "pivot_first" or pivot_first_cond is None:
+                            expr: exp.Expr = exp.case().when(pres_gt_zero.copy(), col_ref)
+                        else:
+                            expr = exp.case().when(
+                                exp.or_(
+                                    pres_gt_zero.copy(),
+                                    exp.Not(this=exp.Paren(this=pivot_first_cond.copy())),
+                                ),
+                                col_ref,
+                            )
+                    else:
+                        expr = col_ref
+                    projs.append((expr, pub_name))
+            return projs
+
+        wrap_pivot_preserving_native(pivot, inner_agg_exprs, build_ign_post_projections)
 
 
 def _is_legacy_first_filter(node: exp.Expr, pivot: exp.Pivot) -> bool:

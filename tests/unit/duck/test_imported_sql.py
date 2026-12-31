@@ -3692,16 +3692,6 @@ def test_pivot_coalesce_first_filter_wide_and_presence_separation(
                 qualify=qualify,
             )
             assert [tuple(r) for r in df_s.collect()] == [(2, 2, "b", -1, 0, None)]
-
-            # IGNORE NULLS variant on wide DuckDB 1.2.0
-            if duckdb_ver < (2, 0, 0):
-                df_i = session.sql(
-                    "SELECT * FROM t_cfi PIVOT ("
-                    "COALESCE(FIRST(x) FILTER (WHERE z < 5) IGNORE NULLS, -1) "
-                    "FOR y IN (9 AS k9, 10 AS k10, 11 AS k11))",
-                    qualify=qualify,
-                )
-                assert [tuple(r) for r in df_i.collect()] == [(5, -1, None)]
         finally:
             conn.execute("SET pivot_filter_threshold=20")
 
@@ -3721,6 +3711,27 @@ def test_pivot_coalesce_first_filter_wide_and_presence_separation(
             assert [
                 (d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_w}").fetchall()
             ] == expected_schema
+
+    # IGNORE NULLS variant preserves bucket presence across all DuckDB versions and thresholds
+    for thresh in (1, 20):
+        try:
+            conn.execute(f"SET pivot_filter_threshold={thresh}")
+            df_i = session.sql(
+                "SELECT * FROM t_cfi PIVOT ("
+                "COALESCE(FIRST(x) FILTER (WHERE z < 5) IGNORE NULLS, -1) "
+                "FOR y IN (9 AS k9, 10 AS k10, 11 AS k11))",
+                qualify=qualify,
+            )
+            assert [tuple(r) for r in df_i.collect()] == [(5, -1, None)]
+            sql_i = df_i.sql(dialect="duckdb", optimize=False)
+            assert conn.execute(sql_i).fetchall() == [(5, -1, None)]
+            assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_i}").fetchall()] == [
+                ("k9", "INTEGER"),
+                ("k10", "INTEGER"),
+                ("k11", "INTEGER"),
+            ]
+        finally:
+            conn.execute("SET pivot_filter_threshold=20")
 
 
 @pytest.mark.parametrize("registered", [False, True])
