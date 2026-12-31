@@ -19,6 +19,7 @@ from tests.statement_checks import (
     check,
     check_floor_ceil,
     check_refused,
+    check_rounding_precision,
     check_sibling_functions,
     check_stopped,
     check_unicode_like,
@@ -3138,3 +3139,126 @@ def test_array_origins_in_expressions(session, sent):
         out.merge(source, match if on is None else match & on, [clause]).execute()
         assert sum(q.startswith("MERGE") for q in sent) == 1
         assert stored(session, "outputs") == expected, sent
+
+
+@pytest.mark.parametrize("fn", [F.floor, F.ceil, F.round])
+def test_rounding_precision(session, sent, fn):
+    check_rounding_precision(session, sent, F, fn)
+
+
+def test_round_in_case_condition(session, sent):
+    session._execute("""
+        CREATE TABLE case_values(id INT, a INT[], j JSONB, b BIGINT, v DOUBLE PRECISION, n NUMERIC(22,0));
+        INSERT INTO case_values VALUES
+            (1,ARRAY[30],'[1]',9007199254740993,2.5,NULL),
+            (2,ARRAY[30],'[1]',9007199254740991,'NaN',NULL),
+            (3,ARRAY[30],'[1]',-9007199254740993,1.5,NULL),
+            (4,ARRAY[7],'[1]',9007199254740993,2.5,NULL);
+        CREATE TABLE case_dst AS SELECT id,n FROM case_values WHERE id IN (1,4)
+    """)
+    t, dst = session.table("case_values"), session.table("case_dst")
+
+    def value():
+        return F.when(F.round(t.v) == 3, t.b).otherwise(t.b - 1)
+
+    expected = [(1, 2**53 + 1), (2, 2**53 - 2), (3, -(2**53 + 2)), (4, None)]
+    for v in (value(), value() + 0, value().alias("amount")):
+        t.update({"n": v}, where=_array_json_condition(t)).execute()
+        assert stored(session, "case_values", "id,n") == expected
+    t.update({"n": F.when(F.round(t.v).isNotNull(), t.b)}, where=_array_json_condition(t)).execute()
+    assert stored(session, "case_values", "id,n") == [
+        (1, 2**53 + 1),
+        (2, 2**53 - 1),
+        (3, -(2**53 + 1)),
+        (4, None),
+    ]
+    t.update({"n": F.round(t.v)}, where=_array_json_condition(t)).execute()
+    assert stored(session, "case_values", "id,n") == [(1, 3), (2, None), (3, 2), (4, None)]
+    dst.merge(
+        t,
+        dst.id == t.id,
+        [
+            WhenMatched(_array_json_condition(t)).update({"n": value()}),
+            WhenNotMatched(_array_json_condition(t)).insert({"id": t.id, "n": value()}),
+        ],
+    ).execute()
+    assert stored(session, "case_dst", "id,n") == expected
+    session._execute("DELETE FROM case_dst WHERE id IN (2,3); UPDATE case_dst SET n=NULL")
+    source = t.where(_array_json_condition(t)).select(t.id, value().alias("amount"))
+    dst.merge(
+        source,
+        dst.id == source.id,
+        [
+            WhenMatched().update({"n": source.amount}),
+            WhenNotMatched().insert({"id": source.id, "n": source.amount}),
+        ],
+    ).execute()
+    assert stored(session, "case_dst", "id,n") == expected
+
+
+def test_subquery_array_origins(session, sent):
+    session._execute("""
+        CREATE TABLE array_keys(id INT, a INT[], j JSONB, lb INT[], x BOOLEAN);
+        INSERT INTO array_keys VALUES
+            (1,ARRAY[30,10],'[1]','[0:1]={30,10}',NULL),
+            (2,ARRAY[30,10],'[1]','{30,10}',NULL),
+            (3,ARRAY[30,10],'[1]','[5:6]={30,10}',NULL),
+            (4,ARRAY[7,10],'[1]',NULL,NULL);
+        CREATE TABLE one_key AS SELECT lb FROM array_keys WHERE id=1;
+        CREATE TABLE keys_rhs AS SELECT lb FROM array_keys WHERE id<4;
+        CREATE TABLE key_dst AS SELECT id,x FROM array_keys
+    """)
+    t, dst = session.table("array_keys"), session.table("key_dst")
+    unchanged = [(1, None), (2, None), (3, None), (4, None)]
+    for sql in [
+        "a NOT IN (SELECT * FROM one_key)",
+        "lb NOT IN (SELECT k.* FROM one_key k)",
+        "a NOT IN (SELECT lb FROM one_key UNION ALL SELECT lb FROM one_key)",
+        "(SELECT count(*) FROM (SELECT lb AS key FROM keys_rhs GROUP BY key) r)>1",
+        "(SELECT count(*) FROM (SELECT lb FROM keys_rhs UNION SELECT lb FROM keys_rhs) r)>1",
+        "a NOT IN (SELECT lb FROM one_key)",
+        "(SELECT count(*) FROM (SELECT lb FROM keys_rhs GROUP BY 1) r)>1",
+        "(SELECT count(*) FROM (SELECT DISTINCT lb FROM keys_rhs) r)>1",
+    ]:
+        session._execute("UPDATE array_keys SET x=NULL")
+
+        def condition():
+            return _array_json_condition(t) & F.expr(sql)
+
+        sent.clear()
+        t.delete(condition()).execute()
+        assert sum(q.startswith("DELETE") for q in sent) == 1
+        assert stored(session, "array_keys") == unchanged, sql
+        dst.merge(
+            t, dst.id == t.id, [WhenMatched(condition()).update({"x": F.lit(True)})]
+        ).execute()
+        assert stored(session, "key_dst") == unchanged, sql
+        source = t.where(condition()).select("id")
+        dst.merge(source, dst.id == source.id, [WhenMatched().update({"x": F.lit(True)})]).execute()
+        assert stored(session, "key_dst") == unchanged, sql
+        t.update({"x": F.expr(sql)}, where=_array_json_condition(t)).execute()
+        assert stored(session, "array_keys") == [(1, False), (2, False), (3, False), (4, None)], sql
+    t.update(
+        {"x": F.expr("lb IN (SELECT * FROM one_key)")}, where=_array_json_condition(t) | (t.id == 4)
+    ).execute()
+    assert stored(session, "array_keys") == [(1, True), (2, True), (3, True), (4, None)]
+    # The API rejected named inner columns when it couldn't bind them to the
+    # target. A lookup that requires no correction must not enable a new write.
+    unchanged_lookup = t.j[0].cast("int") == 1 if UNKNOWN_IS_JSON else t.a[0] == 30
+    sent.clear()
+    with pytest.raises(ValueError, match="Column .*lb.* does not exist"):
+        t.update({"x": F.expr("a IN (SELECT lb FROM one_key)")}, where=unchanged_lookup).execute()
+    assert all(q.startswith(READS_TYPES) for q in sent)
+    assert stored(session, "array_keys") == [(1, True), (2, True), (3, True), (4, None)]
+    check_stopped(
+        session,
+        sent,
+        "array_keys",
+        lambda: t.delete(
+            _array_json_condition(t)
+            & F.expr(
+                "(SELECT count(*) FROM (SELECT * FROM array_keys UNION SELECT * FROM array_keys) r)>1"
+            )
+        ),
+        "array lower bounds",
+    )

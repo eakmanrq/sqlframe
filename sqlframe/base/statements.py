@@ -35,7 +35,10 @@ from sqlframe.base.differences import (
     OTHER_FLAGS,
     PATTERN_PART,
     SQLGLOT_VERSION,
+    _get_cast_values,
+    _get_operands,
     _is_double,
+    _is_whole,
     get_difference,
     get_unverified_function_difference,
     has_digit_class,
@@ -60,6 +63,7 @@ if t.TYPE_CHECKING:
 ARRAY = exp.DataType.Type.ARRAY
 JSONS = (exp.DataType.Type.JSON, exp.DataType.Type.JSONB)
 UNKNOWN = exp.DataType.Type.UNKNOWN
+UNBOUND_UPDATE_COLUMN = "unbound_update_column"
 _SPARK_WHITESPACE = r" \t\n\x0b\f\r"
 _SPARK_DIGITS = "0-9"
 _INTERNAL_TABLE_ALIAS = re.compile(r"t\d{6,9}|r[0-9a-f]{32}")
@@ -278,6 +282,13 @@ def _read_schema(
 
     schema = MappingSchema(dialect=_KEEP_NAMES)
     used_names = {identifier.name for identifier in query.find_all(exp.Identifier)}
+    # A PostgreSQL subquery can compare every array projected by a star. Its
+    # column names only become visible when qualify() expands it.
+    has_star = session._is_postgres and any(
+        _is_star_projection(proj)
+        for select in query.find_all(exp.Select)
+        for proj in select.expressions
+    )
     for number, (table, name) in enumerate(zip(tables.values(), names)):
         table.set("db", exp.to_identifier(str(number)))
         table.set("catalog", None)
@@ -290,7 +301,7 @@ def _read_schema(
             schema.add_table(
                 table,
                 {
-                    x: _parse_type(y, engine) if x in used_names else UNKNOWN
+                    x: _parse_type(y, engine) if has_star or x in used_names else UNKNOWN
                     for x, y in columns.items()
                 },
             )
@@ -939,9 +950,34 @@ def _protect_postgres_multidimensional(
                     parent = node.parent
                     if isinstance(parent, exp.Subquery):
                         parent = parent.parent
-                    if distinct is not None or isinstance(parent, exp.In):
+                    if distinct is not None or isinstance(parent, (exp.In, exp.SetOperation)):
+                        # A set operation can compare arrays itself or feed an IN
+                        # subquery. Normalize the projections in each branch.
                         for typed_proj in node.expressions:
                             _add_typed_projection(typed_proj)
+                        stars = [p for p in prepared_select.expressions if _is_star_projection(p)]
+                        if stars and any(
+                            not p.unalias().type or p.unalias().is_type(ARRAY, UNKNOWN)
+                            for p in node.expressions
+                        ):
+                            # Expanded stars only exist in the typed copy. Restore
+                            # the real column name without any synthetic table alias.
+                            inner = node.expressions[0].unalias()
+                            if not (
+                                len(node.expressions) == len(prepared_select.expressions) == 1
+                                and isinstance(inner, exp.Column)
+                                and inner.is_type(ARRAY)
+                            ):
+                                raise _refuse(
+                                    "Postgres may compare array lower bounds in a subquery with "
+                                    "`*`. List the columns explicitly so their bounds can be normalized."
+                                )
+                            star = stars[0]
+                            column = exp.Column(
+                                this=inner.this.copy(), table=star.args.get("table")
+                            )
+                            star.replace(column)
+                            _add_rebase_proj(column)
                     if distinct is not None and (on_expr := distinct.args.get("on")) is not None:
                         for on_item in on_expr.expressions:
                             _add_rebase(on_item)
@@ -955,6 +991,16 @@ def _protect_postgres_multidimensional(
                                 idx = original.to_py() - 1
                                 if 0 <= idx < len(node.expressions):
                                     _add_typed_projection(node.expressions[idx])
+                            elif (
+                                isinstance(original, exp.Column)
+                                and not original.table
+                                and not g.is_type(ARRAY)
+                            ):
+                                # GROUP BY an output alias has no independent input
+                                # type. The SELECT expression is the grouping key.
+                                for projection in node.expressions:
+                                    if projection.alias == original.name:
+                                        _add_typed_projection(projection)
                             elif g.is_type(ARRAY) and not _is_one_based_array(g):
                                 _add_rebase(g)
                                 for prep_proj in prepared_select.expressions:
@@ -1330,6 +1376,90 @@ def _rewrite_postgres_round_double(node: exp.Round) -> exp.Expr:
     return exp.paren(exp.Add(this=trunc, expression=half_step), copy=False)
 
 
+_ROUNDING = (exp.Floor, exp.Ceil, exp.Round)
+
+
+def _rounding_input(node: exp.Expr) -> exp.Expr:
+    # SQLFrame implements PostgreSQL round(x) as ROUND(CAST(x AS NUMERIC)).
+    if (
+        isinstance(node, exp.Round)
+        and type(node.this) is exp.Cast
+        and node.this.to == exp.DataType.build("decimal")
+    ):
+        return node.this.this
+    return node.this
+
+
+def _rounds_integer(node: exp.Expr) -> bool:
+    """Only discard unscaled rounding if the input is already an exact integer."""
+    while isinstance(node, _ROUNDING):
+        if not _is_whole(node):
+            return False
+        node = _rounding_input(node).unnest()
+    return node.is_type(*exp.DataType.INTEGER_TYPES) and _is_whole(node) and not _is_double(node)
+
+
+def _rounded_float_result(value: exp.Expr) -> t.Optional[exp.Expr]:
+    # Inspect result operands, not e.g. the test of a CASE with BIGINT branches.
+    for result in _get_cast_values(value.unalias()):
+        if _is_whole(result):
+            for part in _get_operands(result):
+                if isinstance(part, _ROUNDING) and not _rounds_integer(part):
+                    # ROUND preserves the type of its input. ROUND(FLOOR(v)) is a LONG.
+                    while isinstance(part, exp.Round) and isinstance(
+                        _rounding_input(part).unnest(), _ROUNDING
+                    ):
+                        part = _rounding_input(part).unnest()
+                    if _is_double(_rounding_input(part)):
+                        return part
+    return None
+
+
+def _as_decimal(
+    value: exp.Expr, target: exp.DataType, rounding: exp.Expr, *, safe: bool = False
+) -> exp.Expr:
+    """Bridge whole floats through BIGINT before scaling or losing significant digits."""
+    convert = exp.TryCast if safe else exp.Cast
+    amount = exp.paren(value.copy(), copy=False)
+    in_range = exp.and_(
+        exp.GTE(this=amount.copy(), expression=exp.Literal.number(-(2**63))),
+        exp.LT(this=amount.copy(), expression=exp.Literal.number(2**63)),
+    )
+    whole = exp.cast(amount.copy(), "bigint")
+    if isinstance(rounding, exp.Round):
+        # Spark ROUND(double) returns DOUBLE, unlike FLOOR/CEIL's LONG. On
+        # PySpark 4.3.0 / Java 17 the decimal conversion drops insignificant
+        # digits at these binary exponents. Round the exact integer in decimal
+        # arithmetic so this doesn't depend on the engine's float formatting.
+        exact = exp.cast(whole.copy(), "decimal(38,0)")
+        whole = exp.Case(
+            ifs=[
+                exp.If(
+                    this=exp.GTE(
+                        this=exp.Abs(this=amount.copy()), expression=exp.Literal.number(2**power)
+                    ),
+                    true=exp.Round(this=exact.copy(), decimals=exp.Literal.number(-digits)),
+                )
+                for power, digits in ((63, 3), (61, 2), (58, 1))
+            ],
+            default=exact,
+        )
+    # Preserve native conversion (including overflow) outside BIGINT. A rounded NaN
+    # stores as NULL in Spark. FLOOR and CEIL have already turned NaN into zero.
+    return exp.Case(
+        ifs=[
+            exp.If(this=in_range, true=convert(this=whole, to=target.copy())),
+            exp.If(
+                this=exp.EQ(
+                    this=amount.copy(), expression=exp.cast(exp.Literal.string("NaN"), "double")
+                ),
+                true=exp.Null(),
+            ),
+        ],
+        default=convert(this=amount, to=target.copy()),
+    )
+
+
 def _rewrite_floor_ceil_nan(node: exp.Expr) -> exp.Expr:
     """
     Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on).
@@ -1385,7 +1515,8 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         or (prepared != statement and to_sql(prepared) != to_sql(statement))
     )
 
-    if not (is_new or any(_depends_on_type(lookup, engine) for lookup in lookups)):
+    unbound = statement.meta.get(UNBOUND_UPDATE_COLUMN)
+    if not (unbound or is_new or any(_depends_on_type(lookup, engine) for lookup in lookups)):
         return statement
 
     # `_annotate` moves the parts of this copy, so find out before which ones belong together. That
@@ -1448,13 +1579,17 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     # A write is atomic. A corrected lookup in one assignment or clause requires
     # checking the functions in every other assignment before submitting any of it.
     affected = is_new or any(map(is_changed, conditions)) or any(map(is_changed, values))
+    if unbound and (not affected or any(problems)):
+        raise ValueError(f"Column `{unbound}` does not exist in the table.")
     checked_values = values if affected else []
     checks = [(part, part) for *_, part in conditions if affected]
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
     float_rewrites: t.Dict[int, exp.Expr] = {}
-    rounding_rewrites: t.Dict[int, exp.Expr] = {}
+    rounding_rewrites: t.Dict[int, t.Tuple[exp.Expr, bool]] = {}
+    decimal_casts: t.Dict[int, t.Tuple[exp.Cast, exp.Expr]] = {}
+    decimal_targets: t.Dict[int, t.Tuple[exp.DataType, exp.Expr]] = {}
     for part, condition in checks:
         for node in part.walk():
             if _is_regex_list_function(node):
@@ -1470,37 +1605,32 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 prepared_node = node_map.get(id(node))
                 if prepared_node is not None and not isinstance(prepared_node.parent, exp.Cast):
                     float_rewrites[id(prepared_node)] = prepared_node
-            if session._is_postgres and isinstance(node, exp.Round):
-                decimals = node.args.get("decimals")
-                is_scale_zero = decimals is None or (decimals.is_int and decimals.to_py() == 0)
-                if (
-                    is_scale_zero
-                    and type(node.this) is exp.Cast
-                    and node.this.to == exp.DataType.build("decimal")
-                    and _is_double(node.this.this)
-                    and not node.this.this.is_type(
+            if isinstance(node, _ROUNDING) and _is_whole(node):
+                keep_integer = _rounds_integer(node)
+                operand = _rounding_input(node)
+                handle_float = (
+                    (
+                        isinstance(node, (exp.Floor, exp.Ceil))
+                        or (session._is_postgres and operand is not node.this)
+                    )
+                    and _is_double(operand)
+                    and not operand.is_type(
                         *exp.DataType.INTEGER_TYPES,
                         exp.DataType.Type.DECIMAL,
                         *exp.DataType.TEXT_TYPES,
                     )
-                ):
-                    prepared_node = node_map.get(id(node))
-                    if isinstance(prepared_node, exp.Round):
-                        rounding_rewrites[id(prepared_node)] = prepared_node
-            if (
-                isinstance(node, (exp.Floor, exp.Ceil))
-                and not node.args.get("decimals")
-                and node.this is not None
-                and _is_double(node.this)
-                and not node.this.is_type(
-                    *exp.DataType.INTEGER_TYPES,
-                    exp.DataType.Type.DECIMAL,
-                    *exp.DataType.TEXT_TYPES,
                 )
-            ):
                 prepared_node = node_map.get(id(node))
-                if prepared_node is not None:
-                    rounding_rewrites[id(prepared_node)] = prepared_node
+                if prepared_node is not None and (keep_integer or handle_float):
+                    rounding_rewrites[id(prepared_node)] = (prepared_node, keep_integer)
+            if (
+                isinstance(node, exp.Cast)
+                and node.to.is_type(exp.DataType.Type.DECIMAL)
+                and node.to.expressions
+                and (rounded := _rounded_float_result(node.this)) is not None
+                and isinstance(cast := node_map.get(id(node)), exp.Cast)
+            ):
+                decimal_casts[id(cast)] = (cast, rounded)
             if session._is_postgres and isinstance(node, exp.Select):
                 prepared_sel = node_map.get(id(node))
                 if isinstance(prepared_sel, exp.Select):
@@ -1559,35 +1689,21 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     )
     if target_types:
         has_unknown_lookup = bool(problem)
-        for col_name, (_, prepared_val, typed_val) in zip(value_targets, checked_values):
+        for index, (col_name, (_, prepared_val, typed_val)) in enumerate(
+            zip(value_targets, checked_values)
+        ):
             if col_name is not None:
                 target_type = target_types.get(_normalize(col_name, engine))
                 # DuckDB rounds the exact literal 1.005 to 1.01 for DECIMAL. Forcing
                 # it through binary DOUBLE first would store 1.00 instead.
-                if (
-                    session._is_duckdb
-                    and target_type
-                    and target_type.is_type(exp.DataType.Type.DECIMAL)
-                ):
+                if target_type and target_type.is_type(exp.DataType.Type.DECIMAL):
+                    if (rounded := _rounded_float_result(typed_val)) is not None:
+                        decimal_targets[index] = (target_type, rounded)
                     literal = prepared_val.unalias().unnest()
                     if isinstance(literal, exp.Neg):
                         literal = literal.this
-                    if literal.is_number:
+                    if session._is_duckdb and literal.is_number:
                         float_rewrites.pop(id(literal), None)
-                # Spark stores a rounded DOUBLE NaN as NULL in DECIMAL. Postgres
-                # NUMERIC can store NaN. Preserve NaN in floating destinations.
-                if (
-                    session._is_postgres
-                    and target_type
-                    and target_type.is_type(exp.DataType.Type.DECIMAL)
-                    and any(id(r) in rounding_rewrites for r in prepared_val.find_all(exp.Round))
-                ):
-                    amount = prepared_val.unalias()
-                    null_if_nan = exp.Nullif(
-                        expression=exp.cast(exp.Literal.string("NaN"), "double")
-                    )
-                    amount.replace(null_if_nan)
-                    null_if_nan.set("this", amount)
                 _check_destination_type(
                     col_name,
                     target_type,
@@ -1646,17 +1762,25 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         prepared_float.replace(exp.cast(prepared_float.copy(), "double"))
     if session._is_postgres and checks:
         _protect_postgres_multidimensional(checks, json_chains, node_map, session)
-    # Each rewrite copies its argument. Apply nested corrections first, regardless
-    # of whether ROUND or FLOOR/CEIL is on the outside.
-    for rounding in reversed(rounding_rewrites.values()):
-        if isinstance(rounding, exp.Round):
+    # Rewrite inside out. A surrounding function or cast copies its input.
+    for rounding, keep_integer in reversed(rounding_rewrites.values()):
+        if keep_integer:
+            rounding.replace(exp.paren(_rounding_input(rounding).copy(), copy=False))
+        elif isinstance(rounding, exp.Round):
             rounding.replace(_rewrite_postgres_round_double(rounding))
         else:
             rounding.replace(_rewrite_floor_ceil_nan(rounding))
+    for cast, rounded in reversed(decimal_casts.values()):
+        cast.replace(_as_decimal(cast.this, cast.to, rounded, safe=isinstance(cast, exp.TryCast)))
     # A function's output name belongs in SELECT, never on the RHS of SET or in VALUES.
     for _, value, _ in checked_values:
         if isinstance(value, exp.Alias):
             value.replace(value.unalias())
+    if decimal_targets:
+        assignments = _get_values(prepared)
+        for index, (target, rounded) in decimal_targets.items():
+            value = assignments[index]
+            value.replace(_as_decimal(value, target, rounded))
     return prepared
 
 

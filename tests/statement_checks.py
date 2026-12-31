@@ -305,3 +305,86 @@ def check_unicode_like(session, sent, F):
         assert stored(session, "patterns") == [
             (i, i == want if i < 8 else None) for i in range(1, 9)
         ]
+
+
+def check_rounding_precision(session, sent, F, fn):
+    # The second lookup also needs correction on SQLGlot versions before 30.41.
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE exact_values(id INT, a INT[], {key}, b BIGINT, v DOUBLE PRECISION,
+            i BIGINT, x BOOLEAN, n DECIMAL(22,0), cents DECIMAL(22,2));
+        INSERT INTO exact_values(id,a,{"m" if duck else "j"},b,v) VALUES
+            (1,ARRAY[30],{one},9007199254740993,9007199254740991),
+            (2,ARRAY[30],{one},-9007199254740993,-9007199254740991),
+            (3,ARRAY[30],{one},9007199254740991,1234567890123456),
+            (4,ARRAY[7],{one},9007199254740993,9007199254740991),
+            (5,ARRAY[30],{one},5,576460752303423616),
+            (6,ARRAY[30],{one},6,9223372036854774784),
+            (7,ARRAY[30],{one},7,-9223372036854775808);
+        CREATE TABLE exact_dst AS SELECT id,i,x,n,cents FROM exact_values WHERE id IN (1,4)
+    """)
+    t = session.table("exact_values")
+
+    def gate():
+        return (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+
+    def values():
+        return {"i": fn(t.b), "x": fn(t.b) == 2**53, "n": fn(t.v) + 0, "cents": fn(t.v)}
+
+    expected = [
+        (1, 2**53 + 1, False, 2**53 - 1, 2**53 - 1),
+        (2, -(2**53 + 1), False, 1 - 2**53, 1 - 2**53),
+        (3, 2**53 - 1, False, 1234567890123456, 1234567890123456),
+        (4, None, None, None, None),
+    ]
+    # PySpark 4.3.0 INSERT uses DOUBLE's decimal representation for round,
+    # but the exact LONG for floor and ceil.
+    for i, exact, rounded in (
+        (5, 576460752303423616, 576460752303423620),
+        (6, 9223372036854774784, 9223372036854774800),
+        (7, -9223372036854775808, -9223372036854776000),
+    ):
+        n = rounded if fn is F.round else exact
+        expected.append((i, i, False, n, n))
+    columns = "id,i,x,n,cents"
+    sent.clear()
+    t.delete(gate() & (fn(t.b) == 2**53)).execute()
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
+    assert stored(session, "exact_values", "id") == [(row[0],) for row in expected]
+    t.update(values(), where=gate()).execute()
+    assert stored(session, "exact_values", columns) == expected
+    t.update(
+        {"i": F.floor(F.round(F.ceil(t.b))), "cents": fn(t.v).cast("decimal(22,2)")},
+        where=gate(),
+    ).execute()
+    assert stored(session, "exact_values", columns) == expected
+    # Parsing a Spark SQL string can yield TryCast rather than Cast.
+    name = "floor" if fn is F.floor else "ceil" if fn is F.ceil else "round"
+    sql = f"CAST({name}(v) AS DECIMAL(22,2))"
+    if not duck and fn is F.round:
+        check_stopped(
+            session,
+            sent,
+            "exact_values",
+            lambda: t.update({"cents": F.expr(sql)}, where=gate()),
+            "round",
+        )
+    else:
+        t.update({"cents": F.expr(sql)}, where=gate()).execute()
+        assert stored(session, "exact_values", columns) == expected
+    if duck:
+        t.update({"cents": F.expr(f"TRY_CAST({name}(v) AS DECIMAL(3,0))")}, where=gate()).execute()
+        assert stored(session, "exact_values", "id,cents") == [(r[0], None) for r in expected]
+    dst = session.table("exact_dst")
+    if isinstance(dst, MergeSupportMixin):
+        dst.merge(
+            t,
+            dst.id == t.id,
+            [
+                WhenMatched(gate() & (fn(t.b) != 2**53)).update(values()),
+                WhenNotMatched(gate()).insert({"id": t.id, **values()}),
+            ],
+        ).execute()
+        assert sum(sql.startswith("MERGE") for sql in sent) == 1
+        assert stored(session, "exact_dst", columns) == expected

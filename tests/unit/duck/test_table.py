@@ -23,6 +23,7 @@ from tests.statement_checks import (
     check,
     check_floor_ceil,
     check_refused,
+    check_rounding_precision,
     check_sibling_functions,
     check_stopped,
     check_unicode_like,
@@ -3189,3 +3190,117 @@ def test_stored_lambda_unicode_like(session, sent):
         )
     t.update({"x": F.transform(t.sa, lambda s: s.ilike("ab"))[0]}).execute()
     assert stored(session, "words") == [(1, False), (2, False), (3, False)]
+
+
+@pytest.mark.parametrize("fn", [F.floor, F.ceil, F.round])
+def test_rounding_precision(session, sent, fn):
+    check_rounding_precision(session, sent, F, fn)
+
+
+def test_real_array_comparisons(session, sent):
+    session._execute("""
+        CREATE TABLE real_arrays(id INT, a INT[], m MAP(INT,INT), f REAL, fa REAL[], x BOOLEAN);
+        INSERT INTO real_arrays VALUES (1,[30],MAP {1:1},0.1,[0.1],NULL),
+            (2,[30],MAP {1:1},0.5,[0.5],NULL), (3,[7],MAP {1:1},0.1,[0.1],NULL)
+    """)
+    t = session.table("real_arrays")
+    w = (t.a[0] == 30) & (t.m[1] == 1)
+    check_stopped(
+        session,
+        sent,
+        "real_arrays",
+        lambda: t.delete(w & F.expr("array_contains(fa,0.1)")),
+        "float",
+    )
+    check_stopped(
+        session,
+        sent,
+        "real_arrays",
+        lambda: t.update({"x": F.expr("array_contains(fa,0.1)")}, where=w),
+        "array_contains",
+    )
+    tenth = F.array(F.lit(0.1))
+    for comparison in (
+        lambda: t.fa == tenth,
+        lambda: tenth == t.fa,
+        lambda: F.array(t.f) == tenth,
+        lambda: t.fa.isin(tenth),
+    ):
+        if DUCKDB_VERSION < (2,):
+            check_stopped(session, sent, "real_arrays", lambda: t.delete(w & comparison()), "float")
+            check_stopped(
+                session,
+                sent,
+                "real_arrays",
+                lambda: t.update({"x": comparison()}, where=w),
+                "float",
+            )
+        else:
+            t.delete(w & comparison()).execute()
+            t.update({"x": comparison()}, where=w).execute()
+            assert stored(session, "real_arrays") == [(1, False), (2, False), (3, None)]
+    t.delete(w & F.array_contains(t.fa, 0.1)).execute()
+    for test in (t.f == 0.1, F.array(t.f.cast("double")) == tenth):
+        t.update({"x": test}, where=w).execute()
+        assert stored(session, "real_arrays") == [(1, False), (2, False), (3, None)]
+    t.update({"x": t.fa == F.array(F.lit(0.5))}, where=w).execute()
+    assert stored(session, "real_arrays") == [(1, False), (2, True), (3, None)]
+
+
+@pytest.mark.parametrize("fn", [F.floor, F.ceil, F.round])
+def test_stored_rounding_precision(session, sent, fn):
+    session._execute("""
+        CREATE TABLE round_lists(id INT,b BIGINT[],v DOUBLE[],i BIGINT,d DECIMAL(22,2),x BOOLEAN);
+        INSERT INTO round_lists(id,b,v) VALUES (1,[9007199254740993],[9007199254740991]),
+            (2,[-9007199254740993],[-9007199254740991]),(3,[9007199254740993],[2.5])
+    """)
+    t = session.table("round_lists")
+    sent.clear()
+    t.update(
+        {
+            "i": F.transform(t.b, lambda x: fn(F.ceil(x)))[0],
+            "d": F.transform(t.v, lambda x: fn(x))[0],
+            "x": F.transform(t.b, lambda x: fn(x) == 2**53)[0],
+        },
+        where=t.id < 3,
+    ).execute()
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+    assert stored(session, "round_lists", "id,i,d,x") == [
+        (1, 2**53 + 1, 2**53 - 1, False),
+        (2, -(2**53 + 1), 1 - 2**53, False),
+        (3, None, None, None),
+    ]
+
+
+def test_real_array_in_stored_transform(session, sent):
+    session._execute("""
+        CREATE TABLE captured(id INT, a INT[], m MAP(INT,INT), fa REAL[], x BOOLEAN);
+        INSERT INTO captured VALUES (1,[30],MAP {1:1},[0.1],NULL),
+            (2,[30],MAP {1:1},[0.5],NULL), (3,[7],MAP {1:1},[0.1],NULL)
+    """)
+    t = session.table("captured")
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    check_stopped(
+        session,
+        sent,
+        "captured",
+        lambda: t.update(
+            {"x": F.expr("transform(fa, i -> array_contains(fa, 0.1))[0]")}, where=gate
+        ),
+        "array_contains",
+    )
+
+    def compare():
+        return t.update(
+            {"x": F.transform(t.fa, lambda v: F.array(v) == F.array(F.lit(0.1)))[0]}, where=t.id < 3
+        )
+
+    if DUCKDB_VERSION < (2,):
+        check_stopped(session, sent, "captured", compare, "float")
+    else:
+        compare().execute()
+        assert stored(session, "captured") == [(1, False), (2, False), (3, None)]
+    t.update(
+        {"x": F.transform(t.fa, lambda v: F.array(v) == F.array(F.lit(0.5)))[0]}, where=t.id < 3
+    ).execute()
+    assert stored(session, "captured") == [(1, False), (2, True), (3, None)]

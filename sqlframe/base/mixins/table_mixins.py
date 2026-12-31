@@ -13,6 +13,7 @@ from sqlglot.helper import object_to_dict
 
 from sqlframe.base.column import Column
 from sqlframe.base.lambdas import has_lambda_parameter, is_lambda_parameter
+from sqlframe.base.statements import UNBOUND_UPDATE_COLUMN
 from sqlframe.base.table import (
     DF,
     Clause,
@@ -98,7 +99,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
         self_expr = self.expression.ctes[0].this.args["from_"].this
 
         condition = self._ensure_where_condition(where)
-        update_set = self._ensure_and_normalize_update_set(set_, condition)
+        update_set, unbound = self._ensure_and_normalize_update_set(set_, condition)
         update_expr = exp.Update(
             this=self_expr,
             expressions=[
@@ -111,13 +112,16 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
             where=exp.Where(this=condition),
         )
 
+        if unbound:
+            update_expr.meta[UNBOUND_UPDATE_COLUMN] = unbound
         return LazyExpression(update_expr, self.session)
 
     def _ensure_and_normalize_update_set(
         self,
         set_: t.Dict[t.Union[Column, str], t.Union[Column, "ColumnOrLiteral", exp.Expression]],
         condition: exp.Expr,
-    ) -> t.Dict[str, exp.Expression]:
+    ) -> t.Tuple[t.Dict[str, exp.Expression], t.Optional[str]]:
+        unbound = None
         self_name = self.expression.ctes[0].this.args["from_"].this.alias_or_name
         update_set = {}
         values = [(key, self._ensure_and_normalize_col(val)) for key, val in set_.items()]
@@ -149,13 +153,33 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                     or col_expr.table == self.expression.args["from_"].this.alias_or_name
                 ):
                     col_expr.set("table", exp.to_identifier(self_name))
+                elif (
+                    has_lookup
+                    and self.session._is_duckdb
+                    and not col_expr.table
+                    and col_expr.name in self._columns
+                    and not col_expr.find_ancestor(exp.Query)
+                    and (scope := col_expr.find_ancestor(exp.Lambda)) is not None
+                    and len(scope.expressions) == 1
+                    and scope.expressions[0].name.lower() != col_expr.name.lower()
+                ):
+                    # A SQL lambda can capture a target column. Check the capture
+                    # in the scope of the write, keeping the old error otherwise.
+                    unbound = unbound or col_expr.name
+                    col_expr.set("table", exp.to_identifier(self_name))
+                elif (
+                    has_lookup and self.session._is_postgres and col_expr.find_ancestor(exp.Select)
+                ):
+                    # Resolve the column in its own subquery. Keep the old binding
+                    # error if this write will not go through the statement checks.
+                    unbound = unbound or col_expr.alias_or_name
                 else:
                     raise ValueError(
                         f"Column `{col_expr.alias_or_name}` does not exist in the table."
                     )
 
             update_set[key] = val_column.expression
-        return update_set
+        return update_set, unbound
 
 
 class DeleteSupportMixin(_BaseTableMixins, t.Generic[DF]):
