@@ -8,10 +8,12 @@ rows before, and could now write the wrong ones. Queries and other statements do
 
 from __future__ import annotations
 
+import datetime
 import itertools
 import math
 import operator
 import re
+import struct
 import typing as t
 from functools import lru_cache
 
@@ -96,6 +98,71 @@ ONLY_IN_JAVA = re.compile(r"\\v|\[.*(?<!\\)(\[|&&)", re.DOTALL)
 ESCAPES = {"d": "1", "n": "\n", "r": "\r", "s": " ", "t": "\t"}
 # In the format of a time: parts of a second
 SECOND_FRACTION = re.compile(r"(?<!%)S|%f")
+# Safe date_format strftime templates that match Spark on both DuckDB and Postgres.
+SAFE_DATE_FORMAT = re.compile(r"^(?:%Y|%[mdHMS](?:strict)?|[^%a-zA-Z])*$")
+# Spark-compatible date_format patterns on DuckDB/Postgres (Java format tokens before conversion).
+SAFE_JAVA_DATE_FORMAT = re.compile(r"^(?:yyyy|MM|dd|HH|mm|ss|[^a-zA-Z])*$")
+_SAFE_STRPTIME_TOKEN = re.compile(r"(%Y|%-?[mdHMS]|%[mdHMS]strict|[-./: ])")
+_STRPTIME_PARTS: t.Dict[str, t.Tuple[str, str]] = {
+    "%Y": (r"(?P<year>\d{4})", "year"),
+    "%m": (r"(?P<month>0[1-9]|1[0-2])", "month"),
+    "%mstrict": (r"(?P<month>0[1-9]|1[0-2])", "month"),
+    "%-m": (r"(?P<month>[1-9]|1[0-2])", "month"),
+    "%d": (r"(?P<day>0[1-9]|[12]\d|3[01])", "day"),
+    "%dstrict": (r"(?P<day>0[1-9]|[12]\d|3[01])", "day"),
+    "%-d": (r"(?P<day>[1-9]|[12]\d|3[01])", "day"),
+    "%H": (r"(?P<hour>[01]\d|2[0-3])", "hour"),
+    "%Hstrict": (r"(?P<hour>[01]\d|2[0-3])", "hour"),
+    "%-H": (r"(?P<hour>\d|1\d|2[0-3])", "hour"),
+    "%M": (r"(?P<minute>[0-5]\d)", "minute"),
+    "%Mstrict": (r"(?P<minute>[0-5]\d)", "minute"),
+    "%-M": (r"(?P<minute>\d|[1-5]\d)", "minute"),
+    "%S": (r"(?P<second>[0-5]\d)", "second"),
+    "%Sstrict": (r"(?P<second>[0-5]\d)", "second"),
+    "%-S": (r"(?P<second>\d|[1-5]\d)", "second"),
+}
+# Functions that read trailing spaces of Postgres fixed-width CHAR(n) columns differently from Spark.
+CHAR_SENSITIVE_FUNCS = (
+    exp.Length,
+    exp.Concat,
+    exp.ConcatWs,
+    exp.Substring,
+    exp.Left,
+    exp.Right,
+    exp.RegexpSplit,
+    exp.RegexpExtractAll,
+    exp.RegexpExtract,
+    exp.RegexpReplace,
+    exp.RegexpLike,
+    exp.ArrayToString,
+    exp.StrPosition,
+    exp.Overlay,
+    exp.Trim,
+)
+# Confirmed-differing SQLGlot function classes guarded for optional availability across 30.2-30.41.
+_LOG_FUNCS = tuple(c for c in (exp.Ln, exp.Log, getattr(exp, "Log10", None)) if c is not None)
+_DAY_MONTH_NAME_FUNCS = tuple(
+    c for c in (getattr(exp, "Dayname", None), getattr(exp, "Monthname", None)) if c is not None
+)
+_REGEXP_FUNCS = tuple(
+    c
+    for c in (
+        exp.RegexpLike,
+        exp.RegexpReplace,
+        exp.RegexpExtract,
+        getattr(exp, "RegexpCount", None),
+    )
+    if c is not None
+)
+_TRIM_FUNCS = tuple(
+    c
+    for c in (
+        exp.Trim,
+        getattr(exp, "LTrim", None),
+        getattr(exp, "RTrim", None),
+    )
+    if c is not None
+)
 
 TIMES_WITH_ZONE = (TYPE.TIMESTAMPLTZ, TYPE.TIMESTAMPTZ)
 LOOKS_DIFFERENT = (
@@ -226,7 +293,103 @@ def _get_shared_difference(
 
     if _sorts(node, ARRAY):
         return "arrays are in another order if an element is NULL"
+
+    # Confirmed scalar function differences (checked in both conditions and stored values).
+    if isinstance(node, (exp.Ceil, exp.Floor)) and node.args.get("decimals"):
+        return f"`{node.sql_name().lower()}` with a scale can round binary floats differently"
+    if isinstance(node, exp.DateDiff):
+        unit = (node.text("unit") or "DAY").upper()
+        allowed_units = (
+            _VERIFIED_DUCKDB_DATEDIFF_UNITS if is_duckdb else _VERIFIED_POSTGRES_DATEDIFF_UNITS
+        )
+        if unit not in allowed_units:
+            return f"`datediff` with unit `{unit.lower()}` counts boundaries differently than Spark"
+    if isinstance(node, exp.MonthsBetween) or name == "MONTHS_BETWEEN":
+        return "`months_between` returns another precision or whole number than in Spark"
+    if isinstance(node, exp.Factorial) or name == "FACTORIAL":
+        return "`factorial` returns a large number instead of NULL for inputs above 20"
+    if isinstance(node, getattr(exp, "Typeof", ())) or name in ("TYPEOF", "PG_TYPEOF"):
+        return "`typeof` returns the database type name instead of Spark's"
+    if isinstance(node, exp.Soundex) or name == "SOUNDEX":
+        return "`soundex` handles digits and non-ASCII characters differently than Spark"
+    if isinstance(node, exp.Chr) or name == "CHR":
+        return "`chr` does not wrap values above 255 like Spark"
+    if isinstance(node, (exp.JSONExtract, exp.JSONExtractScalar)):
+        return "`get_json_object` formats values and JSON paths differently than Spark"
+    if isinstance(node, exp.StrPosition) and node.args.get("position"):
+        return "`locate` handles start positions below 1 and empty patterns differently than Spark"
+    if isinstance(node, exp.Overlay):
+        pos = node.args.get("from_")
+        length = node.args.get("for_")
+        is_safe_pos = pos is not None and pos.is_int and pos.to_py() >= 1
+        is_safe_len = length is None or (length.is_int and length.to_py() >= 0)
+        if not (is_safe_pos and is_safe_len):
+            return "`overlay` handles negative length and start positions differently"
+    if isinstance(node, (exp.Upper, exp.Lower)) and not _is_verified_case_fold(node, is_duckdb):
+        return f"`{node.sql_name().lower()}` maps non-ASCII characters differently than Spark"
+    if isinstance(node, _REGEXP_FUNCS):
+        return f"`{node.sql_name().lower()}` regex matching differs from Java regex in Spark"
+    if isinstance(node, exp.TimeToStr):
+        fmt = node.args.get("format")
+        if not (
+            fmt is not None
+            and fmt.is_string
+            and (SAFE_DATE_FORMAT.match(fmt.name) or SAFE_JAVA_DATE_FORMAT.match(fmt.name))
+        ):
+            return "`date_format` format specifiers differ from Spark"
+    if isinstance(node, exp.TsOrDsToDate) and node.args.get("format"):
+        if not _matches_date_format(node.this, node.args.get("format")):
+            return "`to_date` with a format accepts inputs that Spark rejects"
+    if isinstance(node, exp.StrToDate):
+        if not _matches_date_format(node.this, node.args.get("format")):
+            return "`to_date` with a format accepts inputs that Spark rejects"
+    if isinstance(node, exp.StrToTime):
+        if not _matches_date_format(node.this, node.args.get("format")):
+            return "`to_timestamp` with a format accepts inputs that Spark rejects"
+    if isinstance(node, exp.StrToUnix):
+        if not _matches_date_format(node.this, node.args.get("format")):
+            return "`unix_timestamp` with a format accepts inputs that Spark rejects"
+    if isinstance(node, exp.Sign) and not _is_whole(node.this):
+        return "`signum` returns 0 instead of NaN for NaN"
     return None
+
+
+def _matches_date_format(value: t.Optional[exp.Expr], fmt: t.Optional[exp.Expr]) -> bool:
+    """Whether a constant text strictly matches a simple date/time format identically to Spark."""
+    while isinstance(value, exp.Cast) and value.is_type(*TEXTS):
+        value = value.this
+    if not (value is not None and value.is_string and fmt is not None and fmt.is_string):
+        return False
+    tokens = _SAFE_STRPTIME_TOKEN.findall(fmt.name)
+    if "".join(tokens) != fmt.name:
+        return False
+    seen: t.Set[str] = set()
+    parts: t.List[str] = []
+    for token in tokens:
+        if token in _STRPTIME_PARTS:
+            regex, group = _STRPTIME_PARTS[token]
+            if group in seen:
+                return False
+            seen.add(group)
+            parts.append(regex)
+        else:
+            parts.append(re.escape(token))
+    match = re.fullmatch("".join(parts), value.name)
+    if match is None:
+        return False
+    groups = match.groupdict()
+    try:
+        datetime.datetime(
+            int(groups.get("year", 2000)),
+            int(groups.get("month", 1)),
+            int(groups.get("day", 1)),
+            int(groups.get("hour", 0)),
+            int(groups.get("minute", 0)),
+            int(groups.get("second", 0)),
+        )
+    except ValueError:
+        return False
+    return True
 
 
 def _get_struct_difference(
@@ -296,12 +459,17 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
             for x in _get_operands(node.this)
         ):
             return "`round` of a double in SQL rounds halves to the even number"
-    if is_duckdb and isinstance(node, exp.Round) and node.args.get("decimals"):
+    if isinstance(node, exp.Round) and node.args.get("decimals"):
         decimals = node.args["decimals"]
         is_zero = decimals.is_int and decimals.to_py() == 0
-        if not is_zero and not _is_whole(node.this) and not _is_decimal(node.this):
+        inner = node.this
+        if not is_duckdb and type(inner) is exp.Cast and inner.to == exp.DataType.build("decimal"):
+            inner = inner.this
+        if not is_zero and not _is_whole(inner) and not _is_decimal(inner):
             return (
                 "`round` of a double with decimal places rounds binary floats instead of decimals"
+                if is_duckdb
+                else "`round` of a double with decimal places loses precision beyond 15 digits"
             )
 
     if isinstance(node, exp.TsOrDsToDate) and not node.args.get("format"):
@@ -450,6 +618,42 @@ def _get_division_difference(
 
 
 def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
+    name = _get_name(node)
+    if isinstance(node, exp.In) and node.this.is_type(TYPE.FLOAT):
+        if any(x.is_type(TYPE.DECIMAL) or _is_rounded_float(x) for x in node.expressions):
+            return "`IN` rounds a decimal to a `real`"
+    values = _get_compared_values(node)
+    if any(x.is_type(TYPE.FLOAT) for x in values) and any(x.is_type(TYPE.DECIMAL) for x in values):
+        return "a decimal is compared with a `real` differently than in Spark"
+    if isinstance(node, exp.ILike):
+        pat = node.expression
+        if not (
+            pat is not None
+            and pat.is_string
+            and pat.name.isascii()
+            and not ({"k", "K"} & set(pat.name))
+        ):
+            return "`ILIKE` does not fold non-ASCII case in a C-locale Postgres database"
+    if isinstance(node, CHAR_SENSITIVE_FUNCS):
+        if any(x.is_type(TYPE.CHAR) for x in node.iter_expressions()):
+            return "`char(n)` strips trailing spaces on Postgres instead of padding like Spark"
+    if isinstance(node, exp.Second) or (
+        isinstance(node, exp.Extract) and node.name.lower() == "second"
+    ):
+        if not _is_whole(node) and not isinstance(node.parent, exp.Floor):
+            return "`second` includes fractional seconds on Postgres instead of cutting them off"
+    if isinstance(node, exp.Extract) and node.name.lower() == "isodow":
+        return "`dayofweek` returns 8 for Sunday instead of 1"
+    if isinstance(node, exp.Initcap) and not (
+        node.this is not None
+        and node.this.is_string
+        and all(c.isascii() and (c.isalnum() or c == " ") for c in node.this.name)
+    ):
+        return "`initcap` capitalizes letters after `_` and `-` instead of only spaces"
+    if isinstance(node, (exp.ToBase64, exp.Encode)) or name == "ENCODE":
+        return "`base64` inserts line breaks every 76 characters on Postgres"
+    if isinstance(node, (exp.FromBase64, exp.Decode)) or name == "DECODE":
+        return "`unbase64` returns Postgres bytea text format differently than Spark"
     if isinstance(node, (exp.Concat, exp.DPipe)) and not node.is_type(*TEXTS):
         operands = list(node.flatten() if isinstance(node, exp.DPipe) else node.expressions)
         if not any(map(_is_text, operands)) and not all(isinstance(x, exp.Array) for x in operands):
@@ -508,6 +712,38 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
 
 def _get_duckdb_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
     name = _get_name(node)
+    if isinstance(node, (exp.Like, exp.ILike)) and not isinstance(node.parent, exp.Escape):
+        if not node.expression.is_string or "\\" in node.expression.name:
+            return "`LIKE` has no escape character"
+    values = _get_compared_values(node)
+    if any(x.is_type(TYPE.FLOAT) for x in values):
+        if any(x.is_type(TYPE.DECIMAL) or _is_rounded_float(x) for x in values):
+            return "a decimal is rounded to a `float` there before it's compared with one"
+    if isinstance(node, _LOG_FUNCS) or name in ("LN", "LOG", "LOG2", "LOG10", "LOG1P"):
+        return "`ln`/`log` returns `-Infinity` or `NaN` instead of NULL on DuckDB"
+    if isinstance(node, _DAY_MONTH_NAME_FUNCS) or name in ("DAYNAME", "MONTHNAME"):
+        return "`dayname`/`monthname` returns full names instead of three-letter abbreviations"
+    if isinstance(node, getattr(exp, "BitCount", ())) or name == "BIT_COUNT":
+        return "`bit_count` counts 32 bits instead of 64 for negative integers"
+    if isinstance(node, getattr(exp, "Hash", ())) or name == "HASH":
+        return "`hash` uses another hash function than Spark"
+    if isinstance(node, exp.JSONFormat) or name == "TO_JSON":
+        return "`to_json` includes NULL struct fields that Spark omits"
+    if isinstance(node, exp.SplitPart):
+        part = node.args.get("part_index")
+        if part is None or not (part.is_int and part.to_py() != 0):
+            return "`split_part` returns an empty text for part 0 instead of an error"
+    if isinstance(node, _TRIM_FUNCS) or name in ("TRIM", "LTRIM", "RTRIM", "BTRIM"):
+        has_chars = bool(node.args.get("expression")) or (
+            isinstance(node, exp.Anonymous) and len(node.expressions) > 1
+        )
+        arg = (
+            node.expressions[0]
+            if isinstance(node, exp.Anonymous) and node.expressions
+            else node.this
+        )
+        if not has_chars and not (arg is not None and arg.is_string and arg.name.isascii()):
+            return "`trim` strips Unicode whitespace characters that Spark keeps"
     if isinstance(node, exp.Reduce) and (node.args.get("finish") or not node.args.get("initial")):
         return "SQLFrame doesn't pass the initial value and the finish function of `aggregate` on"
     if isinstance(node, exp.GenerateSeries) or name == "GENERATE_SERIES":
@@ -591,6 +827,16 @@ def _get_duckdb_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
             function = node.sql_name().lower()
             return f"`{function}` returns the elements in another order and ignores NULL"
     return None
+
+
+def _is_rounded_float(value: exp.Expr) -> bool:
+    """Whether this is a number such as 0.1, which a `float` can't hold exactly."""
+    value = value.unnest()
+    value = value.this if isinstance(value, exp.Neg) else value
+    if not value.is_number or value.is_int or value.meta.get("is_double"):
+        return False
+    number = float(value.name)
+    return struct.unpack("f", struct.pack("f", number))[0] != number
 
 
 @lru_cache(maxsize=None)
@@ -729,6 +975,8 @@ def _is_whole(value: t.Optional[exp.Expr]) -> bool:
     value = value.unnest()
     if isinstance(value, exp.Div):
         return False
+    if isinstance(value, (exp.Ceil, exp.Floor, exp.Round, exp.Sign)):
+        return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
     if isinstance(value, (exp.StrToTime, exp.StrToUnix)):
         return not SECOND_FRACTION.search(value.args["format"].sql())
     if _is_seconds(value) or isinstance(value, exp.TimeToUnix):
@@ -736,7 +984,12 @@ def _is_whole(value: t.Optional[exp.Expr]) -> bool:
         while isinstance(inner, exp.Cast) and not inner.is_type(TYPE.DATE):
             inner = inner.this
         return inner.is_type(TYPE.DATE) or (isinstance(inner, exp.StrToTime) and _is_whole(inner))
-    if value.is_int or value.is_type(*INTEGERS) or isinstance(value, COUNTS) or _is_ascii(value):
+    has_fractional_seconds = any(
+        _is_seconds(x) and not _is_whole(x) for x in value.find_all(exp.Extract, exp.Second)
+    )
+    if not has_fractional_seconds and (
+        value.is_int or value.is_type(*INTEGERS) or isinstance(value, COUNTS) or _is_ascii(value)
+    ):
         return True
     if isinstance(value, (exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)):
         operands = list(value.iter_expressions())
@@ -749,8 +1002,6 @@ def _is_whole(value: t.Optional[exp.Expr]) -> bool:
         if value.args.get("default") is not None:
             results.append(value.args["default"])
         return bool(results) and all(isinstance(x, exp.Null) or _is_whole(x) for x in results)
-    if isinstance(value, (exp.Ceil, exp.Floor, exp.Round, exp.Sign)):
-        return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
     return isinstance(value, exp.TimeToStr) and "." not in value.args["format"].sql()
 
 
@@ -1263,6 +1514,28 @@ _VERIFIED_ANONYMOUS_SHARED = frozenset(
 )
 _VERIFIED_ANONYMOUS_DUCKDB = frozenset({"GENERATE_SERIES", "LIST_SLICE", "LIST_SORT", "MAP_CONCAT"})
 _VERIFIED_DATE_EXTRACT_PARTS = frozenset({"YEAR", "MONTH", "DAY"})
+# DuckDB counts boundary crossings for month/quarter/year; Postgres rounds week/quarter.
+_VERIFIED_DUCKDB_DATEDIFF_UNITS = frozenset({"DAY", "WEEK", "HOUR", "MINUTE", "SECOND"})
+_VERIFIED_POSTGRES_DATEDIFF_UNITS = frozenset({"DAY", "MONTH", "YEAR", "HOUR", "MINUTE", "SECOND"})
+# Map internal SQLGlot AST names to actionable public PySpark/SQL function names in refusal messages.
+_PUBLIC_FUNC_NAMES: t.Dict[str, str] = {
+    "date_str_to_date": "to_date",
+    "day_of_week": "dayofweek",
+    "ends_with": "endswith",
+    "json_extract": "get_json_object",
+    "json_extract_scalar": "get_json_object",
+    "pg_typeof": "typeof",
+    "str_position": "locate",
+    "str_to_date": "to_date",
+    "str_to_time": "to_timestamp",
+    "str_to_unix": "unix_timestamp",
+    "time_str_to_time": "to_timestamp",
+    "time_to_str": "date_format",
+    "time_to_unix": "unix_timestamp",
+    "timestamp_trunc": "date_trunc",
+    "ts_or_ds_add": "date_add",
+    "ts_or_ds_to_date": "to_date",
+}
 # ASCII characters that non-ASCII Unicode codepoints can map to under upper/lower across Spark,
 # DuckDB, and Postgres locales: ß->SS, ı->I, ſ->S, ﬀ..ﬆ->FF/FI/FL/FFI/FFL/ST, İ->i, K->k.
 _CASE_FOLD_UNSAFE_ASCII = frozenset("FIKSfiks")
@@ -1272,6 +1545,8 @@ def _is_date_value(expr: t.Optional[exp.Expr]) -> bool:
     """Whether `expr` is provably a DATE value (not a text string or timezone-bearing timestamp)."""
     if expr is None:
         return False
+    if isinstance(expr, exp.DateStrToDate):
+        return _is_plain_text(expr.this)
     if isinstance(expr, exp.TsOrDsToDate):
         return not expr.args.get("format") and (
             expr.this.is_type(TYPE.DATE) or _is_plain_text(expr.this)
@@ -1333,11 +1608,16 @@ def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) ->
         )
     if not isinstance(node, exp.Func):
         return None
-    if isinstance(node, _CORE_SQL_FUNCS) or isinstance(node, _VERIFIED_SHARED_FUNCS):
+    has_scale = isinstance(node, (exp.Ceil, exp.Floor)) and bool(node.args.get("decimals"))
+    if (
+        isinstance(node, _CORE_SQL_FUNCS) or isinstance(node, _VERIFIED_SHARED_FUNCS)
+    ) and not has_scale:
         return None
     if is_duckdb and isinstance(node, _VERIFIED_DUCKDB_ONLY_FUNCS):
         return None
     if isinstance(node, exp.TsOrDsToDate) and not node.args.get("format"):
+        return None
+    if isinstance(node, exp.DateStrToDate) and _is_plain_text(node.this):
         return None
     if not is_duckdb and isinstance(node, exp.Collate):
         return None
@@ -1366,7 +1646,15 @@ def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) ->
     if isinstance(node, (exp.DateAdd, exp.DateSub)) and _is_date_value(node.this):
         return None
     if (
+        isinstance(node, exp.TsOrDsAdd)
+        and (node.text("unit") or "DAY").upper() == "DAY"
+        and _is_date_value(node.this)
+    ):
+        return None
+    if (
         isinstance(node, exp.DateDiff)
+        and (node.text("unit") or "DAY").upper()
+        in (_VERIFIED_DUCKDB_DATEDIFF_UNITS if is_duckdb else _VERIFIED_POSTGRES_DATEDIFF_UNITS)
         and _is_date_value(node.this)
         and _is_date_value(node.expression)
     ):
@@ -1387,11 +1675,13 @@ def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) ->
             and _is_date_value(node.parent)
         ):
             return None
-        func_name = node.name.lower()
+        raw_name = node.name.lower()
+        func_name = _PUBLIC_FUNC_NAMES.get(raw_name, raw_name)
     elif isinstance(node, exp.Extract) and node.this is not None:
         func_name = f"extract({node.this.name.lower()})"
     else:
-        func_name = node.sql_name().lower()
+        raw_name = node.sql_name().lower()
+        func_name = _PUBLIC_FUNC_NAMES.get(raw_name, raw_name)
     engine_name = "DuckDB" if is_duckdb else "Postgres"
     return (
         f"SQLFrame has not verified that `{func_name}` matches Spark on {engine_name} "
