@@ -207,9 +207,7 @@ class DuckDBSession(
             by_default = truncates_casts(self.input_dialect)
             if sql.find(exp.Pivot):
                 sql = sql.copy()
-                fold_pivot_in_constants(
-                    sql, truncate_int_casts=by_default, only_truncating_int_casts=True
-                )
+                fold_pivot_in_constants(sql, truncate_int_casts=by_default)
                 use_spark_nulls_in_pivots(sql, self._get_pivot_aggregate_types)
             sql = truncate_integer_casts(sql, by_default)
             if (
