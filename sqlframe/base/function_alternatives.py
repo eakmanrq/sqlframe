@@ -1546,12 +1546,14 @@ def unix_timestamp_bgutil(
 
 
 def unix_seconds_extract_epoch(col: ColumnOrName) -> Column:
-    return Column(
+    column = Column(
         expression.Extract(
             this=expression.Var(this="EPOCH"),
             expression=Column.ensure_col(col).column_expression,
         )
     )
+    column.column_expression.meta[UNVERIFIED_FUNCTION] = "unix_seconds"
+    return column
 
 
 def unix_millis_multiply_epoch(col: ColumnOrName) -> Column:
