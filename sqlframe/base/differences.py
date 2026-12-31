@@ -670,6 +670,16 @@ def _get_like_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
     return None
 
 
+def _array_elements(value: exp.Expr) -> t.List[exp.Expr]:
+    """Use the literal elements when possible, otherwise the declared element type."""
+    value = value.unnest()
+    if isinstance(value, exp.Array):
+        return list(value.expressions)
+    if value.type and value.is_type(ARRAY):
+        return list(value.type.expressions)
+    return []
+
+
 def _float_operands(node: exp.Expr) -> t.List[exp.Expr]:
     """Operands that DuckDB can coerce to a common REAL before a comparison."""
     if isinstance(node, exp.If):
@@ -679,8 +689,8 @@ def _float_operands(node: exp.Expr) -> t.List[exp.Expr]:
         if node.args.get("default"):
             results.append(node.args["default"])
         return results
-    if isinstance(node, exp.ArrayContains) and isinstance(node.this.unnest(), exp.Array):
-        return [*node.this.unnest().expressions, node.expression]
+    if isinstance(node, exp.ArrayContains):
+        return [*_array_elements(node.this), node.expression]
     if isinstance(
         node, (exp.Coalesce, exp.Greatest, exp.Least, exp.Add, exp.Sub, exp.Mul, exp.Mod)
     ):
@@ -781,7 +791,19 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
 
 def _get_duckdb_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
     name = _get_name(node)
-    for values in (_get_compared_values(node), _float_operands(node)):
+    compared = _get_compared_values(node)
+    elements = [element for value in compared for element in _array_elements(value)]
+    if any(x.is_type(TYPE.FLOAT) for x in elements):
+        # Before DuckDB 2 even a Python double in an array may be narrowed to REAL.
+        old = _get_duckdb_version() < (2,)
+        if any(
+            x.is_type(TYPE.DECIMAL)
+            or _is_rounded_float(x, include_double=old)
+            or (old and x.is_type(TYPE.DOUBLE) and not x.is_number)
+            for x in elements
+        ):
+            return "comparing arrays can round an element to a `float` before Spark would"
+    for values in (compared, _float_operands(node)):
         if any(x.is_type(TYPE.FLOAT) for x in values) and any(
             x.is_type(TYPE.DECIMAL) or _is_rounded_float(x) for x in values
         ):
@@ -896,11 +918,11 @@ def _get_duckdb_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t
     return None
 
 
-def _is_rounded_float(value: exp.Expr) -> bool:
+def _is_rounded_float(value: exp.Expr, *, include_double: bool = False) -> bool:
     """Whether this is a number such as 0.1, which a `float` can't hold exactly."""
     value = value.unnest()
     value = value.this if isinstance(value, exp.Neg) else value
-    if not value.is_number or value.is_int or value.meta.get("is_double"):
+    if not value.is_number or value.is_int or (value.meta.get("is_double") and not include_double):
         return False
     number = float(value.name)
     return struct.unpack("f", struct.pack("f", number))[0] != number
@@ -992,8 +1014,10 @@ def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
         and not isinstance(value.expressions[0], exp.Slice)
         and isinstance(transform := value.this.unnest(), exp.Transform)
         and isinstance(transform.expression, exp.Lambda)
-        and isinstance(result := transform.expression.this.unnest(), (exp.Floor, exp.Ceil))
-        and not result.args.get("decimals")
+        and isinstance(
+            result := transform.expression.this.unnest(), (exp.Floor, exp.Ceil, exp.Round)
+        )
+        and _is_whole(result)
     ):
         return [result]
     if isinstance(value, exp.Column):
