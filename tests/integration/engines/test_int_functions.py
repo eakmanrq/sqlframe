@@ -2358,7 +2358,9 @@ def test_trunc_keeps_date_type_in_exported_sql(get_session_and_func, get_func):
         query = df.select(trunc(date, unit).alias("x"))
         assert query.first()[0] == datetime.date(2024, 3, 1)
         # The optimized SQL keeps the cast to DATE: DuckDB's date_trunc returns a timestamp.
-        assert duckdb.sql(query.sql(dialect="duckdb")).fetchone()[0] == datetime.date(2024, 3, 1)
+        exported = duckdb.sql(query.sql(dialect="duckdb")).fetchone()
+        assert exported is not None
+        assert exported[0] == datetime.date(2024, 3, 1)
 
 
 def test_slice(get_session_and_func, get_func):
