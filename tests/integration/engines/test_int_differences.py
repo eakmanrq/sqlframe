@@ -2141,3 +2141,20 @@ def test_stored_value_allowlist_and_floor_ceil_extremes(session):
     floor_plus_zero = annotate_expr(F.floor("d") + 0, extra_types={"d": ("double", "spark")})
     diff = get_difference(exp.Cast(this=floor_plus_zero, to=exp.DataType.build("varchar")), session)
     assert diff is not None and "as text" in diff
+
+    # Indexing a transform preserves its result: integral for BIGINT, still a float for text.
+    if is_duck:
+        for fn in (F.floor, F.ceil):
+            element = annotate_expr(F.transform(F.array("d"), lambda x: fn(x))[0])
+            assert (
+                get_difference(
+                    exp.Cast(this=element.copy(), to=exp.DataType.build("bigint")), session
+                )
+                is None
+            )
+            reason = get_difference(
+                exp.Cast(this=element.copy(), to=exp.DataType.build("varchar")), session
+            )
+            assert reason is not None and "as text" in reason
+        fraction = annotate_expr(F.transform(F.array("d"), lambda x: x / 4)[0])
+        assert get_difference(exp.Cast(this=fraction, to=exp.DataType.build("bigint")), session)

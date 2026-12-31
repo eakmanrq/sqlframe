@@ -928,6 +928,18 @@ def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
     value = value.unnest()
     while isinstance(value, exp.Cast) and value.is_type(*TEXTS):
         value = value.this.unnest()
+    # A lookup in transform(..., x -> floor(x)) has a floating type, but each
+    # result is whole. Keep the rounding expression for both integer and text checks.
+    if (
+        isinstance(value, exp.Bracket)
+        and len(value.expressions) == 1
+        and not isinstance(value.expressions[0], exp.Slice)
+        and isinstance(transform := value.this.unnest(), exp.Transform)
+        and isinstance(transform.expression, exp.Lambda)
+        and isinstance(result := transform.expression.this.unnest(), (exp.Floor, exp.Ceil))
+        and not result.args.get("decimals")
+    ):
+        return [result]
     if isinstance(value, exp.Column):
         select = value.find_ancestor(exp.Select)
         from_ = select.args.get("from_") if select else None
