@@ -11,12 +11,13 @@ import psycopg2
 import pytest
 from sqlglot import Dialect
 
-from sqlframe.base.table import WhenMatched, WhenNotMatched
+from sqlframe.base.table import WhenMatched, WhenNotMatched, WhenNotMatchedBySource
 from sqlframe.postgres import PostgresSession
 from sqlframe.postgres import functions as F
 from tests.statement_checks import (
     READS_TYPES,
     check,
+    check_floor_ceil,
     check_refused,
     get_statements,
     record_sql,
@@ -2803,3 +2804,167 @@ def test_review_pg_operators_dates_and_varchar_char_destinations(postgres_sessio
             t.update({"x": t["s"][0].cast("varchar(2)")}, where=changed_lookups(t)).execute()
         assert all(sql.startswith(READS_TYPES) for sql in sent)
         assert stored(postgres_session, tbl, "id, x") == before_lim
+
+
+@pytest.fixture
+def function_table(session):
+    session._execute("""
+        CREATE TABLE fn_values (
+            id INT, x INT, txt TEXT, flag BOOLEAN, v FLOAT8, out_d FLOAT8,
+            a INT[], j JSONB, ts TIMESTAMP, tz TIMESTAMPTZ
+        );
+        INSERT INTO fn_values VALUES
+            (1, 0, 'ab', false, 2.7, 0, ARRAY[30], '["one"]', '2024-01-07 10:00:59.9', '2024-01-07 10:00:59.9+00'),
+            (2, 0, 'cd', false, -2.7, 0, ARRAY[30], '["one"]', '1969-12-31 23:59:13.7', '1969-12-31 23:59:13.7+00'),
+            (9, 0, 'xy', false, 2.7, 0, ARRAY[7], '["two"]', NULL, NULL)
+    """)
+    return session.table("fn_values")
+
+
+def test_pg_unverified_stored_values(session, sent, function_table):
+    t = function_table
+    before = stored(session, "fn_values", "*")
+    for name, column, value in [
+        ("md5", "txt", F.md5(t.txt)),
+        ("sin", "out_d", F.abs(F.sin(t.v))),
+        ("exp", "out_d", F.exp(t.v)),
+        ("reverse", "txt", F.reverse(t.txt)),
+        ("starts_with", "flag", F.startswith(t.txt, F.lit("a"))),
+        ("nvl2", "x", F.nvl2(t.v, F.lit(1), F.lit(2))),
+        ("same", "x", F.call_function("same", t.id)),
+        ("testing", "x", F.call_function("testing", t.id, F.lit(1))),
+        ("unknown_fn", "x", F.expr("unknown_fn(id)")),
+        ("unix_seconds", "x", F.unix_seconds(t.ts)),
+        ("unix_seconds", "x", F.expr("unix_seconds(ts)")),
+        ("md5", "txt", F.expr("concat('!', md5(txt))")),
+        ("second", "x", F.floor(F.second(t.tz))),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            t.update(
+                {
+                    "flag" if column == "x" else "x": F.lit(True if column == "x" else 5),
+                    column: value,
+                },
+                where=changed_lookups(t),
+            ).execute()
+        message = str(error.value)
+        assert name in message and "for affected stored values" in message, message
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "fn_values", "*") == before
+
+    # The only corrected lookup is in a later assignment. No preceding value may be written.
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*`sin`.*for affected stored values"):
+        t.update(
+            {
+                "x": F.lit(5),
+                "out_d": F.expr("abs(sin(a[0] + length(cast(j[0] as string))))"),
+            },
+            where=t.id == 1,
+        ).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "fn_values", "*") == before
+
+
+def test_pg_unverified_merge_values(session, sent, function_table):
+    target = function_table
+    session._execute("CREATE TABLE fn_source AS SELECT * FROM fn_values")
+    session._execute("DELETE FROM fn_values WHERE id = 2")
+    src = session.table("fn_source")
+    before = stored(session, "fn_values", "*")
+    projection = src.select(
+        "id", "x", F.md5(src.txt).alias("txt"), "flag", "v", "out_d", "a", "j", "ts", "tz"
+    )
+    first = WhenMatched(target.id == 1).update({"x": F.lit(5)})
+    matches = target.id == src.id
+    unsafe = lambda: F.sin(src.a[0] + F.length(src.j[0].cast("string")))
+    for name, source, on, clauses in [
+        (
+            "md5",
+            src,
+            matches & changed_lookups(src),
+            [WhenMatched().update({"txt": F.md5(src.txt)})],
+        ),
+        (
+            "md5",
+            src,
+            matches,
+            [first, WhenMatched(changed_lookups(target)).update({"txt": F.md5(src.txt)})],
+        ),
+        (
+            "md5",
+            src,
+            matches,
+            [
+                first,
+                WhenNotMatched(changed_lookups(src)).insert({"id": src.id, "txt": F.md5(src.txt)}),
+            ],
+        ),
+        ("sin", src, matches, [WhenMatched().update({"x": F.lit(7), "out_d": unsafe()})]),
+        ("sin", src, matches, [first, WhenNotMatched().insert({"id": src.id, "out_d": unsafe()})]),
+        (
+            "same",
+            src,
+            matches,
+            [
+                first,
+                WhenNotMatchedBySource(changed_lookups(target)).update(
+                    {"x": F.call_function("same", target.id)}
+                ),
+            ],
+        ),
+        (
+            "md5",
+            projection,
+            target.id == projection.id,
+            [WhenMatched(changed_lookups(target)).update_all()],
+        ),
+        (
+            "md5",
+            projection,
+            target.id == projection.id,
+            [WhenNotMatched(changed_lookups(projection)).insert_all()],
+        ),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            target.merge(source, on, clauses).execute()
+        assert f"`{name}`" in str(error.value) and "has not verified" in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "fn_values", "*") == before
+
+
+def test_pg_verified_and_independent_values(session, sent, function_table):
+    t = function_table
+    sent.clear()
+    t.update(
+        {"x": F.floor(F.second(t.ts)), "out_d": F.abs(t.v), "txt": F.concat(t.txt, F.lit("!"))},
+        where=changed_lookups(t),
+    ).execute()
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+    assert stored(session, "fn_values", "id, x, out_d, txt") == [
+        (1, 59, 2.7, "ab!"),
+        (2, 13, 2.7, "cd!"),
+        (9, 0, 0.0, "xy"),
+    ]
+    # Only x needs a correction. The independent assignment and ordinary reads/writes still work.
+    assert len(t.select(F.md5(t.txt)).collect()) == 3
+    sent.clear()
+    t.update(
+        {"x": t.a[0] + F.length(t.j[0].cast("string")), "out_d": F.cos(t.v) + 0},
+        where=t.id == 1,
+    ).execute()
+    t.update({"out_d": F.cos(t.v) + 0}, where=t.id == 2).execute()
+    t.update({"out_d": F.cos(t.v) + 0}, where=F.element_at(t.a, 1) == 7).execute()
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 3
+    out = pytest.approx(-0.9040721420170612)
+    assert stored(session, "fn_values", "id, x, out_d, txt") == [
+        (1, 35, out, "ab!"),
+        (2, 13, out, "cd!"),
+        (9, 0, out, "xy"),
+    ]
+
+
+def test_pg_floor_ceil_extremes_and_bigint_overflow(session, sent):
+    check_floor_ceil(session, sent, F, psycopg2.errors.NumericValueOutOfRange)

@@ -435,6 +435,10 @@ def _set_type(lookup: exp.Bracket, typed: exp.Bracket, session: _BaseSession) ->
     if not _has_number(typed):
         return None
     function = lookup.find_ancestor(*PARSED_TWICE) if session._is_duckdb else None
+    # element_at already counts from one. It must not hide an unverified unix_seconds
+    # behind the double index shift in older SQLGlot versions.
+    if isinstance(function, exp.UnixSeconds) and lookup.args.get("offset") == 1:
+        return None
     if function and not (isinstance(function, exp.Distinct) and len(function.expressions) < 2):
         if SQLGLOT_VERSION < (30, 41):
             return (
@@ -1300,7 +1304,7 @@ def _check_destination_type(
     stored = exp.Cast(this=typed_val.copy(), to=check_type)
     difference = get_difference(stored, session)
     if difference:
-        rendered = _clean_display_sql(display_val, session.input_dialect)
+        rendered = _clean_display_sql(display_val.unalias(), session.input_dialect)
         raise _refuse(
             f"Storing `{rendered}` into column `{col_name}` of type "
             f"`{target_type.sql(engine)}` can have another result on {type(engine).__name__} than "
@@ -1328,7 +1332,13 @@ def _rewrite_postgres_round_double(node: exp.Round) -> exp.Expr:
 
 
 def _rewrite_floor_ceil_nan(node: exp.Expr) -> exp.Expr:
-    """Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on)."""
+    """
+    Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on).
+
+    Infinite inputs and values outside signed 64-bit integer range intentionally keep native
+    DuckDB/Postgres behavior (including native integer-target overflow errors), rather than being
+    clamped or refused.
+    """
     arg = node.this.copy()
     return exp.Case(
         ifs=[
@@ -1544,6 +1554,22 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 )
 
     problem = next(filter(None, problems), None)
+    # If we have to leave every lookup unchanged, keep the existing destination checks
+    # but don't apply the verified-function rule to a write we won't change.
+    if not problem:
+        for part, condition in checks:
+            for node in part.walk():
+                unverified = get_unverified_function_difference(
+                    node, session, is_condition=condition is not None
+                )
+                if unverified:
+                    display = node_map.get(id(node), node)
+                    raise _refuse(
+                        f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
+                        f"result on {type(engine).__name__} than in Spark: {unverified}. The "
+                        "statement could then write other rows or values."
+                        + ("" if is_new else WAY_OUT)
+                    )
     if target_types:
         has_unknown_lookup = bool(problem)
         for col_name, (_, prepared_val, typed_val) in checked_value_entries:
@@ -1600,18 +1626,6 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         raise _refuse(problem)
     if problem:
         return statement
-    for part, condition in checks:
-        if condition is None:
-            continue
-        for node in part.walk():
-            unverified = get_unverified_function_difference(node, session)
-            if unverified:
-                display = node_map.get(id(node), node)
-                raise _refuse(
-                    f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
-                    f"result on {type(engine).__name__} than in Spark: {unverified}. The "
-                    "statement could then write other rows or values." + ("" if is_new else WAY_OUT)
-                )
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
     for prepared_float in float_rewrites.values():
@@ -1622,6 +1636,10 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         prepared_round.replace(_rewrite_postgres_round_double(prepared_round))
     for prepared_fc in reversed(floor_ceil_rewrites):
         prepared_fc.replace(_rewrite_floor_ceil_nan(prepared_fc))
+    # A function's output name belongs in SELECT, never on the RHS of SET or in VALUES.
+    for _, value, _ in checked_values:
+        if isinstance(value, exp.Alias):
+            value.replace(value.unalias())
     return prepared
 
 

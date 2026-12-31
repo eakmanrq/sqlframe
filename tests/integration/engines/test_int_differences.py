@@ -2026,3 +2026,135 @@ def test_review_18a356d_rules_in_get_difference_and_allowlist(session):
         assert reasons, (public_name, expr.sql())
         assert any(f"`{public_name}`" in r for r in reasons), (public_name, reasons)
         assert all(banned_internal not in r for r in reasons), (banned_internal, reasons)
+
+
+def test_stored_value_allowlist_and_floor_ceil_extremes(session):
+    """Verify positive stored-value allowlist messages, Postgres floor(second(timestamp)), and floor/ceil policy."""
+    if isinstance(session, PySparkSession):
+        pytest.skip("Checks SQLFrame difference and allowlist rules directly")
+    F = Functions(session)
+    is_pg = isinstance(session, PostgresSession)
+    is_duck = isinstance(session, DuckDBSession)
+    df = session.createDataFrame(
+        [(1, 2.5, "ab", datetime.date(2024, 1, 7), datetime.datetime(2024, 1, 7, 10, 0, 59))],
+        "id int, d double, s string, dt date, ts timestamp",
+    )
+
+    def annotate_expr(col, extra_types=None):
+        query = qualify(df.select(col).expression.copy(), validate_qualify_columns=False)
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(query)
+        expr = query.expressions[0].unalias()
+        if extra_types:
+            for c in expr.find_all(exp.Column):
+                if c.name in extra_types:
+                    dtype, dialect = extra_types[c.name]
+                    c.type = exp.DataType.build(dtype, dialect=dialect)
+        return expr
+
+    def stored_unverified(col, extra_types=None):
+        expr = annotate_expr(col, extra_types=extra_types)
+        return [
+            r
+            for node in expr.walk()
+            if (r := get_unverified_function_difference(node, session, is_condition=False))
+        ]
+
+    # 1. Unverified functions in stored values must report `for affected stored values` (not `conditions`).
+    unverified_vals = [
+        (F.md5("s"), "md5"),
+        (F.sin("d"), "sin"),
+        (F.exp("d"), "exp"),
+        (F.reverse("s"), "reverse"),
+        (F.call_function("same", F.col("s")), "same"),
+        (F.expr("custom_macro(id)"), "custom_macro"),
+    ]
+    if is_duck or is_pg:
+        unverified_vals.append((F.unix_seconds("ts"), "unix_seconds"))
+    for col, name in unverified_vals:
+        reasons = stored_unverified(col)
+        assert reasons, (name, col.expression.sql())
+        assert any(f"`{name}`" in r and "for affected stored values" in r for r in reasons), (
+            name,
+            reasons,
+        )
+
+    # 2. Postgres FLOOR(EXTRACT(SECOND FROM ts)) is verified ONLY for timezone-free TIMESTAMP,
+    # NOT for raw EXTRACT(SECOND) or TIMESTAMPTZ.
+    if is_pg:
+        assert (
+            stored_unverified(
+                F.floor(F.second("ts")), extra_types={"ts": ("timestamp_ntz", "spark")}
+            )
+            == []
+        )
+        assert (
+            stored_unverified(
+                F.floor(F.second("ts")), extra_types={"ts": ("timestamp", "postgres")}
+            )
+            == []
+        )
+        assert stored_unverified(F.second("ts"), extra_types={"ts": ("timestamp_ntz", "spark")})
+        assert stored_unverified(
+            F.floor(F.second("ts")), extra_types={"ts": ("timestamptz", "postgres")}
+        )
+
+    # 3. Unscaled floor/ceil stay allowed on extreme float/double values (native engine result on
+    # ±Infinity and out-of-BIGINT-range values per owner policy; NaN rewritten to 0 in statements.py),
+    # while scaled floor/ceil remain refused.
+    for val in (
+        F.lit(float("inf")),
+        F.lit(float("-inf")),
+        F.lit("Infinity").cast("double"),
+        F.lit("-Infinity").cast("double"),
+        F.lit(1e30),
+        F.lit(-1e30),
+        F.lit(9223372036854775808.0),
+    ):
+        for fn in (F.floor, F.ceil):
+            col = fn(val)
+            expr = annotate_expr(col)
+            assert [
+                r
+                for node in expr.walk()
+                if (
+                    r := get_difference(node, session)
+                    or get_unverified_function_difference(node, session, is_condition=False)
+                )
+            ] == []
+    for bad_col in (F.expr("floor(d, 1)"), F.expr("ceil(d, 1)")):
+        expr = annotate_expr(bad_col)
+        assert [r for node in expr.walk() if (r := get_difference(node, session))]
+
+    # 4. date_add / date_sub on a real DATE column return a DATE (not text), so storing into a DATE
+    # column must not be falsely refused as IS_OTHER_DATE; text inputs remain refused.
+    for expr_sql in ("date_add(dt, 1)", "date_sub(dt, 1)"):
+        expr = annotate_expr(F.expr(expr_sql), extra_types={"dt": ("date", "spark")})
+        assert get_difference(exp.Cast(this=expr, to=exp.DataType.build("date")), session) is None
+    bad_date_add = annotate_expr(F.expr("date_add(s, 1)"), extra_types={"s": ("varchar", "spark")})
+    assert (
+        get_difference(exp.Cast(this=bad_date_add, to=exp.DataType.build("date")), session)
+        is not None
+    )
+
+    # 5. Storing floor(double) + 0 into VARCHAR must still be detected as a double-to-text mismatch
+    # even on older SQLGlot versions where Add(Floor(...), 0) has UNKNOWN annotated type.
+    floor_plus_zero = annotate_expr(F.floor("d") + 0, extra_types={"d": ("double", "spark")})
+    diff = get_difference(exp.Cast(this=floor_plus_zero, to=exp.DataType.build("varchar")), session)
+    assert diff is not None and "as text" in diff
+
+    # Indexing a transform preserves its result: integral for BIGINT, still a float for text.
+    if is_duck:
+        for fn in (F.floor, F.ceil):
+            element = annotate_expr(F.transform(F.array("d"), lambda x: fn(x))[0])
+            assert (
+                get_difference(
+                    exp.Cast(this=element.copy(), to=exp.DataType.build("bigint")), session
+                )
+                is None
+            )
+            reason = get_difference(
+                exp.Cast(this=element.copy(), to=exp.DataType.build("varchar")), session
+            )
+            assert reason is not None and "as text" in reason
+        fraction = annotate_expr(F.transform(F.array("d"), lambda x: x / 4)[0])
+        assert get_difference(exp.Cast(this=fraction, to=exp.DataType.build("bigint")), session)

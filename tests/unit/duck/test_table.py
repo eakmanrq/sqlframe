@@ -4,21 +4,23 @@ JSON. The expected rows are written by hand.
 """
 
 import datetime
+import math
 import re
 from importlib.metadata import version
 
 import duckdb
 import pytest
-from sqlglot import Dialect, parse_one
+from sqlglot import Dialect, exp, parse_one
 
 from sqlframe.base.mixins.table_mixins import MergeSupportMixin
-from sqlframe.base.table import WhenMatched, WhenNotMatched
+from sqlframe.base.table import LazyExpression, WhenMatched, WhenNotMatched
 from sqlframe.duckdb import DuckDBSession
 from sqlframe.duckdb import functions as F
 from sqlframe.duckdb.table import DuckDBTable
 from tests.statement_checks import (
     READS_TYPES,
     check,
+    check_floor_ceil,
     check_refused,
     get_statements,
     record_sql,
@@ -1160,8 +1162,42 @@ LOOKUPS = [
     ("Orders", lambda t: t["m"][1], "one", "three"),
     ("Orders", lambda t: t["a"][1], "two", "four"),
     ("orders2", lambda t: F.sort_array(t["a"])[1], "two", "three"),
-    ("orders2", lambda t: SAME(t["a"]).cast("array<string>")[1], "two", "four"),
 ]
+
+
+def test_update_and_merge_refuse_cast_same_macro_in_stored_value(session, sent):
+    """Unverified macros/UDFs such as `same(...)` are refused in affected stored values even when cast."""
+    session._conn.execute("ALTER TABLE orders2 ALTER x TYPE VARCHAR")
+    df = session.table("orders2")
+    before = stored(session, "orders2", "*")
+    changing = (df["a"][0] == "one") & (df["m"][1] == "one")
+    sent.clear()
+    with pytest.raises(
+        ValueError, match="no rows were changed.*`same`.*for affected stored values"
+    ):
+        df.update({"x": SAME(df["a"]).cast("array<string>")[1]}, where=changing).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "orders2", "*") == before
+
+    if HAS_MERGE:
+        session._conn.execute("CREATE TABLE target_same AS SELECT unnest([1, 2]) AS id, '0' AS x")
+        target, source = session.table("target_same"), session.table("orders2")
+        before_t = stored(session, "target_same", "*")
+        sent.clear()
+        clauses = [
+            WhenMatched((source["a"][0] == "one") & (source["m"][1] == "one")).update(
+                {"x": SAME(source["a"]).cast("array<string>")[1]}
+            ),
+            WhenNotMatched().insert(
+                {"id": source["id"], "x": SAME(source["a"]).cast("array<string>")[1]}
+            ),
+        ]
+        with pytest.raises(
+            ValueError, match="no rows were changed.*`same`.*for affected stored values"
+        ):
+            target.merge(source, target["id"] == source["id"], clauses).execute()
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "target_same", "*") == before_t
 
 
 @pytest.mark.parametrize("table, value, text, _", LOOKUPS)
@@ -1257,19 +1293,6 @@ ONES = lambda p: p[1] == "one"
             lambda t: F.size(F.filter(t["a"], lambda p: F.element_at(t["m"], 1) == p)) + 0,
             1,
         ),
-        # The way out if the type is unknown
-        (
-            "orders2",
-            lambda t: F.size(F.filter(SAME(t["ms"]).cast("array<map<int,string>>"), ONES)) + 5,
-            6,
-        ),
-        (
-            "orders2",
-            lambda t: (
-                F.size(F.filter(SAME(t["ms"]), lambda p: p.cast("map<int,string>")[1] == "one")) + 5
-            ),
-            6,
-        ),
         (
             "orders2",
             lambda t: F.size(F.filter(F.array(t["s"]), lambda p: p["m"][1] == "one")) + 5,
@@ -1286,6 +1309,59 @@ def test_update_stores_value_with_lambda(session, table, value, expected):
     others = [(id, 0) for id, _ in stored(session, table)[1:]]
     df.update({"x": value(df)}, where=df["id"] == 1).execute()
     assert stored(session, table) == [(1, expected), *others]
+
+
+@pytest.mark.parametrize(
+    "value,name",
+    [
+        (
+            lambda t: F.size(F.filter(SAME(t["ms"]).cast("array<map<int,string>>"), ONES)) + 5,
+            "same",
+        ),
+        (
+            lambda t: (
+                F.size(F.filter(SAME(t["ms"]), lambda p: p.cast("map<int,string>")[1] == "one")) + 5
+            ),
+            "same",
+        ),
+        (lambda t: F.transform(t["a"], lambda x: F.length(F.md5(x)))[0], "md5"),
+        (lambda t: F.transform(t["a"], lambda x: F.abs(F.sin(F.length(x))))[0], "sin"),
+        (lambda t: F.transform(t["a"], lambda x: SAME(F.length(x)))[0], "same"),
+    ],
+)
+def test_unverified_stored_lambda_refuses_the_entire_write(session, sent, value, name):
+    session._execute("CREATE TABLE lambda_src AS SELECT * FROM orders2")
+    session._execute("DELETE FROM orders2 WHERE id = 2")
+    target, src = session.table("orders2"), session.table("lambda_src")
+    before = stored(session, "orders2", "*")
+    statements = [
+        lambda: target.update(
+            {"id": target["id"] + 10, "x": value(target)}, where=target["id"] == 1
+        ),
+        lambda: target.merge(
+            src,
+            target["id"] == src["id"],
+            [
+                WhenMatched(target["id"] == 1).update({"x": F.lit(7)}),
+                WhenMatched().update({"x": value(src)}),
+            ],
+        ),
+        lambda: target.merge(
+            src,
+            target["id"] == src["id"],
+            [
+                WhenMatched().update({"x": F.lit(7)}),
+                WhenNotMatched().insert({"id": src["id"], "x": value(src)}),
+            ],
+        ),
+    ]
+    for build in statements if HAS_MERGE else statements[:1]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            build().execute()
+        assert f"`{name}`" in str(error.value) and "for affected stored values" in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "orders2", "*") == before
 
 
 # (the value, a part of the error)
@@ -1807,22 +1883,29 @@ def test_independent_values(session):
 
 
 @pytest.mark.parametrize(
-    "lookup", [lambda p: p[1], lambda p: F.element_at(p, 2)], ids=["bracket", "element_at"]
+    "lookup, bracket",
+    [(lambda p: p[1], True), (lambda p: F.element_at(p, 2), False)],
+    ids=["bracket", "element_at"],
 )
-def test_lookup_in_unix_seconds(session, lookup):
+def test_lookup_in_unix_seconds(session, sent, lookup, bracket):
     run = session._conn.execute
     run("SET TimeZone = 'UTC'")
     run("CREATE TABLE times AS SELECT 1 AS id, 0 AS x, [[to_timestamp(7), to_timestamp(8)]] AS ts")
     df = session.table("times")
     value = F.size(F.filter(df["ts"], lambda p: F.unix_seconds(lookup(p)) == 8)) + 5
 
-    if UNKNOWN_IS_MAP:
+    before = stored(session, "times", "*")
+    sent.clear()
+    # Old SQLGlot parses the text of this function again and shifts a bracket twice.
+    reason = (
+        "needs SQLGlot 30.41"
+        if bracket and not UNKNOWN_IS_MAP
+        else "`unix_seconds`.*for affected stored values"
+    )
+    with pytest.raises(ValueError, match=f"no rows were changed.*{reason}"):
         df.update({"x": value}).execute()
-        assert stored(session, "times") == [(1, 6)]
-    else:
-        # SQLGlot parses the text of this function again and changes the position a second time.
-        with pytest.raises(ValueError, match="needs SQLGlot 30.41"):
-            df.update({"x": value})
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "times", "*") == before
 
 
 @pytest.mark.parametrize(
@@ -2037,10 +2120,15 @@ RISKY_IMPLICIT_DESTINATIONS = {
         lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
         "rounds a fraction",
     ),
+    "known fraction alongside an unknown lookup": (
+        lambda t: {"n": t["v"], "x": SAME(t["a"])[0]},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
     "unknown UDF return into INT": (
         lambda t: {"n": SAME(t["d"][0])},
         lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
-        "rounds a fraction",
+        "`same`",
     ),
 }
 
@@ -2655,3 +2743,366 @@ def test_stored_lambda_confirmed_unsafe_functions_refused_before_dml(session, se
         where=(df_nan["a"][0] == 30) & (df_nan["m"][1] == 1),
     ).execute()
     assert stored(session, "lam_nan", "id, out_d") == [(1, 0.0), (2, 5.0), (3, 0.0)]
+
+
+def _update_sql(session, sql):
+    statement = parse_one(sql, read="spark")
+    assert isinstance(statement, exp.Update)
+    LazyExpression(statement, session).execute()
+
+
+def _create_function_table(session):
+    session._execute(
+        "CREATE OR REPLACE TABLE fn_values ("
+        "id INT, x INT, out_n BIGINT, out_d DOUBLE, out_s VARCHAR, out_b BOOLEAN, "
+        "out_dt DATE, out_a INT[], a INT[], s_arr VARCHAR[], m MAP(INT, INT), "
+        "v DOUBLE, s VARCHAR, dt DATE, ts TIMESTAMP)"
+    )
+    session._cur.executemany(
+        "INSERT INTO fn_values VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, MAP([1], [?]), ?, ?, ?, ?)",
+        [
+            (
+                1,
+                0,
+                0,
+                0.0,
+                "",
+                False,
+                "2024-01-01",
+                [0],
+                [30, 10],
+                ["ab", "cd"],
+                1,
+                2.5,
+                "ab",
+                "2024-01-07",
+                "2024-01-05 00:00:01.7",
+            ),
+            (
+                2,
+                0,
+                0,
+                0.0,
+                "",
+                False,
+                "2024-01-01",
+                [0],
+                [30, 10],
+                ["ef", "gh"],
+                1,
+                4.0,
+                "ef",
+                "2024-01-08",
+                "2024-01-05 00:00:02.0",
+            ),
+            (
+                9,
+                0,
+                0,
+                0.0,
+                "",
+                False,
+                "2024-01-01",
+                [0],
+                [7, 10],
+                ["zz", "yy"],
+                2,
+                2.5,
+                "zz",
+                "2024-01-07",
+                "2024-01-05 00:00:01.7",
+            ),
+        ],
+    )
+
+
+def test_duckdb_unverified_stored_values_refused_before_dml(session, sent):
+    """Unverified functions in affected stored values must stop the entire write before DML."""
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
+
+    session._conn.create_function("my_udf", lambda v: v + 1, ["INTEGER"], "INTEGER")
+    # 1. Previously-working unverified functions, macros, UDFs, SQL text, nested calls, unix_seconds.
+    # Also verifies DuckDB unix_seconds rounds .7 up (1704412802 vs Spark 1704412801).
+    session._execute("SET TimeZone = 'UTC'")
+    assert (
+        session.sql("SELECT CAST('2024-01-05 00:00:01.7' AS TIMESTAMP) AS ts")
+        .select(F.unix_seconds("ts"))
+        .collect()[0][0]
+        == 1704412802
+    )
+
+    # Use cast / arithmetic / SQL expr forms so UpdateSupportMixin emits alias-free SQL that would
+    # genuinely execute on DuckDB if not refused.
+    unverified_assignments = [
+        ({"out_s": lambda t: F.md5(t["s"]).cast("string")}, "md5"),
+        ({"out_d": lambda t: F.sin(t["v"]) + 0}, "sin"),
+        ({"out_d": lambda t: F.exp(t["v"]) + 0}, "exp"),
+        ({"out_d": lambda t: F.sqrt(t["v"]) + 0}, "sqrt"),
+        ({"out_s": lambda t: F.reverse(t["s"]).cast("string")}, "reverse"),
+        ({"out_s": lambda t: F.expr(f"repeat({t['s'].expression.sql()}, 2)")}, "repeat"),
+        ({"out_d": lambda t: F.cos(t["v"]) + 0}, "cos"),
+        ({"out_b": lambda t: F.startswith(t["s"], F.lit("a")).cast("boolean")}, "starts_with"),
+        ({"out_s": lambda t: F.sha1(t["s"]).cast("string")}, "sha"),
+        ({"out_n": lambda t: F.nvl2(t["v"], F.lit(1), F.lit(2)) + 0}, "nvl2"),
+        ({"out_n": lambda t: F.unix_seconds(t["ts"]) + 0}, "unix_seconds"),
+        ({"out_s": lambda t: F.concat(F.lit("!"), F.md5(t["s"])).cast("string")}, "md5"),
+        ({"out_d": lambda t: F.abs(F.sin(t["v"])) + 0}, "sin"),
+        ({"out_s": lambda t: F.expr(f"md5({t['s'].expression.sql()})")}, "md5"),
+        ({"out_n": lambda t: F.call_function("my_udf", t["id"]) + 0}, "my_udf"),
+        ({"out_s": lambda t: F.expr(f"same({t['s'].expression.sql()})")}, "same"),
+        # Multi-column UPDATE: later unverified assignment must stop the entire statement (no partial write).
+        ({"x": lambda t: F.lit(5), "out_s": lambda t: F.md5(t["s"]).cast("string")}, "md5"),
+    ]
+    for assign_spec, fn_name in unverified_assignments:
+        _create_function_table(session)
+        df = session.table("fn_values")
+        before = stored(session, "fn_values", "*")
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            df.update({k: fn(df) for k, fn in assign_spec.items()}, where=changing(df)).execute()
+        msg = str(error.value)
+        assert fn_name in msg and "for affected stored values" in msg, (fn_name, msg)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "fn_values", "*") == before
+
+    # 2. Lookup correction in the assignment itself (condition unchanged: WHERE id = 1) -> refused, 0 partial writes.
+    _create_function_table(session)
+    df = session.table("fn_values")
+    before = stored(session, "fn_values", "*")
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*`md5`.*for affected stored values"):
+        df.update(
+            {
+                "x": F.lit(5),
+                "out_s": F.concat(F.md5(df["s_arr"][0]), df["m"][1].cast("string")).cast("string"),
+            },
+            where=df["id"] == 1,
+        ).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "fn_values", "*") == before
+
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*`sin`.*for affected stored values"):
+        _update_sql(
+            session, "UPDATE fn_values SET x = 7, out_d = abs(sin(a[0] + m[1])) WHERE id = 1"
+        )
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "fn_values", "*") == before
+
+    # 3. MERGE: multi-clause update, insert, update_all, and insert_all -> 0 partial writes.
+    if HAS_MERGE:
+        _create_function_table(session)
+        session._execute("CREATE TABLE fn_values_src AS SELECT * FROM fn_values")
+        target, src = session.table("fn_values"), session.table("fn_values_src")
+        before = stored(session, "fn_values", "*")
+        src_with_md5 = src.select(
+            "id",
+            "x",
+            "out_n",
+            "out_d",
+            F.md5(src["s"]).alias("out_s"),
+            "out_b",
+            "out_dt",
+            "out_a",
+            "a",
+            "s_arr",
+            "m",
+            "v",
+            "s",
+            "dt",
+            "ts",
+        )
+        for clauses, s_df in [
+            (
+                [
+                    WhenMatched(target["id"] == 2).update({"x": F.lit(5)}),
+                    WhenMatched(changing(src)).update({"out_s": F.md5(src["s"]).cast("string")}),
+                ],
+                src,
+            ),
+            (
+                [
+                    WhenMatched(target["id"] == 1).update({"x": F.lit(5)}),
+                    WhenNotMatched(changing(src)).insert(
+                        {"id": src["id"] + 100, "out_s": F.md5(src["s"]).cast("string")}
+                    ),
+                ],
+                src,
+            ),
+            (
+                [
+                    WhenMatched().update(
+                        {"x": F.lit(7), "out_d": F.sin(src["a"][0] + src["m"][1])}
+                    ),
+                    WhenNotMatched().insert({"id": src["id"]}),
+                ],
+                src,
+            ),
+            (
+                [
+                    WhenMatched().update({"x": F.lit(7)}),
+                    WhenNotMatched().insert(
+                        {"id": src["id"], "out_d": F.sin(src["a"][0] + src["m"][1])}
+                    ),
+                ],
+                src,
+            ),
+            ([WhenMatched(changing(target)).update_all()], src_with_md5),
+            ([WhenNotMatched(changing(src_with_md5)).insert_all()], src_with_md5),
+        ]:
+            sent.clear()
+            with pytest.raises(ValueError, match="no rows were changed.*`(md5|sin)`"):
+                target.merge(s_df, target["id"] == s_df["id"], clauses).execute()
+            assert all(sql.startswith(READS_TYPES) for sql in sent)
+            assert stored(session, "fn_values", "*") == before
+
+    # 4. Safe controls: verified stored values, independent unchanged assignment, reads, unaffected writes.
+    _create_function_table(session)
+    df = session.table("fn_values")
+    df.update(
+        {
+            "x": F.length(df["s"]) + F.ascii(df["s"]) + F.size(df["a"]),
+            "out_n": F.year(df["dt"]) + F.coalesce(F.nullif(df["id"], F.lit(99)), F.lit(0)),
+            "out_d": F.abs(df["v"]) + F.floor(df["v"]) + F.ceil(df["v"]) + F.round(df["v"]),
+        },
+        where=changing(df),
+    ).execute()
+    _update_sql(
+        session,
+        "UPDATE fn_values SET out_s = concat(substring(s, 1, 2), '!'), "
+        "out_dt = date_add(dt, 1), out_a = array_append(a, 3) "
+        "WHERE a[0] = 30 AND m[1] = 1",
+    )
+    rows = stored(session, "fn_values", "id, x, out_n, out_d, out_s, out_dt, out_a")
+    assert rows[0] == (
+        1,
+        2 + ord("a") + 2,
+        2025,
+        10.5,
+        "ab!",
+        datetime.date(2024, 1, 8),
+        [30, 10, 3],
+    )
+    assert rows[1] == (
+        2,
+        2 + ord("e") + 2,
+        2026,
+        16.0,
+        "ef!",
+        datetime.date(2024, 1, 9),
+        [30, 10, 3],
+    )
+    assert rows[2] == (9, 0, 0, 0.0, "", datetime.date(2024, 1, 1), [0])
+
+    # Independent unchanged assignment alongside a safe changed assignment when WHERE did not change.
+    _create_function_table(session)
+    df = session.table("fn_values")
+    df.update(
+        {"x": df["a"][0] + df["m"][1], "out_d": F.sin(df["v"]) + 0},
+        where=df["id"] == 1,
+    ).execute()
+    rows_ind = stored(session, "fn_values", "id, x, out_d")
+    assert (
+        rows_ind[0][0] == 1
+        and rows_ind[0][1] == 31
+        and rows_ind[0][2] == pytest.approx(math.sin(2.5))
+    )
+    assert rows_ind[1:] == [(2, 0, 0.0), (9, 0, 0.0)]
+
+    # Reads and unaffected writes (no lookup / element_at) keep working with unverified functions.
+    assert len(df.select(F.md5(df["s"])).collect()) == 3
+    df.update({"out_d": F.sin(df["v"]) + 0}, where=df["id"] == 2).execute()
+    df.update({"out_d": F.sin(df["v"]) + 0}, where=F.element_at(df["a"], 1) == 7).execute()
+    rows_unaff = stored(session, "fn_values", "id, out_d")
+    assert rows_unaff[1][1] == pytest.approx(math.sin(4.0))
+    assert rows_unaff[2][1] == pytest.approx(math.sin(2.5))
+    _update_sql(session, "UPDATE fn_values SET out_s = md5(s) WHERE id = 2")
+    assert len(stored(session, "fn_values", "id, out_s")[1][1]) == 32
+
+
+def test_duckdb_floor_ceil_extremes_and_bigint_overflow(session, sent):
+    check_floor_ceil(session, sent, F, duckdb.ConversionException)
+
+
+def test_update_sql_expressions_with_unqualified_target_columns(session, sent):
+    _create_function_table(session)
+    t = session.table("fn_values")
+    before = stored(session, "fn_values", "*")
+    for expr, condition, name in [
+        ("sin(v)", "a[0] = 30 AND m[1] = 1", "sin"),
+        ("abs(my_udf(a[0] + m[1]))", "id = 1", "my_udf"),
+        ("same(v)", "a[0] = 30 AND m[1] = 1", "same"),
+    ]:
+        sent.clear()
+        with pytest.raises(
+            ValueError, match=f"no rows were changed.*`{name}`.*for affected stored values"
+        ):
+            t.update({"x": F.lit(5), "out_d": F.expr(expr)}, where=F.expr(condition)).execute()
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "fn_values", "*") == before
+    t.update({"out_d": F.expr("floor(v)")}, where=F.expr("a[0] = 30 AND m[1] = 1")).execute()
+    assert stored(session, "fn_values", "id, out_d") == [(1, 2), (2, 4), (9, 0)]
+
+
+def test_unix_seconds_element_at_stored_value(session, sent):
+    session._execute(
+        "CREATE TABLE seconds_input AS SELECT 1 AS id, 0 AS x, [30] AS a, "
+        "MAP([1],[1]) AS m, [TIMESTAMP '2024-01-05 00:00:01.7'] AS ts"
+    )
+    t = session.table("seconds_input")
+    before = stored(session, "seconds_input", "*")
+    sent.clear()
+    with pytest.raises(
+        ValueError, match="no rows were changed.*`unix_seconds`.*for affected stored values"
+    ):
+        t.update(
+            {"x": F.unix_seconds(F.element_at(t["ts"], 1)) + 0},
+            where=(t["a"][0] == 30) & (t["m"][1] == 1),
+        ).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "seconds_input", "*") == before
+
+
+@pytest.mark.parametrize("fn, expected", [(F.floor, 2), (F.ceil, 3)])
+def test_stored_lambda_floor_ceil_native_results(session, sent, fn, expected):
+    session._execute("""
+        CREATE TABLE lambda_fc (id INT, a DOUBLE[], out_d DOUBLE, out_i BIGINT, txt VARCHAR);
+        INSERT INTO lambda_fc VALUES (1, ['NaN'::DOUBLE], -1, -1, ''),
+            (2, ['Infinity'::DOUBLE], -1, -1, ''), (3, ['-Infinity'::DOUBLE], -1, -1, ''),
+            (4, [1e30], -1, -1, ''), (5, [-1e30], -1, -1, ''), (6, [2.7], -1, -1, ''),
+            (7, [NULL], -1, -1, ''), (8, [4.1], -1, -1, 'keep')
+    """)
+    t = session.table("lambda_fc")
+
+    def value():
+        return F.transform(t["a"], lambda x: fn(x))[0]
+
+    sent.clear()
+    t.update({"out_d": value()}, where=t.id < 8).execute()
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+    assert stored(session, "lambda_fc", "id, out_d") == [
+        (1, 0),
+        (2, float("inf")),
+        (3, float("-inf")),
+        (4, 1e30),
+        (5, -1e30),
+        (6, expected),
+        (7, None),
+        (8, -1),
+    ]
+    t.update({"out_i": value()}, where=t.id.isin(1, 6, 7)).execute()
+    before = stored(session, "lambda_fc", "id, out_d, out_i, txt")
+    assert [r[2] for r in before] == [0, -1, -1, -1, -1, expected, None, -1]
+    for bad_id in (2, 3, 4, 5):
+        sent.clear()
+        with pytest.raises(duckdb.ConversionException):
+            t.update(
+                {"txt": F.lit("changed"), "out_i": value()}, where=t.id.isin(1, bad_id)
+            ).execute()
+        assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+        assert stored(session, "lambda_fc", "id, out_d, out_i, txt") == before
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*as text"):
+        t.update({"txt": value()}, where=t.id < 8).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "lambda_fc", "id, out_d, out_i, txt") == before
