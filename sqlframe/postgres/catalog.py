@@ -40,11 +40,52 @@ class PostgresCatalog(
 
     def _get_column_types(self, table: str) -> t.Dict[str, str]:
         # The type is `integer[]` for all dimensions. Tables created with AS don't have their number.
+        # Unwrap Postgres DOMAIN types (including nested domains and arrays of domains) to their
+        # underlying base types so write guards check actual destination types.
+        table_lit = exp.Literal.string(table).sql("postgres")
         columns = self.session._collect(
-            "SELECT attname, pg_catalog.format_type(atttypid, atttypmod) "
-            "|| repeat('[]', attndims - 1) AS type FROM pg_catalog.pg_attribute "
-            f"WHERE attrelid = pg_catalog.to_regclass({exp.Literal.string(table).sql('postgres')}) "
-            "AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
+            "SELECT attname, type FROM ("
+            "WITH RECURSIVE base_type(attnum, attname, attndims, typid, typmod) AS ("
+            "SELECT a.attnum, a.attname, a.attndims, a.atttypid, a.atttypmod "
+            "FROM pg_catalog.pg_attribute a "
+            f"WHERE a.attrelid = pg_catalog.to_regclass({table_lit}) "
+            "AND a.attnum > 0 AND NOT a.attisdropped "
+            "UNION ALL "
+            "SELECT b.attnum, b.attname, b.attndims, t.typbasetype, t.typtypmod "
+            "FROM base_type b "
+            "JOIN pg_catalog.pg_type t ON t.oid = b.typid "
+            "WHERE t.typtype = 'd'"
+            "), "
+            "resolved AS ("
+            "SELECT b.attnum, b.attname, b.attndims, b.typid, b.typmod, t.typelem, t.typarray "
+            "FROM base_type b "
+            "JOIN pg_catalog.pg_type t ON t.oid = b.typid "
+            "WHERE t.typtype <> 'd'"
+            "), "
+            "elem_base(attnum, elem_id, elem_mod) AS ("
+            "SELECT r.attnum, r.typelem, r.typmod "
+            "FROM resolved r "
+            "JOIN pg_catalog.pg_type et ON et.oid = r.typelem "
+            "WHERE r.typelem <> 0 AND r.typarray = 0 AND et.typtype = 'd' "
+            "UNION ALL "
+            "SELECT e.attnum, t.typbasetype, t.typtypmod "
+            "FROM elem_base e "
+            "JOIN pg_catalog.pg_type t ON t.oid = e.elem_id "
+            "WHERE t.typtype = 'd'"
+            "), "
+            "elem_resolved AS ("
+            "SELECT e.attnum, t.typarray AS arr_typid, e.elem_mod "
+            "FROM elem_base e "
+            "JOIN pg_catalog.pg_type t ON t.oid = e.elem_id "
+            "WHERE t.typtype <> 'd'"
+            ") "
+            "SELECT r.attnum, r.attname, "
+            "pg_catalog.format_type("
+            "COALESCE(er.arr_typid, r.typid), COALESCE(er.elem_mod, r.typmod)"
+            ") || repeat('[]', GREATEST(r.attndims - 1, 0)) AS type "
+            "FROM resolved r "
+            "LEFT JOIN elem_resolved er ON er.attnum = r.attnum"
+            ") AS _cols ORDER BY attnum"
         )
         return {column["attname"]: column["type"] for column in columns}
 
