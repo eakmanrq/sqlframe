@@ -18,6 +18,8 @@ from tests.statement_checks import (
     READS_TYPES,
     check,
     check_floor_ceil,
+    check_integer_intermediates,
+    check_mixed_rounding,
     check_refused,
     check_rounding_precision,
     check_sibling_functions,
@@ -3146,6 +3148,30 @@ def test_rounding_precision(session, sent, fn):
     check_rounding_precision(session, sent, F, fn)
 
 
+def test_integer_intermediates(session, sent):
+    check_integer_intermediates(session, sent, F)
+
+
+def test_mixed_rounding(session, sent):
+    check_mixed_rounding(session, F)
+
+
+def test_try_cast_integer_precision(session, sent):
+    session._execute("""
+        CREATE TABLE whole(id INT,a INT[],j JSONB,b BIGINT,n NUMERIC(24,0));
+        INSERT INTO whole VALUES (1,ARRAY[30],'[1]',9007199254740993,NULL),
+            (2,ARRAY[30],'[1]',4,NULL),(3,ARRAY[7],'[1]',1,NULL)
+    """)
+    t = session.table("whole")
+    for expr in ("b", "floor(b)", "round(b)"):
+        sent.clear()
+        t.update(
+            {"n": F.expr(f"try_cast({expr} as decimal(3,1))")}, where=_array_json_condition(t)
+        ).execute()
+        assert sum(q.startswith("UPDATE") for q in sent) == 1
+        assert stored(session, "whole", "id,n") == [(1, None), (2, 4), (3, None)]
+
+
 def test_round_in_case_condition(session, sent):
     session._execute("""
         CREATE TABLE case_values(id INT, a INT[], j JSONB, b BIGINT, v DOUBLE PRECISION, n NUMERIC(22,0));
@@ -3206,11 +3232,20 @@ def test_subquery_array_origins(session, sent):
             (4,ARRAY[7,10],'[1]',NULL,NULL);
         CREATE TABLE one_key AS SELECT lb FROM array_keys WHERE id=1;
         CREATE TABLE keys_rhs AS SELECT lb FROM array_keys WHERE id<4;
+        CREATE TABLE nullable_keys AS SELECT lb FROM array_keys WHERE id=4;
         CREATE TABLE key_dst AS SELECT id,x FROM array_keys
     """)
     t, dst = session.table("array_keys"), session.table("key_dst")
     unchanged = [(1, None), (2, None), (3, None), (4, None)]
     for sql in [
+        "(SELECT COUNT(DISTINCT lb) FROM keys_rhs)>1",
+        "(SELECT COUNT(DISTINCT k.lb) FROM keys_rhs k)>1",
+        "(SELECT COUNT(DISTINCT v) FROM (SELECT lb AS v FROM keys_rhs) k)>1",
+        "a NOT IN (SELECT lb FROM nullable_keys)",
+        "a IN (SELECT lb FROM nullable_keys)",
+        "(a NOT IN (SELECT lb FROM nullable_keys)) IS NULL",
+        "a NOT IN (SELECT lb FROM one_key UNION ALL SELECT lb FROM nullable_keys)",
+        "(a NOT IN (SELECT lb FROM nullable_keys)) = false",
         "a NOT IN (SELECT * FROM one_key)",
         "lb NOT IN (SELECT k.* FROM one_key k)",
         "a NOT IN (SELECT lb FROM one_key UNION ALL SELECT lb FROM one_key)",
@@ -3238,10 +3273,27 @@ def test_subquery_array_origins(session, sent):
         assert stored(session, "key_dst") == unchanged, sql
         t.update({"x": F.expr(sql)}, where=_array_json_condition(t)).execute()
         assert stored(session, "array_keys") == [(1, False), (2, False), (3, False), (4, None)], sql
+        session._execute("DELETE FROM key_dst WHERE id=2")
+        dst.merge(
+            t,
+            dst.id == t.id,
+            [
+                WhenMatched(_array_json_condition(t)).update({"x": F.expr(sql)}),
+                WhenNotMatched(_array_json_condition(t)).insert({"id": t.id, "x": F.expr(sql)}),
+            ],
+        ).execute()
+        assert stored(session, "key_dst") == [(1, False), (2, False), (3, False), (4, None)], sql
+        session._execute("UPDATE key_dst SET x=NULL")
+    t.update(
+        {"x": F.expr("a NOT IN (SELECT lb FROM nullable_keys WHERE false)")},
+        where=_array_json_condition(t),
+    ).execute()
+    assert stored(session, "array_keys") == [(1, True), (2, True), (3, True), (4, None)]
+    # Spark projects false for a NULL left operand and a nonempty subquery.
     t.update(
         {"x": F.expr("lb IN (SELECT * FROM one_key)")}, where=_array_json_condition(t) | (t.id == 4)
     ).execute()
-    assert stored(session, "array_keys") == [(1, True), (2, True), (3, True), (4, None)]
+    assert stored(session, "array_keys") == [(1, True), (2, True), (3, True), (4, False)]
     # The API rejected named inner columns when it couldn't bind them to the
     # target. A lookup that requires no correction must not enable a new write.
     unchanged_lookup = t.j[0].cast("int") == 1 if UNKNOWN_IS_JSON else t.a[0] == 30
@@ -3249,7 +3301,7 @@ def test_subquery_array_origins(session, sent):
     with pytest.raises(ValueError, match="Column .*lb.* does not exist"):
         t.update({"x": F.expr("a IN (SELECT lb FROM one_key)")}, where=unchanged_lookup).execute()
     assert all(q.startswith(READS_TYPES) for q in sent)
-    assert stored(session, "array_keys") == [(1, True), (2, True), (3, True), (4, None)]
+    assert stored(session, "array_keys") == [(1, True), (2, True), (3, True), (4, False)]
     check_stopped(
         session,
         sent,

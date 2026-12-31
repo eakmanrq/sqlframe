@@ -12,7 +12,7 @@ except ImportError:
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.column import Column
-from sqlframe.base.statements import UNBOUND_UPDATE_COLUMN
+from sqlframe.base.statements import MERGE_INNER_COLUMN, UNBOUND_UPDATE_COLUMN
 from sqlframe.base.table import (
     DF,
     Clause,
@@ -353,6 +353,17 @@ class MergeSupportMixin(_BaseTable, t.Generic[DF]):
                         col_expr.set("table", exp.to_identifier(other_df.latest_cte_name))
 
             for col_expr in val.expression.find_all(exp.Column):
+                if self.session._is_postgres and col_expr.find_ancestor(exp.Select):
+                    if not col_expr.table:
+                        # Remember local names. An affected MERGE resolves them
+                        # in the inner SELECT, not in the outer USING relation.
+                        col_expr.meta[MERGE_INNER_COLUMN] = True
+                    elif col_expr.table not in (
+                        other_df.latest_cte_name,
+                        self.expression.args["from_"].this.alias_or_name,
+                    ):
+                        col_expr.meta[MERGE_INNER_COLUMN] = False
+                        continue
                 if not col_expr.table or col_expr.table == other_df.latest_cte_name:
                     col_expr.set("table", exp.to_identifier(other_name))
                 elif col_expr.table == self.expression.args["from_"].this.alias_or_name:

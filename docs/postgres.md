@@ -228,13 +228,22 @@ risk. A correction in one assignment triggers checks on the other assignments to
 without a lookup correction keep their existing behavior.
 
 Array comparisons use the elements in order, independent of the PostgreSQL lower bound. This
-includes both sides of `IN` and `NOT IN`, set operations and grouping by a projected alias. For
-ambiguous star projections, specify the array columns explicitly.
+includes both sides of `IN` and `NOT IN`, `COUNT(DISTINCT array_column)`, set operations and
+grouping by a projected alias. An array membership subquery containing only NULLs gives false
+for both `IN` and `NOT IN`. An empty subquery gives true for `NOT IN`. Qualify correlated columns
+with a visible relation and list the columns of ambiguous star projections explicitly.
 
 Unscaled rounding preserves exact BIGINT inputs. A `round` inside a CASE condition leaves integer
 result branches intact. An in-range whole floating result passes through an exact integer before
 conversion to NUMERIC. For `round(DOUBLE)` the conversion follows the significant digits observed
-with PySpark 4.3.0 on Java 17. A rounded DOUBLE NaN stores as NULL in NUMERIC.
+with PySpark 4.3.0 on Java 17. For example, rounding a DOUBLE value of `576460752303423616`
+and storing it as NUMERIC gives `576460752303423620` on Java 17 and `576460752303423600` on
+Java 21. A rounded DOUBLE NaN stores as NULL in NUMERIC. An explicit `TRY_CAST` of a whole
+rounded value to a narrower NUMERIC returns NULL when it cannot fit.
+
+SQLFrame keeps integer precision in comparisons and arithmetic on the results of `floor`
+and `ceil`. Subtracting one from the minimum BIGINT can raise a native arithmetic overflow.
+Spark raises an error with ANSI mode on and wraps to the maximum BIGINT with ANSI mode off.
 
 Scalar text comparisons follow the PostgreSQL collation. Unscaled `floor` and `ceil` map NaN to
 zero, preserve NULL and keep PostgreSQL results for infinities and values outside the signed

@@ -273,14 +273,23 @@ checks do not apply to reads or to writes with no lookup or lambda correction.
 
 These checks include comparisons of stored and constructed arrays. For example, DuckDB can
 round the SQL literal `0.1` to REAL inside `array_contains`. DuckDB versions before 2 can also
-narrow a DOUBLE when comparing arrays. SQLFrame stops unsafe comparisons before issuing the write.
+narrow a DOUBLE when comparing arrays. SQLFrame widens REAL elements to DOUBLE before those
+comparisons, including inside nested arrays and lambdas. It stops unsafe decimal comparisons
+before issuing the write.
 
 On exact integers, unscaled `floor`, `ceil` and `round` preserve all the bits of a BIGINT. When
 storing a whole floating result of those functions in DECIMAL, SQLFrame converts in-range values
 through BIGINT so scaling does not lose digits. For example, `floor(9007199254740991.0)`
 can be stored as `9007199254740991.00`. Unlike `floor` and `ceil`, `round` returns a DOUBLE for
 a DOUBLE input. Its DECIMAL conversion follows the significant digits observed with PySpark 4.3.0
-on Java 17, including near the BIGINT limits.
+on Java 17, including near the BIGINT limits. For a DOUBLE value of `576460752303423616`,
+storing `round(v)` gives `576460752303423620` on that JVM and `576460752303423600` on Java 21.
+Storing `round(floor(v) + 0)` keeps the exact integer on both JVMs.
+
+SQLFrame also preserves the integer result before comparisons and arithmetic. For example,
+`floor(v) + 1` with `v = 9007199254740992.0` gives `9007199254740993`. Subtracting one from
+the minimum BIGINT can raise a native arithmetic overflow. Spark raises an error with ANSI mode
+on and wraps to the maximum BIGINT with ANSI mode off.
 
 For unscaled `floor` and `ceil`, NaN becomes zero and NULL stays NULL. DuckDB keeps its native result
 for infinities and values outside the signed 64-bit range. Spark clamps these results to the nearest

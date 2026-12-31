@@ -2221,6 +2221,8 @@ def test_array_comparison_precision(session, number):
     check(F.expr(f"array_contains(fa, {number})"), number == 0.1)
     for comparison in (fa == other, other == fa, F.array(f) == other, fa.isin(other)):
         check(comparison, number == 0.1 and DUCKDB_VERSION < (2,))
+    check(F.expr(f"array(fa) = array(array({number}))"), number == 0.1)
+    check(F.expr(f"array_contains(array(fa),array({number}))"), number == 0.1)
     check(f == number, False)
     check(F.array_contains(fa, number), False)
     check(F.array(f.cast("double")) == other, False)
