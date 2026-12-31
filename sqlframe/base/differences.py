@@ -29,6 +29,7 @@ ARRAY = TYPE.ARRAY
 # Marks for a node: why it isn't the same as in Spark, that a cast or the position in a lookup is
 # right, and the limit that split() ignores.
 DIFFERENCE = "difference"
+UNVERIFIED_FUNCTION = "unverified_function"
 IS_RIGHT = "is_right"
 IGNORED_LIMIT = "ignored_limit"
 
@@ -1321,10 +1322,16 @@ def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) ->
     and MERGE. Returns a refusal reason if `node` is a function whose relevant behavior has not
     been verified against PySpark 4.3.0 on the target engine for its inputs.
     """
-    if not isinstance(node, exp.Func):
-        return None
     is_duckdb = session._is_duckdb
     if not is_duckdb and not session._is_postgres:
+        return None
+    if UNVERIFIED_FUNCTION in node.meta:
+        engine_name = "DuckDB" if is_duckdb else "Postgres"
+        return (
+            f"SQLFrame has not verified that `{node.meta[UNVERIFIED_FUNCTION]}` matches Spark "
+            f"on {engine_name} for affected write conditions"
+        )
+    if not isinstance(node, exp.Func):
         return None
     if isinstance(node, _CORE_SQL_FUNCS) or isinstance(node, _VERIFIED_SHARED_FUNCS):
         return None

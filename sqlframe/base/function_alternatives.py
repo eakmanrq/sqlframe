@@ -10,7 +10,7 @@ from sqlglot import exp as expression
 from sqlglot.helper import ensure_list, flatten
 
 from sqlframe.base.column import Column
-from sqlframe.base.differences import DIFFERENCE, IGNORED_LIMIT
+from sqlframe.base.differences import DIFFERENCE, IGNORED_LIMIT, UNVERIFIED_FUNCTION
 from sqlframe.base.util import (
     get_func_from_session,
 )
@@ -787,9 +787,7 @@ def format_string_with_pipes(format: str, *cols: ColumnOrName) -> Column:
                 expression=value_column(i).column_expression,
             )
     column = Column(result)
-    column.column_expression.meta[DIFFERENCE] = (
-        "`format_string` only supports plain `%s` and `%d` placeholders"
-    )
+    column.column_expression.meta[UNVERIFIED_FUNCTION] = "format_string"
     return column
 
 
@@ -827,9 +825,7 @@ def overlay_from_substr(
             ]
         )
     )
-    column.column_expression.meta[DIFFERENCE] = (
-        "`overlay` handles negative length and start positions differently"
-    )
+    column.column_expression.meta[UNVERIFIED_FUNCTION] = "overlay"
     return column
 
 
@@ -1332,7 +1328,7 @@ def endswith_using_like(str: ColumnOrName, suffix: ColumnOrName) -> Column:
     column = Column.invoke_expression_over_column(
         str, expression.Like, expression=concat(lit("%"), suffix)
     )
-    column.column_expression.meta[DIFFERENCE] = "`endswith` treats `%` and `_` as `LIKE` wildcards"
+    column.column_expression.meta[UNVERIFIED_FUNCTION] = "endswith"
     return column
 
 
