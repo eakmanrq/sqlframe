@@ -3289,6 +3289,290 @@ def test_pivot_known_unaliased_sibling_does_not_reject(
 
 
 @pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("mode", ["unregistered", "registered", "late_bound"])
+@pytest.mark.parametrize("label_sql", ["9 AS b", "'9' AS b"])
+def test_pivot_preserves_key_type_for_mixed_counts(duckdb_output_session, qualify, mode, label_sql):
+    if qualify and mode != "registered" and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+    session = duckdb_output_session
+    conn = session._conn
+    setup_sql = (
+        "CREATE TABLE tk AS SELECT * FROM "
+        "(VALUES (8, '09'), (3, '9'), (1, 'other'), (2, ' 9 '), (4, '9.0')) AS v(x, y)"
+    )
+    if mode != "late_bound":
+        conn.execute(setup_sql)
+        if mode == "registered":
+            session.catalog.add_table("tk", session.catalog.get_columns("tk"))
+
+    query = f"SELECT * FROM tk PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({label_sql}))"
+    df = session.sql(query, qualify=qualify)
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24") or (mode == "registered" and not qualify):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+
+    if mode == "late_bound":
+        conn.execute(setup_sql)
+
+    rows = [tuple(r) for r in df.collect()]
+    assert rows == [(1, 3)]
+    assert df.collect()[0].__fields__ == ["b_n", "b_m"]
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == [(1, 3)]
+        assert [c[0] for c in res.description] == ["b_n", "b_m"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "setup_sql, in_clause, expected_rows, expected_cols",
+    [
+        (
+            "SELECT 3 AS x, CAST(NULL AS INT) AS y",
+            "CAST(NULL AS INT) AS z",
+            [(1, 3)],
+            ["z_n", "z_m"],
+        ),
+        (
+            "SELECT 3 AS x, CAST(NULL AS INT) AS y",
+            "NULL AS z, 9 AS b",
+            [(1, 3, None, None)],
+            ["z_n", "z_m", "b_n", "b_m"],
+        ),
+        (
+            "SELECT 'red' AS x, CAST(NULL AS INT) AS y",
+            "CAST(NULL AS INT) AS z, 9 AS b",
+            [(1, "red", 0, None)],
+            ["z_n", "z_m", "b_n", "b_m"],
+        ),
+        (
+            "SELECT CAST(NULL AS INT) AS x, CAST(NULL AS INT) AS y",
+            "CAST(NULL AS INT) AS z, 9 AS b",
+            [(0, None, None, None)],
+            ["z_n", "z_m", "b_n", "b_m"],
+        ),
+        (
+            "SELECT * FROM (VALUES (8, '09'), (3, '9'), (5, CAST(NULL AS VARCHAR)), (1, 'other')) AS v(x, y)",
+            "9 AS b, CAST(NULL AS VARCHAR) AS z",
+            [(1, 3, 1, 5)],
+            ["b_n", "b_m", "z_n", "z_m"],
+        ),
+    ],
+)
+def test_pivot_typed_null_and_coercion_with_mixed_counts(
+    duckdb_output_session, qualify, setup_sql, in_clause, expected_rows, expected_cols
+):
+    if qualify and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(f"CREATE TABLE se AS {setup_sql}")
+    query = f"SELECT * FROM se PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({in_clause}))"
+    df = session.sql(query, qualify=qualify)
+    rows = [tuple(r) for r in df.collect()]
+    assert rows == expected_rows
+    assert df.collect()[0].__fields__ == expected_cols
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24"):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_rows
+        assert [c[0] for c in res.description] == expected_cols
+
+
+@pytest.mark.parametrize("with_group", [False, True])
+@pytest.mark.parametrize(
+    "threshold, num_buckets, expected_calls, expected_first_maxes",
+    [
+        (20, 20, 60, (2, 7, 14)),
+        (20, 21, 3, (2, 4, 8)),
+        (1, 1, 3, (2,)),
+        (1, 2, 3, (2, 4)),
+    ],
+)
+def test_pivot_wide_and_threshold_matches_native_sequence_evaluations(
+    duckdb_output_session, with_group, threshold, num_buckets, expected_calls, expected_first_maxes
+):
+    session = duckdb_output_session
+    conn = session._conn
+    if with_group:
+        conn.execute(
+            "CREATE TABLE tw AS SELECT * FROM (VALUES (1, 1, 51), (2, 2, 51), (5, 3, 51)) "
+            "AS v(x, y, k1__p0)"
+        )
+    else:
+        conn.execute("CREATE TABLE tw AS SELECT * FROM (VALUES (1, 1), (2, 2), (5, 3)) AS v(x, y)")
+
+    conn.execute(f"SET pivot_filter_threshold={threshold}")
+    labels = ", ".join(f"{i} AS k{i}" for i in range(1, num_buckets + 1))
+    query = (
+        f"SELECT * FROM tw PIVOT (COUNT(x) AS n, MAX(NEXTVAL('sq') + x) AS m FOR y IN ({labels}))"
+    )
+
+    # Compare directly against native DuckDB PIVOT oracle
+    conn.execute("CREATE OR REPLACE SEQUENCE sq START 1")
+    nat_rows = conn.execute(query).fetchall()
+    nat_calls = conn.execute(
+        "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'sq'"
+    ).fetchone()[0]
+    assert nat_calls == expected_calls
+
+    # Rendering repeatedly must not advance the sequence
+    conn.execute("CREATE OR REPLACE SEQUENCE sq START 1")
+    df = session.sql(query, qualify=False)
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24"):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+    assert (
+        conn.execute(
+            "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'sq'"
+        ).fetchone()[0]
+        is None
+    )
+
+    offset = 1 if with_group else 0
+    for exec_fn in (
+        lambda: [tuple(r) for r in df.collect()],
+        *[lambda s=sql: conn.execute(s).fetchall() for sql in sqls],
+    ):
+        conn.execute("CREATE OR REPLACE SEQUENCE sq START 1")
+        got = exec_fn()
+        got_calls = conn.execute(
+            "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'sq'"
+        ).fetchone()[0]
+        assert got_calls == nat_calls
+        if with_group:
+            assert got[0][0] == 51
+        got_maxes = tuple(got[0][offset + 2 * i + 1] for i in range(len(expected_first_maxes)))
+        assert got_maxes == expected_first_maxes
+        assert tuple(got[0][offset + 2 * i] for i in range(len(expected_first_maxes))) == (
+            1,
+        ) * len(expected_first_maxes)
+        # Missing buckets (if any) must be NULL for numeric PivotFirst
+        if num_buckets > 3:
+            assert got[0][offset + 6] is None
+            assert nat_rows[0][offset + 6] == 0
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    "setup_sql, in_clause, expected_rows, expected_cols, explicit_col",
+    [
+        (
+            "SELECT 3 AS x, CAST(NULL AS INT) AS y",
+            "NULL",
+            [(1, 3)],
+            ["null_n", "null_m"],
+            "null_m",
+        ),
+        (
+            "SELECT * FROM (VALUES (3, CAST(NULL AS INT)), (5, 9)) AS v(x, y)",
+            "9, NULL",
+            [(1, 5, 1, 3)],
+            ["9_n", "9_m", "null_n", "null_m"],
+            "`9_m`",
+        ),
+        (
+            "SELECT * FROM (VALUES (3, TRUE), (5, FALSE)) AS v(x, y)",
+            "TRUE, FALSE",
+            [(1, 3, 1, 5)],
+            ["true_n", "true_m", "false_n", "false_m"],
+            "true_m",
+        ),
+        (
+            "SELECT 3 AS x, DATE '2020-03-18' AS y",
+            "DATE '2020-03-18'",
+            [(1, 3)],
+            ["2020-03-18_n", "2020-03-18_m"],
+            "`2020-03-18_m`",
+        ),
+        (
+            "SELECT 3 AS x, 9 AS y",
+            "CAST(9 AS INT)",
+            [(1, 3)],
+            ["9_n", "9_m"],
+            "`9_m`",
+        ),
+        (
+            "SELECT 'red' AS x, TRUE AS y",
+            "TRUE, FALSE",
+            [(1, "red", 0, None)],
+            ["true_n", "true_m", "false_n", "false_m"],
+            "false_n",
+        ),
+        (
+            "SELECT * FROM (VALUES (3, TRUE), (5, FALSE)) AS v(x, y)",
+            "TRUE AS t, FALSE AS f",
+            [(1, 3, 1, 5)],
+            ["t_n", "t_m", "f_n", "f_m"],
+            "t_m",
+        ),
+        (
+            "SELECT 3 AS x, DATE '2020-03-18' AS y",
+            "DATE '2020-03-18' AS d",
+            [(1, 3)],
+            ["d_n", "d_m"],
+            "d_m",
+        ),
+    ],
+)
+def test_pivot_unaliased_standard_constant_buckets_for_mixed_counts(
+    duckdb_output_session,
+    qualify,
+    registered,
+    setup_sql,
+    in_clause,
+    expected_rows,
+    expected_cols,
+    explicit_col,
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+    is_unaliased_bool = in_clause == "TRUE, FALSE"
+    if qualify and registered and is_unaliased_bool:
+        pytest.skip("SQLGlot expands registered unaliased boolean PIVOT columns as _n/_m on main")
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(f"CREATE TABLE tb AS {setup_sql}")
+    if registered:
+        session.catalog.add_table("tb", session.catalog.get_columns("tb"))
+
+    q_star = f"SELECT * FROM tb PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({in_clause}))"
+    df = session.sql(q_star, qualify=qualify)
+    rows = [tuple(r) for r in df.collect()]
+    assert rows == expected_rows
+    assert [c.lower() for c in df.collect()[0].__fields__] == [c.lower() for c in expected_cols]
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if (SQLGLOT_VERSION < Version("30.24") and not (registered and is_unaliased_bool)) or (
+        registered and not qualify and not is_unaliased_bool
+    ):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_rows
+        assert [c[0].lower() for c in res.description] == [c.lower() for c in expected_cols]
+
+    # Explicit projection of a generated column
+    exp_idx = [c.lower() for c in expected_cols].index(explicit_col.strip("`").lower())
+    q_proj = (
+        f"SELECT {explicit_col} FROM tb PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({in_clause}))"
+    )
+    df_p = session.sql(q_proj, qualify=qualify)
+    assert [tuple(r) for r in df_p.collect()] == [(expected_rows[0][exp_idx],)]
+    p_sqls = [df_p.sql(dialect="duckdb", optimize=False)]
+    if (
+        SQLGLOT_VERSION < Version("30.24")
+        and not qualify
+        and not (registered and is_unaliased_bool)
+    ) or (registered and not qualify and not is_unaliased_bool):
+        p_sqls.extend([df_p.sql(), df_p.sql(dialect="duckdb", optimize=True)])
+    for sql in p_sqls:
+        assert conn.execute(sql).fetchall() == [(expected_rows[0][exp_idx],)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
 @pytest.mark.parametrize(
     "query, expected_sql, expected_collect",
     [
