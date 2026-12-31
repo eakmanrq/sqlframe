@@ -4,8 +4,9 @@ import copy
 import datetime
 import math
 import re
+import struct
 import typing as t
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 
 import sqlglot
 from sqlglot import Dialect
@@ -339,7 +340,7 @@ def mark_spark_pivots(expression: exp.Expr, *, truncate_int_casts: t.Optional[bo
         for column in pivot.args.get("columns") or []:
             # Spark's name for COUNT(*)
             column.set("this", column.name.replace("_count(*)", "_count(1)"))
-    fold_pivot_in_constants(expression, truncate_int_casts=truncate_int_casts)
+        _sync_spark_pivot_columns(pivot, truncate_int_casts=truncate_int_casts)
 
 
 def pivot_aggregates_query(pivot: exp.Pivot) -> t.Optional[exp.Select]:
@@ -425,6 +426,18 @@ _PIVOT_INT_BOUNDS: t.Dict[exp.DataType.Type, t.Tuple[int, int]] = {
     exp.DataType.Type.UINT: (0, 2**32 - 1),
     exp.DataType.Type.UBIGINT: (0, 2**64 - 1),
 }
+_PIVOT_SIGNED_INT_ORDER: t.Tuple[exp.DataType.Type, ...] = (
+    exp.DataType.Type.TINYINT,
+    exp.DataType.Type.SMALLINT,
+    exp.DataType.Type.INT,
+    exp.DataType.Type.BIGINT,
+)
+_PIVOT_INT_DEC_PRECISION: t.Dict[exp.DataType.Type, int] = {
+    exp.DataType.Type.TINYINT: 3,
+    exp.DataType.Type.SMALLINT: 5,
+    exp.DataType.Type.INT: 10,
+    exp.DataType.Type.BIGINT: 20,
+}
 _PIVOT_THROUGH_DOUBLE = {
     exp.DataType.Type.TINYINT,
     exp.DataType.Type.SMALLINT,
@@ -437,20 +450,101 @@ _PIVOT_STR_TYPES = {
     exp.DataType.Type.NVARCHAR,
 }
 _PIVOT_INT_STR_RE = re.compile(r"^[+-]?[0-9]+$")
+_PIVOT_DATE_YMD_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$")
+_PIVOT_DATE_YM_RE = re.compile(r"^(\d{4})-(\d{1,2})$")
+_PIVOT_DATE_COMPACT_RE = re.compile(r"^\d{8}$")
+_SPARK_MAX_DEC_PRECISION = 38
+
+
+def _spark_decimal_ps(dec: Decimal) -> t.Tuple[int, int]:
+    tup = dec.as_tuple()
+    exponent = tup.exponent
+    assert isinstance(exponent, int)
+    scale = max(0, -exponent)
+    sig_digits = len(tup.digits)
+    if exponent > 0:
+        sig_digits += exponent
+    precision = max(sig_digits, scale) if dec != 0 else max(1, scale)
+    return precision, scale
+
+
+def _spark_decimal_adjust(precision: int, scale: int) -> t.Tuple[int, int]:
+    if precision <= _SPARK_MAX_DEC_PRECISION:
+        return precision, scale
+    int_digits = precision - scale
+    min_scale = min(scale, 6)
+    adjusted_scale = max(_SPARK_MAX_DEC_PRECISION - int_digits, min_scale)
+    return _SPARK_MAX_DEC_PRECISION, adjusted_scale
+
+
+def _quantize_spark_decimal(dec: Decimal, precision: int, scale: int) -> t.Optional[Decimal]:
+    if precision <= 0 or precision > _SPARK_MAX_DEC_PRECISION or scale < 0 or scale > precision:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 100
+        quant = Decimal(1) if scale == 0 else Decimal(10) ** (-scale)
+        try:
+            res = dec.quantize(quant, rounding=ROUND_HALF_UP)
+            if res == 0:
+                res = Decimal(0).quantize(quant)
+            max_abs = Decimal(10) ** (precision - scale)
+            if res.copy_abs() >= max_abs:
+                return None
+            return res
+        except InvalidOperation:
+            return None
+
+
+def _to_float32(fv: float) -> t.Optional[float]:
+    if not math.isfinite(fv):
+        return None
+    try:
+        res = struct.unpack("!f", struct.pack("!f", fv))[0]
+    except OverflowError:
+        return None
+    return res if math.isfinite(res) else None
+
+
+def _decimal_dtype(precision: int, scale: int) -> exp.DataType:
+    return exp.DataType.build(f"DECIMAL({precision}, {scale})")
+
+
+def _const_as_decimal(const: "_PivotConst") -> t.Optional[t.Tuple[Decimal, int, int]]:
+    if const.kind == "decimal":
+        dec = const.value
+        if const.dtype is not None and const.dtype.this == exp.DataType.Type.DECIMAL:
+            params = [p.name for p in const.dtype.expressions]
+            if len(params) >= 2:
+                try:
+                    return dec, int(params[0]), int(params[1])
+                except ValueError:
+                    pass
+        p, s = _spark_decimal_ps(dec)
+        return dec, p, s
+    if const.kind == "int":
+        dtype_type = const.dtype.this if const.dtype is not None else exp.DataType.Type.INT
+        p = _PIVOT_INT_DEC_PRECISION.get(dtype_type)
+        if p is None:
+            return None
+        return Decimal(int(const.value)), p, 0
+    return None
 
 
 class _PivotConst:
-    __slots__ = ("kind", "value", "dtype")
+    __slots__ = ("kind", "value", "dtype", "explicit_dtype")
 
     def __init__(
         self,
         kind: str,
         value: t.Any,
         dtype: t.Optional[exp.DataType] = None,
+        *,
+        explicit_dtype: bool = False,
     ) -> None:
         self.kind = kind
         self.value = value
         self.dtype = dtype
+        self.explicit_dtype = explicit_dtype
 
     @property
     def label(self) -> str:
@@ -462,7 +556,7 @@ class _PivotConst:
             return str(self.value)
         if self.kind == "decimal":
             return format(self.value, "f")
-        if self.kind == "float":
+        if self.kind in ("float32", "float64"):
             return str(self.value)
         if self.kind == "date":
             return self.value.isoformat()
@@ -472,8 +566,7 @@ class _PivotConst:
         if self.kind == "null":
             base: exp.Expr = exp.null()
         elif self.kind == "bool":
-            base = exp.Boolean(this=bool(self.value))
-            return base
+            return exp.Boolean(this=bool(self.value))
         elif self.kind == "int":
             iv = int(self.value)
             base = exp.Literal.number(iv) if iv >= 0 else exp.Neg(this=exp.Literal.number(-iv))
@@ -484,7 +577,7 @@ class _PivotConst:
                 if text.startswith("-")
                 else exp.Literal.number(text)
             )
-        elif self.kind == "float":
+        elif self.kind in ("float32", "float64"):
             fv = float(self.value)
             text = str(abs(fv))
             base = exp.Neg(this=exp.Literal.number(text)) if fv < 0 else exp.Literal.number(text)
@@ -496,19 +589,67 @@ class _PivotConst:
         else:
             base = exp.Literal.string(str(self.value))
 
-        if self.dtype is not None:
+        if self.explicit_dtype and self.dtype is not None:
             return exp.cast(base, self.dtype.copy())
         return base
+
+
+def _eval_numeric_literal(raw: str, *, negated: bool = False) -> t.Optional[_PivotConst]:
+    signed_raw = f"-{raw}" if negated else raw
+    if raw.isdigit():
+        iv = int(signed_raw)
+        int_lo, int_hi = _PIVOT_INT_BOUNDS[exp.DataType.Type.INT]
+        if int_lo <= iv <= int_hi:
+            return _PivotConst("int", iv, exp.DataType(this=exp.DataType.Type.INT))
+        big_lo, big_hi = _PIVOT_INT_BOUNDS[exp.DataType.Type.BIGINT]
+        if big_lo <= iv <= big_hi:
+            return _PivotConst("int", iv, exp.DataType(this=exp.DataType.Type.BIGINT))
+        digits = raw.lstrip("0") or "0"
+        if len(digits) > _SPARK_MAX_DEC_PRECISION:
+            return None
+        dec = Decimal(signed_raw)
+        return _PivotConst("decimal", dec, _decimal_dtype(len(digits), 0))
+    if "e" in raw.lower():
+        try:
+            fv = float(signed_raw)
+        except ValueError:
+            return None
+        if not math.isfinite(fv):
+            return None
+        return _PivotConst("float64", fv, exp.DataType(this=exp.DataType.Type.DOUBLE))
+    try:
+        dec = Decimal(signed_raw)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    p, s = _spark_decimal_ps(dec)
+    if p > _SPARK_MAX_DEC_PRECISION:
+        return None
+    return _PivotConst("decimal", dec, _decimal_dtype(p, s))
+
+
+def _common_signed_int_type(left: _PivotConst, right: _PivotConst) -> t.Optional[exp.DataType.Type]:
+    lt = left.dtype.this if left.dtype is not None else exp.DataType.Type.INT
+    rt = right.dtype.this if right.dtype is not None else exp.DataType.Type.INT
+    if lt not in _PIVOT_SIGNED_INT_ORDER or rt not in _PIVOT_SIGNED_INT_ORDER:
+        return None
+    return _PIVOT_SIGNED_INT_ORDER[
+        max(_PIVOT_SIGNED_INT_ORDER.index(lt), _PIVOT_SIGNED_INT_ORDER.index(rt))
+    ]
 
 
 def eval_pivot_constant(
     node: exp.Expr, *, truncate_int_casts: t.Optional[bool] = None
 ) -> t.Optional[_PivotConst]:
     """
-    Pure-Python deterministic evaluator for literal constant PIVOT IN expressions.
+    Pure-Python deterministic evaluator for literal constant Spark PIVOT IN expressions.
 
-    Never binds or executes user SQL and returns None for columns, subqueries, lambdas, or any
-    opaque/volatile function.
+    Models Spark ANSI integer widths/overflows, exact 38-digit DECIMAL precision/scale,
+    IEEE-754 FLOAT32 vs DOUBLE semantics, Spark DATE parsing, and bounded deterministic ABS.
+    Never binds or executes user SQL and returns None whenever exact Spark semantics cannot
+    be established (including overflows, division by zero, NaN/Infinity, uncertain date strings,
+    columns, subqueries, lambdas, or opaque/volatile functions).
     """
     if isinstance(node, exp.Paren):
         return eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
@@ -520,28 +661,69 @@ def eval_pivot_constant(
         if node.is_string:
             return _PivotConst("str", node.this, None)
         if node.is_number:
-            raw = node.this
-            if raw.isdigit():
-                return _PivotConst("int", int(raw), None)
-            if "e" in raw.lower():
-                try:
-                    fv = float(raw)
-                except ValueError:
-                    return None
-                return _PivotConst("float", fv, None) if math.isfinite(fv) else None
-            try:
-                return _PivotConst("decimal", Decimal(raw), None)
-            except InvalidOperation:
-                return None
+            return _eval_numeric_literal(node.this, negated=False)
         return None
     if isinstance(node, exp.Neg):
+        if isinstance(node.this, exp.Literal) and node.this.is_number:
+            return _eval_numeric_literal(node.this.this, negated=True)
         inner = eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
         if inner is None:
             return None
         if inner.kind == "null":
-            return _PivotConst("null", None, inner.dtype)
-        if inner.kind in ("int", "decimal", "float"):
-            return _PivotConst(inner.kind, -inner.value, None)
+            return _PivotConst("null", None, inner.dtype, explicit_dtype=inner.explicit_dtype)
+        if inner.kind == "int":
+            dtype = inner.dtype or exp.DataType(this=exp.DataType.Type.INT)
+            bounds = _PIVOT_INT_BOUNDS.get(dtype.this)
+            if bounds is None:
+                return None
+            nv = -int(inner.value)
+            if nv < bounds[0] or nv > bounds[1]:
+                return None
+            return _PivotConst("int", nv, dtype, explicit_dtype=inner.explicit_dtype)
+        if inner.kind == "decimal":
+            return _PivotConst(
+                "decimal",
+                inner.value.copy_negate(),
+                inner.dtype,
+                explicit_dtype=inner.explicit_dtype,
+            )
+        if inner.kind in ("float32", "float64"):
+            return _PivotConst(
+                inner.kind,
+                -float(inner.value),
+                inner.dtype,
+                explicit_dtype=inner.explicit_dtype,
+            )
+        return None
+    if isinstance(node, exp.Abs):
+        inner = eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
+        if inner is None:
+            return None
+        if inner.kind == "null":
+            return _PivotConst("null", None, inner.dtype, explicit_dtype=inner.explicit_dtype)
+        if inner.kind == "int":
+            dtype = inner.dtype or exp.DataType(this=exp.DataType.Type.INT)
+            bounds = _PIVOT_INT_BOUNDS.get(dtype.this)
+            if bounds is None:
+                return None
+            av = abs(int(inner.value))
+            if av < bounds[0] or av > bounds[1]:
+                return None
+            return _PivotConst("int", av, dtype, explicit_dtype=inner.explicit_dtype)
+        if inner.kind == "decimal":
+            return _PivotConst(
+                "decimal",
+                inner.value.copy_abs(),
+                inner.dtype,
+                explicit_dtype=inner.explicit_dtype,
+            )
+        if inner.kind in ("float32", "float64"):
+            return _PivotConst(
+                inner.kind,
+                abs(float(inner.value)),
+                inner.dtype,
+                explicit_dtype=inner.explicit_dtype,
+            )
         return None
     if isinstance(node, (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.IntDiv, exp.Mod)):
         left = eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
@@ -550,54 +732,166 @@ def eval_pivot_constant(
             return None
         if left.kind == "null" or right.kind == "null":
             return _PivotConst("null", None, None)
-        if left.kind not in ("int", "decimal", "float") or right.kind not in (
-            "int",
-            "decimal",
-            "float",
-        ):
+        num_kinds = ("int", "decimal", "float32", "float64")
+        if left.kind not in num_kinds or right.kind not in num_kinds:
             return None
+
+        if isinstance(node, exp.IntDiv):
+            big_lo, big_hi = _PIVOT_INT_BOUNDS[exp.DataType.Type.BIGINT]
+            if left.kind == "int" and right.kind == "int":
+                li, ri = int(left.value), int(right.value)
+                if ri == 0:
+                    return None
+                sign = -1 if (li < 0) ^ (ri < 0) else 1
+                q = sign * (abs(li) // abs(ri))
+                if q < big_lo or q > big_hi:
+                    return None
+                return _PivotConst("int", q, exp.DataType(this=exp.DataType.Type.BIGINT))
+            if left.kind in ("int", "decimal") and right.kind in ("int", "decimal"):
+                l_dec = _const_as_decimal(left)
+                r_dec = _const_as_decimal(right)
+                if l_dec is None or r_dec is None or r_dec[0] == 0:
+                    return None
+                with localcontext() as ctx:
+                    ctx.prec = 100
+                    q = int((l_dec[0] / r_dec[0]).to_integral_value(rounding=ROUND_DOWN))
+                if q < big_lo or q > big_hi:
+                    return None
+                return _PivotConst("int", q, exp.DataType(this=exp.DataType.Type.BIGINT))
+            return None
+
+        if isinstance(node, exp.Mod):
+            if left.kind == "int" and right.kind == "int":
+                res_type = _common_signed_int_type(left, right)
+                if res_type is None:
+                    return None
+                li, ri = int(left.value), int(right.value)
+                if ri == 0:
+                    return None
+                sign = -1 if (li < 0) ^ (ri < 0) else 1
+                q = sign * (abs(li) // abs(ri))
+                rem = li - q * ri
+                lo, hi = _PIVOT_INT_BOUNDS[res_type]
+                if rem < lo or rem > hi:
+                    return None
+                return _PivotConst("int", rem, exp.DataType(this=res_type))
+            if left.kind in ("int", "decimal") and right.kind in ("int", "decimal"):
+                l_dec = _const_as_decimal(left)
+                r_dec = _const_as_decimal(right)
+                if l_dec is None or r_dec is None or r_dec[0] == 0:
+                    return None
+                ld, p1, s1 = l_dec
+                rd, p2, s2 = r_dec
+                rs = max(s1, s2)
+                rp = min(p1 - s1, p2 - s2) + rs
+                rp, rs = _spark_decimal_adjust(rp, rs)
+                with localcontext() as ctx:
+                    ctx.prec = 100
+                    q_dec = (ld / rd).to_integral_value(rounding=ROUND_DOWN)
+                    raw_rem = ld - q_dec * rd
+                rem_d = _quantize_spark_decimal(raw_rem, rp, rs)
+                if rem_d is None:
+                    return None
+                return _PivotConst("decimal", rem_d, _decimal_dtype(rp, rs))
+            return None
+
         if isinstance(node, exp.Div):
-            try:
-                rv = float(right.value)
+            if "float32" in (left.kind, right.kind) or "float64" in (left.kind, right.kind):
+                lv, rv = float(left.value), float(right.value)
                 if rv == 0.0:
                     return None
-                res_f = float(left.value) / rv
-            except (ZeroDivisionError, OverflowError, ValueError):
+                res_f = lv / rv
+                if not math.isfinite(res_f):
+                    return None
+                return _PivotConst("float64", res_f, exp.DataType(this=exp.DataType.Type.DOUBLE))
+            if left.kind == "int" and right.kind == "int":
+                lv, rv = float(left.value), float(right.value)
+                if rv == 0.0:
+                    return None
+                res_f = lv / rv
+                if not math.isfinite(res_f):
+                    return None
+                return _PivotConst("float64", res_f, exp.DataType(this=exp.DataType.Type.DOUBLE))
+            l_dec = _const_as_decimal(left)
+            r_dec = _const_as_decimal(right)
+            if l_dec is None or r_dec is None or r_dec[0] == 0:
                 return None
-            return _PivotConst("float", res_f, None) if math.isfinite(res_f) else None
-        if isinstance(node, exp.IntDiv):
-            if left.kind != "int" or right.kind != "int" or right.value == 0:
+            ld, p1, s1 = l_dec
+            rd, p2, s2 = r_dec
+            s = max(6, s1 + p2 + 1)
+            p = p1 - s1 + s2 + s
+            rp, rs = _spark_decimal_adjust(p, s)
+            with localcontext() as ctx:
+                ctx.prec = 100
+                raw_q = ld / rd
+            res_d = _quantize_spark_decimal(raw_q, rp, rs)
+            if res_d is None:
                 return None
-            return _PivotConst("int", int(math.trunc(left.value / right.value)), None)
-        if isinstance(node, exp.Mod):
-            if left.kind != "int" or right.kind != "int" or right.value == 0:
-                return None
-            q = int(math.trunc(left.value / right.value))
-            return _PivotConst("int", left.value - q * right.value, None)
-        if "float" in (left.kind, right.kind):
+            return _PivotConst("decimal", res_d, _decimal_dtype(rp, rs), explicit_dtype=True)
+
+        # Add, Sub, Mul
+        if "float64" in (left.kind, right.kind):
             lv, rv = float(left.value), float(right.value)
             res_f = (
                 lv + rv
                 if isinstance(node, exp.Add)
                 else (lv - rv if isinstance(node, exp.Sub) else lv * rv)
             )
-            return _PivotConst("float", res_f, None) if math.isfinite(res_f) else None
-        if "decimal" in (left.kind, right.kind):
-            ld = left.value if left.kind == "decimal" else Decimal(left.value)
-            rd = right.value if right.kind == "decimal" else Decimal(right.value)
-            res_d = (
-                ld + rd
+            if not math.isfinite(res_f):
+                return None
+            return _PivotConst("float64", res_f, exp.DataType(this=exp.DataType.Type.DOUBLE))
+        if "float32" in (left.kind, right.kind):
+            if left.kind != "float32" or right.kind != "float32":
+                return None
+            lv, rv = float(left.value), float(right.value)
+            raw_f = (
+                lv + rv
                 if isinstance(node, exp.Add)
-                else (ld - rd if isinstance(node, exp.Sub) else ld * rd)
+                else (lv - rv if isinstance(node, exp.Sub) else lv * rv)
             )
-            return _PivotConst("decimal", res_d, None)
+            f32 = _to_float32(raw_f)
+            if f32 is None:
+                return None
+            return _PivotConst("float32", f32, exp.DataType(this=exp.DataType.Type.FLOAT))
+        if "decimal" in (left.kind, right.kind):
+            l_dec = _const_as_decimal(left)
+            r_dec = _const_as_decimal(right)
+            if l_dec is None or r_dec is None:
+                return None
+            ld, p1, s1 = l_dec
+            rd, p2, s2 = r_dec
+            if isinstance(node, exp.Mul):
+                p, s = p1 + p2 + 1, s1 + s2
+            else:
+                s = max(s1, s2)
+                p = max(p1 - s1, p2 - s2) + s + 1
+            rp, rs = _spark_decimal_adjust(p, s)
+            with localcontext() as ctx:
+                ctx.prec = 100
+                raw_d = (
+                    ld + rd
+                    if isinstance(node, exp.Add)
+                    else (ld - rd if isinstance(node, exp.Sub) else ld * rd)
+                )
+            res_d = _quantize_spark_decimal(raw_d, rp, rs)
+            if res_d is None:
+                return None
+            return _PivotConst("decimal", res_d, _decimal_dtype(rp, rs))
+
+        res_type = _common_signed_int_type(left, right)
+        if res_type is None:
+            return None
         li, ri = int(left.value), int(right.value)
         res_i = (
             li + ri
             if isinstance(node, exp.Add)
             else (li - ri if isinstance(node, exp.Sub) else li * ri)
         )
-        return _PivotConst("int", res_i, None)
+        lo, hi = _PIVOT_INT_BOUNDS[res_type]
+        if res_i < lo or res_i > hi:
+            return None
+        return _PivotConst("int", res_i, exp.DataType(this=res_type))
+
     if isinstance(node, exp.Cast):
         is_try = type(node) is exp.TryCast
         to = node.to
@@ -605,7 +899,7 @@ def eval_pivot_constant(
         if inner is None:
             return None
         if inner.kind == "null":
-            return _PivotConst("null", None, to)
+            return _PivotConst("null", None, to, explicit_dtype=True)
         target = to.this
         if target in _PIVOT_INT_BOUNDS:
             lo, hi = _PIVOT_INT_BOUNDS[target]
@@ -616,9 +910,9 @@ def eval_pivot_constant(
             elif inner.kind == "str":
                 s = inner.value.strip()
                 if not _PIVOT_INT_STR_RE.match(s):
-                    return _PivotConst("null", None, to) if is_try else None
+                    return _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
                 iv = int(s)
-            elif inner.kind in ("decimal", "float"):
+            elif inner.kind in ("decimal", "float32", "float64"):
                 eff_trunc = node.args.get("truncates")
                 if eff_trunc is None:
                     eff_trunc = truncate_int_casts
@@ -626,34 +920,47 @@ def eval_pivot_constant(
                     eff_trunc = bool(eff_trunc)
                 if inner.kind == "decimal":
                     dec = inner.value
-                    is_exact_int = dec == int(dec)
-                    if eff_trunc is None and not is_exact_int:
-                        return None
-                    if eff_trunc is False:
-                        iv = int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-                    elif target in _PIVOT_THROUGH_DOUBLE:
-                        fv = float(dec)
-                        if not math.isfinite(fv):
-                            return _PivotConst("null", None, to) if is_try else None
-                        iv = int(math.trunc(fv))
-                    else:
-                        iv = int(dec)
+                    with localcontext() as ctx:
+                        ctx.prec = 100
+                        trunc_d = dec.to_integral_value(rounding=ROUND_DOWN)
+                        is_exact_int = dec == trunc_d
+                        if eff_trunc is None and not is_exact_int:
+                            return None
+                        if eff_trunc is False:
+                            iv = int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                        elif target in _PIVOT_THROUGH_DOUBLE:
+                            fv = float(dec)
+                            if not math.isfinite(fv):
+                                return (
+                                    _PivotConst("null", None, to, explicit_dtype=True)
+                                    if is_try
+                                    else None
+                                )
+                            iv = int(math.trunc(fv))
+                        else:
+                            iv = int(trunc_d)
                 else:
                     fv = float(inner.value)
                     if not math.isfinite(fv):
-                        return _PivotConst("null", None, to) if is_try else None
+                        return (
+                            _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+                        )
                     is_exact_int = fv == math.trunc(fv)
                     if eff_trunc is None and not is_exact_int:
                         return None
                     if eff_trunc is False:
-                        iv = int(Decimal(str(fv)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                        with localcontext() as ctx:
+                            ctx.prec = 100
+                            iv = int(
+                                Decimal(str(fv)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                            )
                     else:
                         iv = int(math.trunc(fv))
             else:
                 return None
             if iv < lo or iv > hi:
-                return _PivotConst("null", None, to) if is_try else None
-            return _PivotConst("int", iv, to)
+                return _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+            return _PivotConst("int", iv, to, explicit_dtype=True)
         if target == exp.DataType.Type.DECIMAL:
             params = [p.name for p in to.expressions]
             try:
@@ -661,45 +968,62 @@ def eval_pivot_constant(
                 scale = int(params[1]) if len(params) >= 2 else 0
             except ValueError:
                 return None
-            if precision <= 0 or scale < 0 or scale > precision:
+            if (
+                precision <= 0
+                or precision > _SPARK_MAX_DEC_PRECISION
+                or scale < 0
+                or scale > precision
+            ):
                 return None
             try:
                 if inner.kind == "int":
                     dec = Decimal(inner.value)
                 elif inner.kind == "decimal":
                     dec = inner.value
-                elif inner.kind == "float":
+                elif inner.kind == "float64":
                     dec = Decimal(str(inner.value))
+                elif inner.kind == "float32":
+                    fv = float(inner.value)
+                    if fv != math.trunc(fv):
+                        return None
+                    dec = Decimal(int(fv))
                 elif inner.kind == "str":
                     dec = Decimal(inner.value.strip())
+                    if not dec.is_finite():
+                        return (
+                            _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+                        )
                 else:
                     return None
-                quant = Decimal(1) if scale == 0 else Decimal(10) ** (-scale)
-                dec = dec.quantize(quant, rounding=ROUND_HALF_UP)
-                if dec == 0:
-                    dec = Decimal(0).quantize(quant)
             except InvalidOperation:
-                return _PivotConst("null", None, to) if is_try else None
-            if len(dec.as_tuple().digits) > precision:
-                return _PivotConst("null", None, to) if is_try else None
-            return _PivotConst("decimal", dec, to)
+                return _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+            res_d = _quantize_spark_decimal(dec, precision, scale)
+            if res_d is None:
+                return _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+            return _PivotConst("decimal", res_d, to, explicit_dtype=True)
         if target in (exp.DataType.Type.FLOAT, exp.DataType.Type.DOUBLE):
             try:
-                if inner.kind in ("int", "decimal", "float"):
+                if inner.kind in ("int", "decimal", "float32", "float64"):
                     fv = float(inner.value)
                 elif inner.kind == "str":
                     fv = float(inner.value.strip())
                 else:
                     return None
             except ValueError:
-                return _PivotConst("null", None, to) if is_try else None
+                return _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+            # Never fold NaN or +/-Infinity to NULL; preserve the engine expression instead.
             if not math.isfinite(fv):
-                return _PivotConst("null", None, to) if is_try else None
-            return _PivotConst("float", fv, to)
+                return None
+            if target == exp.DataType.Type.FLOAT:
+                f32 = _to_float32(fv)
+                if f32 is None:
+                    return None
+                return _PivotConst("float32", f32, to, explicit_dtype=True)
+            return _PivotConst("float64", fv, to, explicit_dtype=True)
         if target == exp.DataType.Type.BOOLEAN:
             if inner.kind == "bool":
                 bv = bool(inner.value)
-            elif inner.kind in ("int", "decimal", "float"):
+            elif inner.kind in ("int", "decimal", "float32", "float64"):
                 bv = inner.value != 0
             elif inner.kind == "str":
                 low = inner.value.strip().lower()
@@ -708,28 +1032,92 @@ def eval_pivot_constant(
                 elif low in ("false", "f", "0", "n", "no"):
                     bv = False
                 else:
-                    return _PivotConst("null", None, to) if is_try else None
+                    return _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
             else:
                 return None
-            return _PivotConst("bool", bv, to)
+            return _PivotConst("bool", bv, to, explicit_dtype=True)
         if target == exp.DataType.Type.DATE:
             if inner.kind == "date":
-                return _PivotConst("date", inner.value, to)
+                return _PivotConst("date", inner.value, to, explicit_dtype=True)
             if inner.kind == "str":
-                try:
-                    dv = datetime.date.fromisoformat(inner.value.strip())
-                except ValueError:
-                    return _PivotConst("null", None, to) if is_try else None
-                return _PivotConst("date", dv, to)
+                s = inner.value.strip()
+                if m := _PIVOT_DATE_YMD_RE.match(s):
+                    try:
+                        dv = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                    except ValueError:
+                        return (
+                            _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+                        )
+                    return _PivotConst("date", dv, to, explicit_dtype=True)
+                if m := _PIVOT_DATE_YM_RE.match(s):
+                    try:
+                        dv = datetime.date(int(m.group(1)), int(m.group(2)), 1)
+                    except ValueError:
+                        return (
+                            _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+                        )
+                    return _PivotConst("date", dv, to, explicit_dtype=True)
+                if _PIVOT_DATE_COMPACT_RE.match(s) or (
+                    s and not s[0].isdigit() and s[0] not in "+-"
+                ):
+                    return _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+                return None
             return None
         if target in _PIVOT_STR_TYPES:
-            return _PivotConst("str", inner.label, to)
+            return _PivotConst("str", inner.label, to, explicit_dtype=True)
         return None
     return None
 
 
+def _sync_spark_pivot_columns(
+    pivot: exp.Pivot, *, truncate_int_casts: t.Optional[bool] = None
+) -> None:
+    """
+    Update ONLY `pivot.args["columns"]` metadata for unaliased constant PIVOT IN values without
+    mutating `field.expressions`, so Spark exports retain the exact original Spark SQL while
+    SQLGlot qualification resolves Spark's typed output column names.
+    """
+    if len(pivot.fields) != 1 or not isinstance(pivot.fields[0], exp.In):
+        return
+    field = pivot.fields[0]
+    if not field.expressions:
+        return
+    prefixes: t.List[str] = []
+    any_updated = False
+    for val in field.expressions:
+        if isinstance(val, exp.PivotAlias) or _is_canonical_simple_pivot_val(val):
+            prefixes.append(val.alias_or_name)
+            continue
+        const = eval_pivot_constant(val, truncate_int_casts=truncate_int_casts)
+        if const is not None and const.label != val.alias_or_name:
+            prefixes.append(const.label)
+            any_updated = True
+        else:
+            prefixes.append(val.alias_or_name)
+    if not any_updated:
+        return
+    agg_names = (
+        [
+            n.replace("count(*)", "count(1)")
+            for n in pivot_column_names(pivot.expressions, dialect="spark")
+        ]
+        if len(pivot.expressions) > 1
+        else []
+    )
+    new_cols: t.List[exp.Expr] = []
+    for prefix in prefixes:
+        if agg_names:
+            for agg_name in agg_names:
+                new_cols.append(exp.to_identifier(f"{prefix}_{agg_name}", quoted=True))
+        else:
+            new_cols.append(exp.to_identifier(prefix, quoted=True))
+    pivot.set("columns", new_cols)
+
+
 def _is_canonical_simple_pivot_val(val: exp.Expr) -> bool:
     if isinstance(val, (exp.Null, exp.Boolean, exp.Literal)):
+        return True
+    if isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal) and val.this.is_number:
         return True
     if isinstance(val, exp.Cast) and type(val) is exp.Cast:
         if isinstance(val.this, (exp.Null, exp.Literal)):
@@ -746,7 +1134,7 @@ def fold_pivot_in_constants(
 ) -> None:
     """
     Fold deterministic literal constant expressions in PIVOT IN lists into canonical typed values
-    so DuckDB 1.2, DuckDB 2.0, and SQLGlot qualification produce exact Spark values and names.
+    for DuckDB SQL generation (never called on the shared input AST, so Spark exports stay intact).
     """
     for pivot in expression.find_all(exp.Pivot):
         if pivot.unpivot:
@@ -784,7 +1172,10 @@ def fold_pivot_in_constants(
 
             folded = const.to_duckdb_expr()
             if explicit_alias is not None:
-                if folded != inner:
+                if folded != inner and not _is_canonical_simple_pivot_val(inner):
+                    new_exprs.append(exp.PivotAlias(this=folded, alias=explicit_alias.copy()))
+                    changed = True
+                elif isinstance(inner, exp.Cast) and folded != inner:
                     new_exprs.append(exp.PivotAlias(this=folded, alias=explicit_alias.copy()))
                     changed = True
                 else:
@@ -842,6 +1233,17 @@ _LEGACY_DUCKDB_NULL_IGNORING_AGGS = (
     exp.Avg,
     exp.AnyValue,
     exp.Count,
+    exp.StddevPop,
+    exp.StddevSamp,
+    exp.Stddev,
+    exp.VariancePop,
+    exp.Variance,
+    exp.Median,
+    exp.BitwiseAndAgg,
+    exp.BitwiseOrAgg,
+    exp.BitwiseXorAgg,
+    exp.LogicalAnd,
+    exp.LogicalOr,
 )
 
 
@@ -851,8 +1253,10 @@ def lower_pivot_filters_for_legacy_duckdb(
     """
     DuckDB versions prior to 2.0.1 (including 1.2.0 and 2.0.0) silently ignore `FILTER (WHERE ...)`
     clauses on aggregates inside native PIVOT. Lower `FILTER` to a conditional input
-    `CASE WHEN <pred> THEN <arg> END` for supported null-ignoring aggregates so older DuckDB
-    executes the filter faithfully.
+    `CASE WHEN <pred> THEN <arg> END` for supported null-ignoring aggregates, and lower
+    `FIRST(x) FILTER (WHERE p)` via `ANY_VALUE(CASE WHEN p THEN {'v': x} END)."v"` so NULL values
+    on matching rows are still respected, while `FIRST(x) IGNORE NULLS FILTER (WHERE p)` lowers to
+    `ANY_VALUE(CASE WHEN p THEN x END)`.
     """
     for pivot in expression.find_all(exp.Pivot):
         if pivot.unpivot:
@@ -862,12 +1266,39 @@ def lower_pivot_filters_for_legacy_duckdb(
         for flt in list(pivot.find_all(exp.Filter)):
             if flt.find_ancestor(exp.Pivot, exp.Query) is not pivot:
                 continue
-            agg = flt.this
-            if not isinstance(agg, _LEGACY_DUCKDB_NULL_IGNORING_AGGS) or agg.expressions:
-                continue
             where = flt.expression
             pred = where.this if isinstance(where, exp.Where) else where
             if pred is None:
+                continue
+            agg = flt.this
+            if (
+                isinstance(agg, exp.IgnoreNulls)
+                and isinstance(agg.this, exp.First)
+                and not agg.this.expressions
+                and agg.this.this is not None
+                and not isinstance(agg.this.this, exp.Star)
+            ):
+                flt.replace(exp.AnyValue(this=exp.case().when(pred.copy(), agg.this.this.copy())))
+                continue
+            if (
+                isinstance(agg, exp.First)
+                and not agg.expressions
+                and agg.this is not None
+                and not isinstance(agg.this, exp.Star)
+            ):
+                wrapped_val = exp.Struct(
+                    expressions=[
+                        exp.PropertyEQ(this=exp.to_identifier("v"), expression=agg.this.copy())
+                    ]
+                )
+                flt.replace(
+                    exp.Dot(
+                        this=exp.AnyValue(this=exp.case().when(pred.copy(), wrapped_val)),
+                        expression=exp.to_identifier("v", quoted=True),
+                    )
+                )
+                continue
+            if not isinstance(agg, _LEGACY_DUCKDB_NULL_IGNORING_AGGS) or agg.expressions:
                 continue
             arg = agg.this
             if isinstance(arg, exp.Distinct):

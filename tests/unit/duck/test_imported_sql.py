@@ -2379,3 +2379,301 @@ def test_pivot_filtered_aggregate_preserves_rows_across_duckdb_versions(duckdb_o
     assert "CASE WHEN" in sql_200.upper(), sql_200
     sql_201 = df_mix.sql(dialect="duckdb,version=2.0.1", optimize=False)
     assert "FILTER(" in sql_201.upper(), sql_201
+
+    # Additional legacy DuckDB (< 2.0.1) FILTER aggregates: FIRST, STDDEV_POP, MEDIAN
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_flt_aggs AS SELECT * FROM "
+        "(VALUES (8.0::DOUBLE, 10, 9), (2.0::DOUBLE, 1, 9), (4.0::DOUBLE, 2, 9)) AS v(x, z, y)"
+    )
+    df_first = session.sql(
+        "SELECT * FROM t_flt_aggs PIVOT (FIRST(x) FILTER (WHERE z < 5) FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    assert [tuple(r) for r in df_first.collect()] == [(2.0,)]
+    assert conn.execute(df_first.sql(dialect="duckdb", optimize=False)).fetchall() == [(2.0,)]
+
+    # FIRST respects a NULL value on the first row that actually passes the filter
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_flt_first_null AS SELECT * FROM "
+        "(VALUES (8.0::DOUBLE, 10, 9), (NULL::DOUBLE, 1, 9), (4.0::DOUBLE, 2, 9)) AS v(x, z, y)"
+    )
+    df_fn = session.sql(
+        "SELECT * FROM t_flt_first_null PIVOT (FIRST(x) FILTER (WHERE z < 5) FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    assert [tuple(r) for r in df_fn.collect()] == [(None,)]
+
+    df_std = session.sql(
+        "SELECT * FROM t_flt_aggs PIVOT (STDDEV_POP(x) FILTER (WHERE z < 5) FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    assert [tuple(r) for r in df_std.collect()] == [(1.0,)]
+    assert conn.execute(df_std.sql(dialect="duckdb", optimize=False)).fetchall() == [(1.0,)]
+
+    df_med = session.sql(
+        "SELECT * FROM t_flt_aggs PIVOT (MEDIAN(x) FILTER (WHERE z < 5) FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    assert [tuple(r) for r in df_med.collect()] == [(3.0,)]
+    assert conn.execute(df_med.sql(dialect="duckdb", optimize=False)).fetchall() == [(3.0,)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    "rows_sql, bucket_sql, expected_row, spark_must_contain",
+    [
+        # A: exact signed % and DIV above 2^53
+        ("(3, 1), (7, -1)", "9007199254740995 % 2", [(3,)], "9007199254740995 % 2"),
+        ("(3, -1), (7, 1)", "(-9007199254740995) % 2", [(3,)], "9007199254740995"),
+        (
+            "(3, 4503599627370497), (7, 4503599627370498)",
+            "9007199254740995 DIV 2",
+            [(3,)],
+            "DIV 2",
+        ),
+        (
+            "(3, -4503599627370497), (7, -4503599627370498)",
+            "(-9007199254740995) DIV 2",
+            [(3,)],
+            "DIV 2",
+        ),
+        ("(3, 2147483648), (7, NULL::BIGINT)", "2147483647L + 1", [(3,)], "2147483647"),
+        # B: exact 38-digit DECIMAL, negative fractional decimal, and Spark decimal division scale
+        (
+            "(3, 12345678901234567890123456789::DECIMAL(38, 0)), (7, NULL::DECIMAL(38, 0))",
+            "TRY_CAST('12345678901234567890123456789' AS DECIMAL(38, 0))",
+            [(3,)],
+            "TRY_CAST('12345678901234567890123456789' AS DECIMAL(38, 0))",
+        ),
+        (
+            "(3, 12345678901234567890123456789::DECIMAL(38, 0)), (7, NULL::DECIMAL(38, 0))",
+            "TRY_CAST('123456789012345678901234567890123456789' AS DECIMAL(38, 0))",
+            [(7,)],
+            "TRY_CAST('123456789012345678901234567890123456789' AS DECIMAL(38, 0))",
+        ),
+        (
+            "(3, 12345678901234567890.123456789012345678::DECIMAL(38, 18)), (7, NULL::DECIMAL(38, 18))",
+            "TRY_CAST('12345678901234567890.123456789012345678' AS DECIMAL(38, 18))",
+            [(3,)],
+            "DECIMAL(38, 18)",
+        ),
+        (
+            "(3, (-9007199254740993.123456789012345678)::DECIMAL(38, 18)), "
+            "(7, (-9007199254740993.123456789012)::DECIMAL(38, 18))",
+            "-9007199254740993.123456789012345678",
+            [(3,)],
+            "-9007199254740993.123456789012345678",
+        ),
+        (
+            "(3, 0.333333::DECIMAL(8, 6)), (7, 0.333334::DECIMAL(8, 6))",
+            "1.0 / 3.0",
+            [(3,)],
+            "1.0 / 3.0",
+        ),
+        # C: IEEE-754 FLOAT32 rounding at each FLOAT cast vs DOUBLE
+        (
+            "(3, 16777216), (7, 16777217)",
+            "CAST(CAST(16777217 AS FLOAT) AS INT)",
+            [(3,)],
+            "AS FLOAT)",
+        ),
+        (
+            "(3, 16777216), (7, 16777217)",
+            "CAST(CAST(16777217 AS DOUBLE) AS INT)",
+            [(7,)],
+            "AS DOUBLE)",
+        ),
+        (
+            "(3, 9), (7, 8)",
+            "CAST(CAST(8.9999999 AS FLOAT) AS INT)",
+            [(3,)],
+            "AS FLOAT)",
+        ),
+        # D: Spark DATE parsing both directions (timestamp string vs compact 20200101)
+        (
+            "(3, DATE '2020-01-01'), (7, NULL::DATE)",
+            "TRY_CAST('2020-01-01 12:34:56' AS DATE)",
+            [(3,)],
+            "2020-01-01 12:34:56",
+        ),
+        (
+            "(3, DATE '2020-01-01'), (7, NULL::DATE)",
+            "TRY_CAST('20200101' AS DATE)",
+            [(7,)],
+            "20200101",
+        ),
+        (
+            "(3, DATE '2020-01-01'), (7, NULL::DATE)",
+            "TRY_CAST('2020-02-30' AS DATE)",
+            [(7,)],
+            "2020-02-30",
+        ),
+    ],
+)
+def test_pivot_spark_constants_preserve_spark_exports_and_exact_duckdb_values(
+    duckdb_output_session,
+    qualify,
+    registered,
+    rows_sql,
+    bucket_sql,
+    expected_row,
+    spark_must_contain,
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(f"CREATE OR REPLACE TABLE t_r8 AS SELECT * FROM (VALUES {rows_sql}) AS v(x, y)")
+    if registered:
+        session.catalog.add_table("t_r8", session.catalog.get_columns("t_r8"))
+
+    query = f"SELECT * FROM t_r8 PIVOT (MAX(x) FOR y IN ({bucket_sql} AS b))"
+    df = session.sql(query, qualify=qualify)
+
+    # Spark export MUST keep the original Spark expression untouched (no input-tree folding)
+    spark_raw = df.sql(dialect="spark", optimize=False)
+    assert spark_must_contain in spark_raw, spark_raw
+    if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+        spark_opt = df.sql(dialect="spark", optimize=True)
+        assert spark_must_contain in spark_opt, spark_opt
+
+    # DuckDB execution matches Spark exactly
+    assert [tuple(r) for r in df.collect()] == expected_row
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        assert conn.execute(sql).fetchall() == expected_row
+
+
+def test_pivot_overflow_divzero_and_nan_never_fold_to_wrong_values(duckdb_output_session):
+    session = duckdb_output_session
+    conn = session._conn
+
+    # INT32 overflow, INT64 overflow, TINYINT overflow, and DIV by zero must NOT fold to a value
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_ovf AS SELECT * FROM "
+        "(VALUES (3, 2147483648::BIGINT), (7, NULL::BIGINT)) AS v(x, y)"
+    )
+    for bad_bucket, spark_token, duck_token, must_raise in (
+        ("2147483647 + 1", "2147483647 + 1", "2147483647 + 1", True),
+        ("-2147483648 - 1", "2147483648 - 1", "2147483648 - 1", False),
+        ("CAST(-2147483648 AS INT) - 1", "2147483648", "- 1", True),
+        ("9223372036854775807 + 1", "9223372036854775807 + 1", "9223372036854775807 + 1", True),
+        ("CAST(127 AS TINYINT) + CAST(1 AS TINYINT)", "127", "TINYINT", True),
+        ("1 DIV 0", "DIV 0", "1 // 0", True),
+        ("ABS(-2147483648)", "ABS(-2147483648)", "ABS(-2147483648)", False),
+        ("ABS(CAST(-2147483648 AS INT))", "ABS(", "ABS(", True),
+    ):
+        df = session.sql(
+            f"SELECT * FROM t_ovf PIVOT (MAX(x) FOR y IN ({bad_bucket} AS b))",
+            qualify=False,
+        )
+        spark_raw = df.sql(dialect="spark", optimize=False)
+        assert spark_token in spark_raw, spark_raw
+        duck_raw = df.sql(dialect="duckdb", optimize=False)
+        assert duck_token in duck_raw, duck_raw
+        if must_raise:
+            with pytest.raises(Exception):
+                df.collect()
+
+    # TRY_CAST('NaN' AS DOUBLE) must NEVER fold to NULL and select the NULL row 7
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_nan AS SELECT * FROM "
+        "(VALUES (3, 'NaN'::DOUBLE), (7, NULL::DOUBLE)) AS v(x, y)"
+    )
+    df_nan = session.sql(
+        "SELECT * FROM t_nan PIVOT (MAX(x) FOR y IN (TRY_CAST('NaN' AS DOUBLE) AS b))",
+        qualify=False,
+    )
+    spark_nan = df_nan.sql(dialect="spark", optimize=False)
+    assert "TRY_CAST('NaN' AS DOUBLE)" in spark_nan, spark_nan
+    duck_nan = df_nan.sql(dialect="duckdb", optimize=False)
+    assert "CAST(NULL" not in duck_nan.upper(), duck_nan
+    import duckdb
+
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0):
+        assert [tuple(r) for r in df_nan.collect()] == [(3,)]
+
+    # 1.0 / 3.0 on DuckDB DECIMAL(17, 16) must never match wrong 0.3333333333333333 row 7
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_div16 AS SELECT * FROM "
+        "(VALUES (3, 0.333333), (7, 0.3333333333333333)) AS v(x, y)"
+    )
+    df_d16 = session.sql(
+        "SELECT * FROM t_div16 PIVOT (MAX(x) FOR y IN (1.0 / 3.0 AS b))",
+        qualify=False,
+    )
+    assert "1.0 / 3.0" in df_d16.sql(dialect="spark", optimize=False)
+    assert [tuple(r) for r in df_d16.collect()] != [(7,)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    "rows_sql, bucket_sql, expected_cols, expected_rows, explicit_col, expected_val",
+    [
+        ("(3, 9), (7, 1)", "ABS(-9)", ["9_n", "9_m"], [(1, 3)], "`9_m`", 3),
+        ("(3, 9), (7, 1)", "ABS(1 - 10)", ["9_n", "9_m"], [(1, 3)], "`9_m`", 3),
+        (
+            "(3, 9::BIGINT), (7, 1::BIGINT)",
+            "ABS(CAST(-9 AS BIGINT))",
+            ["9_n", "9_m"],
+            [(1, 3)],
+            "`9_m`",
+            3,
+        ),
+        (
+            "(3, 9.5::DECIMAL(3, 1)), (7, 1.5::DECIMAL(3, 1))",
+            "ABS(-9.5)",
+            ["9.5_n", "9.5_m"],
+            [(1, 3)],
+            "`9.5_m`",
+            3,
+        ),
+    ],
+)
+def test_pivot_unaliased_deterministic_abs_bucket_mixed_and_spark_export(
+    duckdb_output_session,
+    qualify,
+    registered,
+    rows_sql,
+    bucket_sql,
+    expected_cols,
+    expected_rows,
+    explicit_col,
+    expected_val,
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(f"CREATE OR REPLACE TABLE t_abs AS SELECT * FROM (VALUES {rows_sql}) AS v(x, y)")
+    if registered:
+        session.catalog.add_table("t_abs", session.catalog.get_columns("t_abs"))
+
+    q_star = f"SELECT * FROM t_abs PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({bucket_sql}))"
+    df = session.sql(q_star, qualify=qualify)
+    assert "ABS(" in df.sql(dialect="spark", optimize=False).upper()
+    got = df.collect()
+    assert [tuple(r) for r in got] == expected_rows
+    assert list(got[0].__fields__) == expected_cols
+
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_rows
+        assert [c[0] for c in res.description] == expected_cols
+
+    q_proj = (
+        f"SELECT {explicit_col} AS picked FROM t_abs "
+        f"PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({bucket_sql}))"
+    )
+    df_p = session.sql(q_proj, qualify=qualify)
+    assert "ABS(" in df_p.sql(dialect="spark", optimize=False).upper()
+    assert [tuple(r) for r in df_p.collect()] == [(expected_val,)]
