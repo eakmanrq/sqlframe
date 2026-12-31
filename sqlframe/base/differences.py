@@ -548,7 +548,14 @@ def _compare_types(
         if (is_unknown or is_double) and (not value or not (value.is_number or is_whole_expr)):
             return "a cast of a double to a decimal can round the last digit differently"
     elif target.is_type(*exp.DataType.TEMPORAL_TYPES):
-        if is_text or (is_unknown and not isinstance(value, RETURNS_TIME)):
+        if is_text or (
+            is_unknown
+            and not isinstance(value, RETURNS_TIME)
+            and not (
+                isinstance(value, (exp.DateAdd, exp.DateSub, exp.TsOrDsAdd))
+                and _is_date_value(value.this)
+            )
+        ):
             return IS_OTHER_DATE
     elif target.is_type(TYPE.BOOLEAN) and not is_duckdb and (is_unknown or is_text):
         return "a text such as `on` is a boolean there, but not in Spark"
