@@ -268,7 +268,11 @@ class Column:
                     this=exp.Literal.string(int(value.total_seconds())), unit=exp.Var(this="SECOND")
                 )
             )
-        return cls(exp.convert(value))
+        converted = exp.convert(value)
+        if isinstance(value, float):
+            for number in converted.find_all(exp.Literal):
+                number.meta["is_double"] = True  # Databases read `0.1` as a decimal
+        return cls(converted)
 
     @classmethod
     def invoke_anonymous_function(

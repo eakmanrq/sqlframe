@@ -208,6 +208,12 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         "initial value",
     ),
     "initcap": (lambda F: F.initcap(F.lit("a  b")), "A  B", ("duckdb",), "`initcap`"),
+    "initcap with underscore": (
+        lambda F: only(F, "postgres").initcap(F.lit("a_b")),
+        "A_b",
+        ("postgres",),
+        "`initcap`",
+    ),
     "aggregate with finish": (
         lambda F: F.aggregate("a", F.lit(0), lambda x, y: x + y, lambda x: x * 2),
         120,
@@ -879,6 +885,12 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         BOTH,
         "`rint`",
     ),
+    "signum of NaN": (
+        lambda F: F.signum(F.lit(float("nan"))) == 0,
+        False,
+        BOTH,
+        "`signum`",
+    ),
 }
 # DuckDB and Postgres return the same as Spark for these.
 SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
@@ -985,7 +997,8 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "round of a half": (lambda F: F.round(F.col("d") - 0.2), 3.0),
     "round of a half as int": (lambda F: F.round(F.col("d") - 0.2).cast("int"), 3),
     "round of a decimal in SQL": (lambda F: F.expr("round(k - 0.2)").cast("int"), 6),
-    "signum as int": (lambda F: F.signum("d").cast("int"), 1),
+    # `id` is an int so it cannot hold NaN; `signum(d)` on a double is in `DIFFERENT` (`signum of NaN`).
+    "signum as int": (lambda F: F.signum("id").cast("int"), 1),
     "round of a decimal": (lambda F: F.round("k", 1).cast("double"), 5.7),
     "round of a double to 0 decimals": (lambda F: F.round("d", 0).cast("double"), 3.0),
     "constant as date": (JANUARY_5, datetime.date(2024, 1, 5)),
@@ -1759,16 +1772,16 @@ def test_verified_and_unverified_functions_for_affected_write_conditions(session
         (F.log(2.0, "d"), "log"),
         (F.log2("d"), "log"),
         (F.log10("d"), "log"),
-        (F.dayofweek("dt"), "extract(isodow)" if is_pg else "day_of_week"),
+        (F.dayofweek("dt"), "dayofweek"),
         (F.months_between("dt", "dt"), "age" if is_pg else "months_between"),
         (F.expr("rint(d)"), "rint"),
-        (F.typeof("id"), "pg_typeof" if is_pg else "typeof"),
+        (F.typeof("id"), "typeof"),
         (F.expr("hash(id)"), "hash"),
         (F.md5("s"), "md5"),
         (F.expr("my_custom_fn(id)"), "my_custom_fn"),
         (F.abs(F.ln("d")), "ln"),
         (F.expr("ln(d) + 1 > 0"), "ln"),
-        (F.expr("EXTRACT(DOW FROM dt) > 1"), ("day_of_week", "extract(dow)")),
+        (F.expr("EXTRACT(DOW FROM dt) > 1"), ("dayofweek", "extract(dow)")),
         (F.expr("EXTRACT(QUARTER FROM dt) > 1"), ("quarter", "extract(quarter)")),
         # Audited functions that silently differ from Spark on edge inputs:
         (F.signum("d"), "sign"),
@@ -1776,7 +1789,7 @@ def test_verified_and_unverified_functions_for_affected_write_conditions(session
         (F.format_string("%s!", "s"), ("format_string", "format")),
         (F.endswith("s", F.lit("%")), ("endswith", "ends_with")),
         (F.locate("a", "s", 0), ("str_position", "strpos", "locate")),
-        (F.date_format("dt", "SSS"), ("time_to_str", "strftime", "to_char")),
+        (F.date_format("dt", "SSS"), ("date_format", "time_to_str", "strftime", "to_char")),
         (F.to_date("s", "dd-MM-yyyy"), ("ts_or_ds_to_date", "str_to_date", "to_date")),
         (F.to_timestamp("s", "yyyy-MM-dd"), ("str_to_time", "to_timestamp")),
         (F.unix_timestamp("s"), ("str_to_unix", "time_to_unix", "unix_timestamp", "extract")),
@@ -1786,7 +1799,7 @@ def test_verified_and_unverified_functions_for_affected_write_conditions(session
         (F.get_json_object("js", "$.a"), ("json_extract", "get_json_object")),
         (
             F.expr("EXTRACT(SECOND FROM CAST('2024-01-05 14:05:09.5' AS TIMESTAMP))"),
-            "extract(second)",
+            ("second", "extract(second)"),
         ),
         (F.expr("EXTRACT(EPOCH FROM CAST('2024-01-05 14:05:09' AS TIMESTAMP))"), "extract(epoch)"),
         # Non-ASCII / ordering / risky-preimage case folding must be refused:
@@ -1847,3 +1860,169 @@ def test_verified_and_unverified_functions_for_affected_write_conditions(session
         verified.append(F.slice("a", 1, 2)[0])
     for col in verified:
         assert unverified_reasons(col) == [], (col, unverified_reasons(col))
+
+
+def test_review_18a356d_rules_in_get_difference_and_allowlist(session):
+    if isinstance(session, PySparkSession):
+        pytest.skip("Checks SQLFrame difference and allowlist rules directly")
+    F = Functions(session)
+    is_pg = isinstance(session, PostgresSession)
+    is_duck = isinstance(session, DuckDBSession)
+    df = session.createDataFrame(
+        [
+            (
+                1,
+                2.5,
+                0.1,
+                "ab",
+                "new",
+                datetime.date(2024, 1, 7),
+                datetime.datetime(2024, 1, 7, 10, 0, 59),
+                '{"a":"hello"}',
+            )
+        ],
+        "id int, d double, f float, s string, c5 char(5), dt date, ts timestamp, js string",
+    )
+    df = df.withColumn("dec", F.lit("0.1").cast("decimal(10, 2)"))
+
+    def annotate_expr(col):
+        query = qualify(df.select(col).expression.copy(), validate_qualify_columns=False)
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(query)
+        return query.expressions[0].unalias()
+
+    def value_diffs(col):
+        expr = annotate_expr(col)
+        return [d for node in expr.walk() if (d := get_difference(node, session))]
+
+    def cond_reasons(col):
+        expr = annotate_expr(col)
+        return [
+            r
+            for node in expr.walk()
+            if (
+                r := get_difference(node, session, expr)
+                or get_unverified_function_difference(node, session)
+            )
+        ]
+
+    # 1. Confirmed Spark-differing functions must be caught by `get_difference` (for stored values).
+    confirmed_both = [
+        F.months_between("dt", "dt"),
+        F.factorial("id"),
+        F.typeof("id"),
+        F.soundex("s"),
+        F.chr("id"),
+        F.get_json_object("js", "$.a"),
+        F.locate("a", "s", 0),
+        F.overlay("s", F.lit("XY"), F.lit(2), F.lit(-1)),
+        F.upper("s"),
+        F.lower("s"),
+        F.col("s").rlike("a$"),
+        F.regexp_replace("s", ".", "x"),
+        F.date_format("ts", "SSS"),
+        F.date_format("ts", "h a"),
+        F.to_date("s", "dd-MM-yyyy"),
+        F.to_timestamp("s", "yyyy-MM-dd"),
+        F.unix_timestamp("s", "dd-MM-yyyy"),
+        F.format_string("%s!", "s"),
+        F.signum("d"),
+        F.expr("floor(d, 1)"),
+        F.expr("ceil(d, 1)"),
+    ]
+    if is_duck:
+        confirmed_both.extend(
+            [
+                F.ln("d"),
+                F.log("d"),
+                F.log2("d"),
+                F.log10("d"),
+                F.log1p("d"),
+                F.dayname("dt"),
+                F.monthname("dt"),
+                F.bit_count("id"),
+                F.hash("id"),
+                F.to_json(F.struct("id")),
+                F.trim("s"),
+                F.ltrim("s"),
+                F.rtrim("s"),
+                F.split_part("s", F.lit("."), F.lit(0)),
+                F.expr("datediff(month, dt, dt)"),
+                F.expr("datediff(quarter, dt, dt)"),
+                F.expr("datediff(year, dt, dt)"),
+                ~F.col("s").like("a\\_b"),
+                F.col("s").like("a\\%b"),
+                F.col("s").ilike("a\\_b"),
+                F.col("s").like(F.col("s")),
+                F.expr("f = 0.1"),
+                F.expr("f IN (0.1, 0.2)"),
+                F.col("f") == F.col("dec"),
+            ]
+        )
+    if is_pg:
+        confirmed_both.extend(
+            [
+                F.dayofweek("dt"),
+                F.second("ts") + 0,
+                (F.minute("ts") * 60 + F.second("ts")).cast("int"),
+                F.initcap("s"),
+                F.endswith("s", F.lit("_b")),
+                F.format_number("d", 0),
+                F.base64("s"),
+                F.unbase64("s"),
+                F.round("d", 1),
+                F.expr("datediff(week, dt, dt)"),
+                F.expr("datediff(quarter, dt, dt)"),
+                F.expr("f IN (0.1, 0.2)"),
+                F.col("f") == F.col("dec"),
+                F.col("s").ilike("é"),
+                F.col("s").ilike("k"),
+                F.col("s").ilike(F.col("s")),
+                F.length("c5"),
+                F.concat("c5", F.lit("!")),
+                F.right("c5", F.lit(2)),
+            ]
+        )
+    for col in confirmed_both:
+        assert value_diffs(col), f"Expected get_difference refusal for {col.expression.sql()}"
+
+    # 2. Safe controls that MUST stay allowed: Python dates, verified datediff units, safe LIKE/ILIKE,
+    # Python float literals tagged `is_double`, SQL `date_add(dt, 3)`.
+    safe_conds = [
+        F.col("dt") == F.lit(datetime.date(2024, 1, 7)),
+        F.col("dt") >= F.lit(datetime.date(2024, 1, 7)),
+        F.col("dt").isin(datetime.date(2024, 1, 7)),
+        F.expr("date_add(dt, 3) > dt"),
+        F.expr("datediff(day, dt, dt) = 0"),
+        F.col("s").like("a%"),
+        F.col("s").ilike("ab"),
+        F.col("f") == F.lit(0.1),
+        F.col("f").isin(0.1, 0.2),
+        F.col("id") * F.lit(0.1) == F.lit(0.3),
+    ]
+    if is_duck:
+        safe_conds.append(F.expr("datediff(week, dt, dt) = 0"))
+    if is_pg:
+        safe_conds.append(F.expr("datediff(month, dt, dt) = 0"))
+        safe_conds.append(F.expr("datediff(year, dt, dt) = 0"))
+        assert value_diffs(F.floor(F.second("ts")).cast("int")) == []
+    for col in safe_conds:
+        assert cond_reasons(col) == [], (col.expression.sql(), cond_reasons(col))
+
+    # 3. Public actionable function names in `get_unverified_function_difference` (no internal SQLGlot names).
+    for col, public_name, banned_internal in [
+        (F.locate("a", "s", 0), "locate", "str_position"),
+        (F.date_format("dt", "SSS"), "date_format", "time_to_str"),
+        (F.to_date("s", "dd-MM-yyyy"), "to_date", "ts_or_ds_to_date"),
+        (F.to_timestamp("s", "yyyy-MM-dd"), "to_timestamp", "str_to_time"),
+        (F.date_trunc("week", "dt"), "date_trunc", "timestamp_trunc"),
+        (F.get_json_object("js", "$.a"), "get_json_object", "json_extract"),
+        (F.typeof("id"), "typeof", "pg_typeof"),
+        (F.expr("date_add(s, 1) > dt"), "date_add", "ts_or_ds_add"),
+    ]:
+        expr = annotate_expr(col)
+        reasons = [
+            r for node in expr.walk() if (r := get_unverified_function_difference(node, session))
+        ]
+        assert reasons, (public_name, expr.sql())
+        assert any(f"`{public_name}`" in r for r in reasons), (public_name, reasons)
+        assert all(banned_internal not in r for r in reasons), (banned_internal, reasons)
