@@ -10,7 +10,11 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify as qualify_func
 
 from sqlframe.base.session import _BaseSession
-from sqlframe.base.transforms import pivot_aggregates_query, use_spark_nulls_in_pivots
+from sqlframe.base.transforms import (
+    lower_pivot_filters_for_legacy_duckdb,
+    pivot_aggregates_query,
+    use_spark_nulls_in_pivots,
+)
 from sqlframe.base.util import soundex
 from sqlframe.duckdb.catalog import DuckDBCatalog
 from sqlframe.duckdb.dataframe import DuckDBDataFrame
@@ -170,15 +174,18 @@ class DuckDBSession(
         return types
 
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
+        import duckdb
+
         dialect, duckdb_v2 = self._duckdb_dialect()
         target = kwargs.setdefault("dialect", dialect)
-        if (
-            isinstance(sql, exp.Expr)
-            and isinstance(Dialect.get_or_raise(target), DuckDB)
-            and sql.find(exp.Pivot)
-        ):
+        target_dialect = Dialect.get_or_raise(target)
+        if isinstance(sql, exp.Expr) and isinstance(target_dialect, DuckDB) and sql.find(exp.Pivot):
             sql = sql.copy()
             use_spark_nulls_in_pivots(sql, self._get_pivot_aggregate_types)
+            duckdb_ver = tuple(map(int, duckdb.__version__.split(".")[:2]))
+            eff_ver = target_dialect.version if target_dialect.version < (1000,) else duckdb_ver
+            if eff_ver < (1, 3):
+                lower_pivot_filters_for_legacy_duckdb(sql)
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.

@@ -1,8 +1,11 @@
 # This code is based on code from Apache Spark under the license found in the LICENSE file located in the 'sqlframe' folder.
 
 import copy
+import datetime
+import math
 import re
 import typing as t
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import sqlglot
 from sqlglot import Dialect
@@ -296,6 +299,7 @@ _NULL_WITH_AGGREGATION = (
     exp.Alias,
     exp.Cast,
     exp.Div,
+    exp.Filter,
     exp.Mul,
     exp.Neg,
     exp.Paren,
@@ -324,7 +328,7 @@ _SPARK_PIVOT_FIRST_TYPES = (
 )
 
 
-def mark_spark_pivots(expression: exp.Expr) -> None:
+def mark_spark_pivots(expression: exp.Expr, *, truncate_int_casts: t.Optional[bool] = None) -> None:
     """
     Mark Spark PIVOTs so DuckDB execution matches Spark's missing-group counts without
     mutating expressions emitted back to Spark SQL.
@@ -347,6 +351,7 @@ def mark_spark_pivots(expression: exp.Expr) -> None:
         for column in pivot.args.get("columns") or []:
             # Spark's name for COUNT(*)
             column.set("this", column.name.replace("_count(*)", "_count(1)"))
+    fold_pivot_in_constants(expression, truncate_int_casts=truncate_int_casts)
 
 
 def pivot_aggregates_query(pivot: exp.Pivot) -> t.Optional[exp.Select]:
@@ -422,39 +427,508 @@ _SIMPLE_DUCKDB_AGG_COLUMN_TYPES = (
 )
 
 
+_PIVOT_INT_BOUNDS: t.Dict[exp.DataType.Type, t.Tuple[int, int]] = {
+    exp.DataType.Type.TINYINT: (-(2**7), 2**7 - 1),
+    exp.DataType.Type.SMALLINT: (-(2**15), 2**15 - 1),
+    exp.DataType.Type.INT: (-(2**31), 2**31 - 1),
+    exp.DataType.Type.BIGINT: (-(2**63), 2**63 - 1),
+    exp.DataType.Type.UTINYINT: (0, 2**8 - 1),
+    exp.DataType.Type.USMALLINT: (0, 2**16 - 1),
+    exp.DataType.Type.UINT: (0, 2**32 - 1),
+    exp.DataType.Type.UBIGINT: (0, 2**64 - 1),
+}
+_PIVOT_THROUGH_DOUBLE = {
+    exp.DataType.Type.TINYINT,
+    exp.DataType.Type.SMALLINT,
+    exp.DataType.Type.INT,
+}
+_PIVOT_STR_TYPES = {
+    exp.DataType.Type.TEXT,
+    exp.DataType.Type.VARCHAR,
+    exp.DataType.Type.CHAR,
+    exp.DataType.Type.NVARCHAR,
+}
+_PIVOT_INT_STR_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+class _PivotConst:
+    __slots__ = ("kind", "value", "dtype")
+
+    def __init__(
+        self,
+        kind: str,
+        value: t.Any,
+        dtype: t.Optional[exp.DataType] = None,
+    ) -> None:
+        self.kind = kind
+        self.value = value
+        self.dtype = dtype
+
+    @property
+    def label(self) -> str:
+        if self.kind == "null":
+            return "null"
+        if self.kind == "bool":
+            return "true" if self.value else "false"
+        if self.kind == "int":
+            return str(self.value)
+        if self.kind == "decimal":
+            return format(self.value, "f")
+        if self.kind == "float":
+            return str(self.value)
+        if self.kind == "date":
+            return self.value.isoformat()
+        return str(self.value)
+
+    def to_duckdb_expr(self) -> exp.Expr:
+        if self.kind == "null":
+            base: exp.Expr = exp.null()
+        elif self.kind == "bool":
+            base = exp.Boolean(this=bool(self.value))
+            return base
+        elif self.kind == "int":
+            iv = int(self.value)
+            base = exp.Literal.number(iv) if iv >= 0 else exp.Neg(this=exp.Literal.number(-iv))
+        elif self.kind == "decimal":
+            text = format(self.value, "f")
+            base = (
+                exp.Neg(this=exp.Literal.number(text[1:]))
+                if text.startswith("-")
+                else exp.Literal.number(text)
+            )
+        elif self.kind == "float":
+            fv = float(self.value)
+            text = str(abs(fv))
+            base = exp.Neg(this=exp.Literal.number(text)) if fv < 0 else exp.Literal.number(text)
+        elif self.kind == "date":
+            return exp.cast(
+                exp.Literal.string(self.value.isoformat()),
+                self.dtype.copy() if self.dtype is not None else exp.DataType.build("DATE"),
+            )
+        else:
+            base = exp.Literal.string(str(self.value))
+
+        if self.dtype is not None:
+            return exp.cast(base, self.dtype.copy())
+        return base
+
+
+def eval_pivot_constant(
+    node: exp.Expr, *, truncate_int_casts: t.Optional[bool] = None
+) -> t.Optional[_PivotConst]:
+    """
+    Pure-Python deterministic evaluator for literal constant PIVOT IN expressions.
+
+    Never binds or executes user SQL and returns None for columns, subqueries, lambdas, or any
+    opaque/volatile function.
+    """
+    if isinstance(node, exp.Paren):
+        return eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
+    if isinstance(node, exp.Null):
+        return _PivotConst("null", None, None)
+    if isinstance(node, exp.Boolean):
+        return _PivotConst("bool", bool(node.this), None)
+    if isinstance(node, exp.Literal):
+        if node.is_string:
+            return _PivotConst("str", node.this, None)
+        if node.is_number:
+            raw = node.this
+            if raw.isdigit():
+                return _PivotConst("int", int(raw), None)
+            if "e" in raw.lower():
+                try:
+                    fv = float(raw)
+                except ValueError:
+                    return None
+                return _PivotConst("float", fv, None) if math.isfinite(fv) else None
+            try:
+                return _PivotConst("decimal", Decimal(raw), None)
+            except InvalidOperation:
+                return None
+        return None
+    if isinstance(node, exp.Neg):
+        inner = eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
+        if inner is None:
+            return None
+        if inner.kind == "null":
+            return _PivotConst("null", None, inner.dtype)
+        if inner.kind in ("int", "decimal", "float"):
+            return _PivotConst(inner.kind, -inner.value, None)
+        return None
+    if isinstance(node, (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.IntDiv, exp.Mod)):
+        left = eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
+        right = eval_pivot_constant(node.expression, truncate_int_casts=truncate_int_casts)
+        if left is None or right is None:
+            return None
+        if left.kind == "null" or right.kind == "null":
+            return _PivotConst("null", None, None)
+        if left.kind not in ("int", "decimal", "float") or right.kind not in (
+            "int",
+            "decimal",
+            "float",
+        ):
+            return None
+        if isinstance(node, exp.Div):
+            try:
+                rv = float(right.value)
+                if rv == 0.0:
+                    return None
+                res_f = float(left.value) / rv
+            except (ZeroDivisionError, OverflowError, ValueError):
+                return None
+            return _PivotConst("float", res_f, None) if math.isfinite(res_f) else None
+        if isinstance(node, exp.IntDiv):
+            if left.kind != "int" or right.kind != "int" or right.value == 0:
+                return None
+            return _PivotConst("int", int(math.trunc(left.value / right.value)), None)
+        if isinstance(node, exp.Mod):
+            if left.kind != "int" or right.kind != "int" or right.value == 0:
+                return None
+            q = int(math.trunc(left.value / right.value))
+            return _PivotConst("int", left.value - q * right.value, None)
+        if "float" in (left.kind, right.kind):
+            lv, rv = float(left.value), float(right.value)
+            res_f = (
+                lv + rv
+                if isinstance(node, exp.Add)
+                else (lv - rv if isinstance(node, exp.Sub) else lv * rv)
+            )
+            return _PivotConst("float", res_f, None) if math.isfinite(res_f) else None
+        if "decimal" in (left.kind, right.kind):
+            ld = left.value if left.kind == "decimal" else Decimal(left.value)
+            rd = right.value if right.kind == "decimal" else Decimal(right.value)
+            res_d = (
+                ld + rd
+                if isinstance(node, exp.Add)
+                else (ld - rd if isinstance(node, exp.Sub) else ld * rd)
+            )
+            return _PivotConst("decimal", res_d, None)
+        li, ri = int(left.value), int(right.value)
+        res_i = (
+            li + ri
+            if isinstance(node, exp.Add)
+            else (li - ri if isinstance(node, exp.Sub) else li * ri)
+        )
+        return _PivotConst("int", res_i, None)
+    if isinstance(node, exp.Cast):
+        is_try = type(node) is exp.TryCast
+        to = node.to
+        inner = eval_pivot_constant(node.this, truncate_int_casts=truncate_int_casts)
+        if inner is None:
+            return None
+        if inner.kind == "null":
+            return _PivotConst("null", None, to)
+        target = to.this
+        if target in _PIVOT_INT_BOUNDS:
+            lo, hi = _PIVOT_INT_BOUNDS[target]
+            if inner.kind == "int":
+                iv = int(inner.value)
+            elif inner.kind == "bool":
+                iv = 1 if inner.value else 0
+            elif inner.kind == "str":
+                s = inner.value.strip()
+                if not _PIVOT_INT_STR_RE.match(s):
+                    return _PivotConst("null", None, to) if is_try else None
+                iv = int(s)
+            elif inner.kind in ("decimal", "float"):
+                eff_trunc = node.args.get("truncates")
+                if eff_trunc is None:
+                    eff_trunc = truncate_int_casts
+                else:
+                    eff_trunc = bool(eff_trunc)
+                if inner.kind == "decimal":
+                    dec = inner.value
+                    is_exact_int = dec == int(dec)
+                    if eff_trunc is None and not is_exact_int:
+                        return None
+                    if eff_trunc is False:
+                        iv = int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                    elif target in _PIVOT_THROUGH_DOUBLE:
+                        fv = float(dec)
+                        if not math.isfinite(fv):
+                            return _PivotConst("null", None, to) if is_try else None
+                        iv = int(math.trunc(fv))
+                    else:
+                        iv = int(dec)
+                else:
+                    fv = float(inner.value)
+                    if not math.isfinite(fv):
+                        return _PivotConst("null", None, to) if is_try else None
+                    is_exact_int = fv == math.trunc(fv)
+                    if eff_trunc is None and not is_exact_int:
+                        return None
+                    if eff_trunc is False:
+                        iv = int(Decimal(str(fv)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                    else:
+                        iv = int(math.trunc(fv))
+            else:
+                return None
+            if iv < lo or iv > hi:
+                return _PivotConst("null", None, to) if is_try else None
+            return _PivotConst("int", iv, to)
+        if target == exp.DataType.Type.DECIMAL:
+            params = [p.name for p in to.expressions]
+            try:
+                precision = int(params[0]) if len(params) >= 1 else 10
+                scale = int(params[1]) if len(params) >= 2 else 0
+            except ValueError:
+                return None
+            if precision <= 0 or scale < 0 or scale > precision:
+                return None
+            try:
+                if inner.kind == "int":
+                    dec = Decimal(inner.value)
+                elif inner.kind == "decimal":
+                    dec = inner.value
+                elif inner.kind == "float":
+                    dec = Decimal(str(inner.value))
+                elif inner.kind == "str":
+                    dec = Decimal(inner.value.strip())
+                else:
+                    return None
+                quant = Decimal(1) if scale == 0 else Decimal(10) ** (-scale)
+                dec = dec.quantize(quant, rounding=ROUND_HALF_UP)
+                if dec == 0:
+                    dec = Decimal(0).quantize(quant)
+            except InvalidOperation:
+                return _PivotConst("null", None, to) if is_try else None
+            if len(dec.as_tuple().digits) > precision:
+                return _PivotConst("null", None, to) if is_try else None
+            return _PivotConst("decimal", dec, to)
+        if target in (exp.DataType.Type.FLOAT, exp.DataType.Type.DOUBLE):
+            try:
+                if inner.kind in ("int", "decimal", "float"):
+                    fv = float(inner.value)
+                elif inner.kind == "str":
+                    fv = float(inner.value.strip())
+                else:
+                    return None
+            except ValueError:
+                return _PivotConst("null", None, to) if is_try else None
+            if not math.isfinite(fv):
+                return _PivotConst("null", None, to) if is_try else None
+            return _PivotConst("float", fv, to)
+        if target == exp.DataType.Type.BOOLEAN:
+            if inner.kind == "bool":
+                bv = bool(inner.value)
+            elif inner.kind in ("int", "decimal", "float"):
+                bv = inner.value != 0
+            elif inner.kind == "str":
+                low = inner.value.strip().lower()
+                if low in ("true", "t", "1", "y", "yes"):
+                    bv = True
+                elif low in ("false", "f", "0", "n", "no"):
+                    bv = False
+                else:
+                    return _PivotConst("null", None, to) if is_try else None
+            else:
+                return None
+            return _PivotConst("bool", bv, to)
+        if target == exp.DataType.Type.DATE:
+            if inner.kind == "date":
+                return _PivotConst("date", inner.value, to)
+            if inner.kind == "str":
+                try:
+                    dv = datetime.date.fromisoformat(inner.value.strip())
+                except ValueError:
+                    return _PivotConst("null", None, to) if is_try else None
+                return _PivotConst("date", dv, to)
+            return None
+        if target in _PIVOT_STR_TYPES:
+            return _PivotConst("str", inner.label, to)
+        return None
+    return None
+
+
+def _is_canonical_simple_pivot_val(val: exp.Expr) -> bool:
+    if isinstance(val, (exp.Null, exp.Boolean, exp.Literal)):
+        return True
+    if isinstance(val, exp.Cast) and type(val) is exp.Cast:
+        if isinstance(val.this, (exp.Null, exp.Literal)):
+            if val.to.this == exp.DataType.Type.DATE and val.this.is_string:
+                return True
+    return False
+
+
+def fold_pivot_in_constants(
+    expression: exp.Expr,
+    *,
+    truncate_int_casts: t.Optional[bool] = None,
+    only_truncating_int_casts: bool = False,
+) -> None:
+    """
+    Fold deterministic literal constant expressions in PIVOT IN lists into canonical typed values
+    so DuckDB 1.2, DuckDB 2.0, and SQLGlot qualification produce exact Spark values and names.
+    """
+    for pivot in expression.find_all(exp.Pivot):
+        if pivot.unpivot:
+            continue
+        if not only_truncating_int_casts and not pivot.args.get("spark_pivot"):
+            continue
+        if len(pivot.fields) != 1 or not isinstance(pivot.fields[0], exp.In):
+            continue
+        field = pivot.fields[0]
+        new_exprs: t.List[exp.Expr] = []
+        changed = False
+        for val in field.expressions:
+            if isinstance(val, exp.PivotAlias):
+                inner = val.this
+                explicit_alias = val.args.get("alias")
+            else:
+                inner = val
+                explicit_alias = None
+
+            if only_truncating_int_casts:
+                has_trunc_int = any(
+                    type(c) in (exp.Cast, exp.TryCast)
+                    and c.args.get("truncates", bool(truncate_int_casts))
+                    and c.to.this in _PIVOT_INT_BOUNDS
+                    for c in inner.find_all(exp.Cast)
+                )
+                if not has_trunc_int:
+                    new_exprs.append(val)
+                    continue
+
+            const = eval_pivot_constant(inner, truncate_int_casts=truncate_int_casts)
+            if const is None:
+                new_exprs.append(val)
+                continue
+
+            folded = const.to_duckdb_expr()
+            if explicit_alias is not None:
+                if folded != inner:
+                    new_exprs.append(exp.PivotAlias(this=folded, alias=explicit_alias.copy()))
+                    changed = True
+                else:
+                    new_exprs.append(val)
+            else:
+                needs_alias = (
+                    const.label.startswith("-")
+                    or (const.kind == "bool" and not isinstance(inner, exp.Boolean))
+                    or (
+                        const.kind == "null"
+                        and not isinstance(inner, exp.Null)
+                        and not (isinstance(inner, exp.Cast) and isinstance(inner.this, exp.Null))
+                    )
+                )
+                if needs_alias:
+                    new_exprs.append(
+                        exp.PivotAlias(
+                            this=folded, alias=exp.to_identifier(const.label, quoted=True)
+                        )
+                    )
+                    changed = True
+                elif folded != inner and not _is_canonical_simple_pivot_val(inner):
+                    new_exprs.append(folded)
+                    changed = True
+                elif isinstance(inner, exp.Cast) and folded != inner:
+                    new_exprs.append(folded)
+                    changed = True
+                else:
+                    new_exprs.append(val)
+        if changed:
+            field.set("expressions", new_exprs)
+            agg_names = (
+                [
+                    n.replace("count(*)", "count(1)")
+                    for n in pivot_column_names(pivot.expressions, dialect="spark")
+                ]
+                if len(pivot.expressions) > 1
+                else []
+            )
+            new_cols: t.List[exp.Expr] = []
+            for v in new_exprs:
+                prefix = v.alias_or_name
+                if agg_names:
+                    for agg_name in agg_names:
+                        new_cols.append(exp.to_identifier(f"{prefix}_{agg_name}", quoted=True))
+                else:
+                    new_cols.append(exp.to_identifier(prefix, quoted=True))
+            pivot.set("columns", new_cols)
+
+
+_LEGACY_DUCKDB_NULL_IGNORING_AGGS = (
+    exp.Max,
+    exp.Min,
+    exp.Sum,
+    exp.Avg,
+    exp.AnyValue,
+    exp.Count,
+)
+
+
+def lower_pivot_filters_for_legacy_duckdb(
+    expression: exp.Expr, *, only_spark_pivots: bool = True
+) -> None:
+    """
+    DuckDB 1.2 silently ignores `FILTER (WHERE ...)` clauses on aggregates inside native PIVOT.
+    Lower `FILTER` to a conditional input `CASE WHEN <pred> THEN <arg> END` for supported
+    null-ignoring aggregates so DuckDB 1.2 executes the filter faithfully.
+    """
+    for pivot in expression.find_all(exp.Pivot):
+        if pivot.unpivot:
+            continue
+        if only_spark_pivots and not pivot.args.get("spark_pivot"):
+            continue
+        for flt in list(pivot.find_all(exp.Filter)):
+            if flt.find_ancestor(exp.Pivot, exp.Query) is not pivot:
+                continue
+            agg = flt.this
+            if not isinstance(agg, _LEGACY_DUCKDB_NULL_IGNORING_AGGS) or agg.expressions:
+                continue
+            where = flt.expression
+            pred = where.this if isinstance(where, exp.Where) else where
+            if pred is None:
+                continue
+            arg = agg.this
+            if isinstance(arg, exp.Distinct):
+                if len(arg.expressions) != 1:
+                    continue
+                inner_expr = arg.expressions[0]
+                if isinstance(inner_expr, exp.Star):
+                    continue
+                new_arg: exp.Expr = exp.Distinct(
+                    expressions=[exp.case().when(pred.copy(), inner_expr.copy())]
+                )
+            elif isinstance(agg, exp.Count) and isinstance(arg, exp.Star):
+                new_arg = exp.case().when(pred.copy(), exp.Literal.number(1))
+            elif arg is None or isinstance(arg, exp.Star):
+                continue
+            else:
+                new_arg = exp.case().when(pred.copy(), arg.copy())
+            new_agg = agg.copy()
+            new_agg.set("this", new_arg)
+            flt.replace(new_agg)
+
+
+def _is_count_aggregate(agg: t.Optional[exp.Expr]) -> bool:
+    if isinstance(agg, (exp.Count, exp.CountIf)):
+        return True
+    return isinstance(agg, exp.Filter) and isinstance(agg.this, (exp.Count, exp.CountIf))
+
+
 def _aggregate_is_null_preserving(
     pivot: exp.Pivot, aggregation: exp.Expr
 ) -> t.Tuple[t.Optional[exp.Expr], bool]:
     aggregate = aggregation.find(exp.AggFunc, exp.Anonymous)
+    if (
+        aggregate is not None
+        and isinstance(aggregate.parent, exp.Filter)
+        and aggregate.parent.this is aggregate
+    ):
+        aggregate = aggregate.parent
     parent = aggregate and aggregate.parent
     while isinstance(parent, _NULL_WITH_AGGREGATION):
         parent = parent.parent
-    is_null = parent is pivot and not isinstance(aggregate, exp.ApproxDistinct)
-    if isinstance(aggregate, exp.Anonymous) and aggregate.find(exp.AggFunc):
+    base_agg = aggregate.this if isinstance(aggregate, exp.Filter) else aggregate
+    is_null = parent is pivot and not isinstance(base_agg, exp.ApproxDistinct)
+    if isinstance(base_agg, exp.Anonymous) and base_agg.find(exp.AggFunc):
         is_null = False
     return aggregate, is_null
 
 
-def _pivot_label_name(val: exp.Expr) -> t.Optional[str]:
-    if isinstance(val, exp.PivotAlias):
-        return val.alias or None
-    if isinstance(val, exp.Paren):
-        return _pivot_label_name(val.this)
-    if isinstance(val, exp.Null):
-        return "null"
-    if isinstance(val, exp.Boolean):
-        return "true" if val.this else "false"
-    if isinstance(val, exp.Literal):
-        return val.name
-    if isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal):
-        return f"-{val.this.name}"
-    if isinstance(val, exp.Cast):
-        return _pivot_label_name(val.this)
-    return None
-
-
 def _pivot_value_entries(
-    pivot: exp.Pivot,
+    pivot: exp.Pivot, *, truncate_int_casts: t.Optional[bool] = False
 ) -> t.Optional[t.Tuple[exp.Expr, t.List[t.Tuple[exp.Expr, str]]]]:
     if len(pivot.fields) != 1:
         return None
@@ -463,10 +937,18 @@ def _pivot_value_entries(
         return None
     entries: t.List[t.Tuple[exp.Expr, str]] = []
     for val in field.expressions:
-        label = _pivot_label_name(val)
-        if label is None:
-            return None
-        val_expr = val.this if isinstance(val, exp.PivotAlias) else val
+        if isinstance(val, exp.PivotAlias):
+            label = val.alias
+            if not label:
+                return None
+            const = eval_pivot_constant(val.this, truncate_int_casts=truncate_int_casts)
+            val_expr = const.to_duckdb_expr() if const is not None else val.this
+        else:
+            const = eval_pivot_constant(val, truncate_int_casts=truncate_int_casts)
+            if const is None:
+                return None
+            label = const.label
+            val_expr = const.to_duckdb_expr()
         entries.append((val_expr, label))
     return field.this, entries
 
@@ -534,6 +1016,7 @@ def _strip_parent_qualifier(node: exp.Expr, parent_name: str) -> exp.Expr:
 
 def _pivot_excluded_columns(pivot: exp.Pivot, parent: exp.Expr) -> t.List[exp.Column]:
     parent_name = parent.alias_or_name.lower()
+    parent_db = parent.db.lower() if isinstance(parent, exp.Table) and parent.db else ""
     seen: t.Set[str] = set()
     excluded: t.List[exp.Column] = []
     roots: t.List[exp.Expr] = [
@@ -549,9 +1032,14 @@ def _pivot_excluded_columns(pivot: exp.Pivot, parent: exp.Expr) -> t.List[exp.Co
             elif col.table and not col.db and not col.catalog:
                 ident = col.this if col.table.lower() == parent_name else col.args.get("table")
             elif col.db:
-                ident = (
-                    col.args.get("table") if col.db.lower() == parent_name else col.args.get("db")
-                )
+                if parent_db and col.db.lower() == parent_db and col.table.lower() == parent_name:
+                    ident = col.this
+                else:
+                    ident = (
+                        col.args.get("table")
+                        if col.db.lower() == parent_name
+                        else col.args.get("db")
+                    )
             else:
                 continue
             if not isinstance(ident, exp.Identifier):
@@ -574,11 +1062,12 @@ def wrap_pivot_preserving_native(
     """
     Wrap a DuckDB PIVOT while preserving native PIVOT execution semantics (key-type coercion,
     null-safe matching, dynamic `pivot_filter_threshold` switching, and single-pass wide pivots)
-    and preventing grouping columns from ever colliding with generated pivot output names.
+    and preventing grouping columns from colliding with referenced inputs or generated outputs.
 
     Grouping columns are bijectively prefixed via `COLUMNS(* EXCLUDE (<used_cols>)) AS "<P>\\0"`
-    before the native PIVOT (where `<P>` is chosen so no pivot output starts with `<P>`), post-pivot
-    expressions project the final public names excluding internal pivot columns, and an outer
+    before the native PIVOT (where `<P>` is chosen so no referenced input column, internal pivot
+    column, or public pivot output starts with `<P>` case-insensitively), post-pivot expressions
+    project the final public names excluding internal pivot columns, and an outer
     `SELECT COLUMNS('^(?s:<P>(.*)|(.+))$') AS "\\1\\2"` unwraps every grouping column while leaving
     all public pivot outputs intact — working identically for 0, 1, or many grouping columns and
     for empty tables without any sentinel column.
@@ -601,13 +1090,15 @@ def wrap_pivot_preserving_native(
     if not post_specs:
         return False
 
-    output_names_lower = [
+    used_cols = _pivot_excluded_columns(pivot, parent)
+    reserved_names_lower = [
         *(f"{v}_{a}".lower() for v in bucket_aliases for a in agg_aliases),
         *(pub_name.lower() for _, pub_name in post_specs),
+        *(c.name.lower() for c in used_cols),
     ]
     group_prefix = "__g_"
     suffix_idx = 0
-    while any(name.startswith(group_prefix) for name in output_names_lower):
+    while any(name.startswith(group_prefix) for name in reserved_names_lower):
         group_prefix = f"__g{suffix_idx}_"
         suffix_idx += 1
 
@@ -625,7 +1116,6 @@ def wrap_pivot_preserving_native(
         outer_alias = exp.TableAlias(this=exp.to_identifier("_pivot_wrapper", quoted=True))
 
     parent_name = parent.alias_or_name.lower()
-    used_cols = _pivot_excluded_columns(pivot, parent)
     inner_parent = parent.copy()
     inner_parent.set("pivots", before_pivots or None)
 
@@ -674,6 +1164,8 @@ def wrap_pivot_preserving_native(
         ],
         group=inner_group,
     )
+    if pivot.args.get("spark_pivot"):
+        inner_pivot.set("spark_pivot", True)
     pivoted_subquery = exp.Subquery(this=inner_select, pivots=[inner_pivot])
 
     internal_cols = [
@@ -936,7 +1428,7 @@ def use_spark_nulls_in_pivots(
         if pivot.unpivot or not pivot.args.get("spark_pivot"):
             continue
         agg_info = [_aggregate_is_null_preserving(pivot, agg) for agg in pivot.expressions]
-        has_count = any(isinstance(agg, (exp.Count, exp.CountIf)) for agg, _ in agg_info)
+        has_count = any(_is_count_aggregate(agg) for agg, _ in agg_info)
         has_non_null = any(not is_null for _, is_null in agg_info)
         if not has_count and not has_non_null:
             continue
@@ -970,7 +1462,8 @@ def use_spark_nulls_in_pivots(
             rewritable_counts: t.List[t.Tuple[exp.Expr, exp.Expr, exp.Expr, t.Optional[str]]] = []
             all_counts_rewritable = True
             for aggregation, (aggregate, is_null) in zip(list(pivot.expressions), agg_info):
-                if isinstance(aggregate, (exp.Count, exp.CountIf)):
+                if _is_count_aggregate(aggregate):
+                    assert aggregate is not None
                     count = _count_or_null(aggregate) if is_null else None
                     name = None
                     if len(pivot.expressions) > 1 and not aggregation.alias:
@@ -988,6 +1481,12 @@ def use_spark_nulls_in_pivots(
             ):
                 pivot.set("has_other_values", True)
                 if rewrite:
+                    if _pivot_value_entries(pivot) is None:
+                        raise UnsupportedOperationError(
+                            "Cannot determine Spark PIVOT output column names for non-constant or "
+                            "unsupported PIVOT IN values. Alias each PIVOT IN value or use "
+                            "deterministic literal constants."
+                        )
                     raise UnsupportedOperationError(
                         "Cannot determine Spark PIVOT missing-group COUNT semantics for unresolved "
                         "sibling aggregate types. Alias the sibling aggregate expression, or "
@@ -1000,7 +1499,8 @@ def use_spark_nulls_in_pivots(
             continue
 
         for aggregation, (aggregate, is_null) in zip(list(pivot.expressions), agg_info):
-            if isinstance(aggregate, (exp.Count, exp.CountIf)):
+            if _is_count_aggregate(aggregate):
+                assert aggregate is not None
                 count = _count_or_null(aggregate) if is_null else None
                 name = None
                 if len(pivot.expressions) > 1 and not aggregation.alias:
@@ -1015,6 +1515,27 @@ def use_spark_nulls_in_pivots(
 
 def _count_or_null(count: exp.Expr) -> t.Optional[exp.Expr]:
     """The same as a COUNT or COUNT_IF, except that it is NULL if there are no rows."""
+    if isinstance(count, exp.Filter):
+        where = count.expression
+        pred = where.this if isinstance(where, exp.Where) else where
+        inner = count.this
+        if pred is None or inner.expressions:
+            return None
+        if isinstance(inner, exp.CountIf):
+            cond: exp.Expr = exp.and_(pred.copy(), inner.this.copy())
+        elif isinstance(inner, exp.Count):
+            val = inner.this
+            if isinstance(val, exp.Distinct) or (val.is_star and not isinstance(val, exp.Star)):
+                return None
+            if isinstance(val, (exp.Literal, exp.Star)):
+                cond = pred.copy()
+            else:
+                cond = exp.and_(pred.copy(), val.copy().is_(exp.null()).not_())
+        else:
+            return None
+        return exp.cast(
+            exp.Sum(this=exp.case().when(cond, "1").else_("0")), exp.DataType.Type.BIGINT
+        )
     value = count.this
     if count.expressions or (value.is_star and not isinstance(value, exp.Star)):
         return None
