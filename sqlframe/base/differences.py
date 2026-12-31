@@ -88,8 +88,12 @@ CASE_INSENSITIVE = re.compile(r"\(\?[a-zA-Z]*i")
 OTHER_FLAGS = re.compile(r"\(\?[a-zA-Z]*[mxUd]")
 # Postgres takes all hexadecimal digits after `\x`, Java only two (ignore escaped `\\x`).
 LONG_HEX = re.compile(r"(?<!\\)(?:\\\\)*\\x[0-9a-fA-F]{3}")
-# Plain decimal literals that every engine parses identically as float/double/decimal
+# Plain decimal literals that every engine parses identically as decimal
 PLAIN_DECIMAL = re.compile(r"[+-]?\d+(?:\.\d+)?$")
+# Plain float/double literals (including scientific notation, inf/infinity, and NaN) parsed identically
+PLAIN_FLOAT = re.compile(
+    r"(?:[+-]?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|inf(?:inity)?)|nan)$", re.IGNORECASE
+)
 # A part of a pattern: an escape, a class such as `[a-z]`, or a character
 PATTERN_PART = re.compile(r"\\.|\[(?:\\.|[^\\\]])*\]|.", re.DOTALL)
 # Parts that only Java knows: a class in a class, `&&` in one, and `\v` for all line breaks
@@ -533,7 +537,7 @@ def _compare_types(
         if target.is_type(TYPE.TINYINT) and not is_duckdb and not source.is_type(TYPE.TINYINT):
             return "a cast to `tinyint` returns numbers that are too large for it"
     elif target.is_type(*exp.DataType.FLOAT_TYPES):
-        if is_text and not _is_plain_decimal(value):
+        if is_text and not _is_plain_float(value):
             return "a text such as `1_000` or `0x10` is a number there, but not in Spark"
     elif target.is_type(TYPE.DECIMAL) and not target.expressions:
         if not source.is_type(TYPE.INT, TYPE.SMALLINT, TYPE.TINYINT):
@@ -895,6 +899,10 @@ def _is_plain_text(value: t.Optional[exp.Expr]) -> bool:
 
 def _is_plain_decimal(value: t.Optional[exp.Expr]) -> bool:
     return bool(value) and value.is_string and bool(PLAIN_DECIMAL.match(value.name))
+
+
+def _is_plain_float(value: t.Optional[exp.Expr]) -> bool:
+    return bool(value) and value.is_string and bool(PLAIN_FLOAT.match(value.name.strip()))
 
 
 def _is_ascii(value: t.Optional[exp.Expr]) -> bool:
@@ -1473,7 +1481,10 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.RegexpSplit,
         exp.RegexpExtractAll,
         getattr(exp, "ElementAt", None),
-        # Verified scalar math functions (`exp.Round` float/scale differences checked above)
+        # Verified scalar math functions (`exp.Round` float/scale differences checked above;
+        # `exp.Floor`/`exp.Ceil` rewrite NaN -> 0 in `statements.py` and intentionally allow native
+        # DuckDB/Postgres results on ±Infinity and out-of-BIGINT-range values, while scaled forms
+        # remain refused).
         exp.Abs,
         exp.Floor,
         exp.Ceil,
@@ -1591,20 +1602,23 @@ def _is_verified_case_fold(node: exp.Expr, is_duckdb: bool) -> bool:
     )
 
 
-def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) -> t.Optional[str]:
+def get_unverified_function_difference(
+    node: exp.Expr, session: _BaseSession, is_condition: bool = True
+) -> t.Optional[str]:
     """
-    Positive allowlist check for functions in affected row-selection conditions of UPDATE, DELETE
-    and MERGE. Returns a refusal reason if `node` is a function whose relevant behavior has not
-    been verified against PySpark 4.3.0 on the target engine for its inputs.
+    Positive allowlist check for functions in affected row-selection conditions and stored values
+    of UPDATE, DELETE and MERGE. Returns a refusal reason if `node` is a function whose relevant
+    behavior has not been verified against PySpark 4.3.0 on the target engine for its inputs.
     """
     is_duckdb = session._is_duckdb
     if not is_duckdb and not session._is_postgres:
         return None
+    context = "for affected write conditions" if is_condition else "for affected stored values"
     if UNVERIFIED_FUNCTION in node.meta:
         engine_name = "DuckDB" if is_duckdb else "Postgres"
         return (
             f"SQLFrame has not verified that `{node.meta[UNVERIFIED_FUNCTION]}` matches Spark "
-            f"on {engine_name} for affected write conditions"
+            f"on {engine_name} {context}"
         )
     if not isinstance(node, exp.Func):
         return None
@@ -1639,8 +1653,19 @@ def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) ->
     if (
         isinstance(node, exp.Extract)
         and node.this is not None
-        and node.this.name.upper() in _VERIFIED_DATE_EXTRACT_PARTS
-        and _is_date_value(node.expression)
+        and (
+            (
+                node.this.name.upper() in _VERIFIED_DATE_EXTRACT_PARTS
+                and _is_date_value(node.expression)
+            )
+            or (
+                not is_duckdb
+                and node.this.name.upper() == "SECOND"
+                and isinstance(node.parent, exp.Floor)
+                and node.expression is not None
+                and node.expression.is_type(TYPE.TIMESTAMP, TYPE.TIMESTAMPNTZ)
+            )
+        )
     ):
         return None
     if isinstance(node, (exp.DateAdd, exp.DateSub)) and _is_date_value(node.this):
@@ -1683,7 +1708,4 @@ def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) ->
         raw_name = node.sql_name().lower()
         func_name = _PUBLIC_FUNC_NAMES.get(raw_name, raw_name)
     engine_name = "DuckDB" if is_duckdb else "Postgres"
-    return (
-        f"SQLFrame has not verified that `{func_name}` matches Spark on {engine_name} "
-        "for affected write conditions"
-    )
+    return f"SQLFrame has not verified that `{func_name}` matches Spark on {engine_name} {context}"
