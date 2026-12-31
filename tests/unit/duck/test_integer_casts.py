@@ -264,3 +264,33 @@ def test_pivot_integer_cast_keeps_filter_within_group_and_folds_bucket_cast(sess
     )
     assert "TRUNC(" not in sql_bin.upper(), sql_bin
     assert "CAST(9 AS INT)" in sql_bin.upper(), sql_bin
+
+    # Nested FLOAT32 rounds 8.9999999 -> 9.0 before INT truncation; DOUBLE truncates to 8
+    sql_f32 = session._to_sql(
+        parse_one(
+            "SELECT * FROM physical_t PIVOT (MAX(x) FOR y IN (CAST(CAST(8.9999999 AS FLOAT) AS INT) AS b))",
+            read="spark",
+        ),
+        quote_identifiers=False,
+    )
+    assert "CAST(9 AS INT)" in sql_f32.upper(), sql_f32
+
+    sql_f64 = session._to_sql(
+        parse_one(
+            "SELECT * FROM physical_t PIVOT (MAX(x) FOR y IN (CAST(CAST(8.9999999 AS DOUBLE) AS INT) AS b))",
+            read="spark",
+        ),
+        quote_identifiers=False,
+    )
+    assert "CAST(8 AS INT)" in sql_f64.upper(), sql_f64
+
+    # Deterministic ABS(-9) unaliased bucket lifts cleanly with single aggregate evaluation
+    sql_abs = session._to_sql(
+        parse_one(
+            "SELECT * FROM physical_t PIVOT (CAST(MAX(x) AS INT) FOR y IN (ABS(-9)))",
+            read="spark",
+        ),
+        quote_identifiers=False,
+    )
+    assert sql_abs.upper().count("MAX(") == 1, sql_abs
+    assert 'AS "9"' in sql_abs or "AS 9" in sql_abs, sql_abs

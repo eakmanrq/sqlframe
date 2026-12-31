@@ -1800,3 +1800,160 @@ def test_pivot_integer_cast_adversarial_derived_prefix(duckdb_session: DuckDBSes
     got3 = df3.collect()
     assert [tuple(r) for r in got3] == [(57, 3)]
     assert list(got3[0].__fields__) == ["k", "b"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize(
+    "rows_sql, inner_val, inner_type, expected_row",
+    [
+        # E: FLOAT32 rounds 8.9999999 -> 9.0 before INT truncation (both signs and boundaries)
+        ("(3, 9), (7, 8)", "8.9999999", "FLOAT", [(3,)]),
+        ("(3, -9), (7, -8)", "-8.9999999", "FLOAT", [(3,)]),
+        ("(3, 9), (7, 8)", "8.9999996", "FLOAT", [(3,)]),
+        ("(3, 9), (7, 8)", "8.9999995", "FLOAT", [(7,)]),
+        ("(3, -9), (7, -8)", "-8.9999996", "FLOAT", [(3,)]),
+        ("(3, -9), (7, -8)", "-8.9999995", "FLOAT", [(7,)]),
+        # DOUBLE preserves 8.9999999 -> truncates to 8 (both signs)
+        ("(3, 9), (7, 8)", "8.9999999", "DOUBLE", [(7,)]),
+        ("(3, -9), (7, -8)", "-8.9999999", "DOUBLE", [(7,)]),
+    ],
+)
+def test_pivot_in_nested_float32_vs_double_integer_cast_truncation(
+    duckdb_session: DuckDBSession,
+    qualify,
+    registered,
+    cast_kw,
+    rows_sql,
+    inner_val,
+    inner_type,
+    expected_row,
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(f"CREATE OR REPLACE TABLE t_f32 AS SELECT * FROM (VALUES {rows_sql}) AS v(x, y)")
+    if registered:
+        duckdb_session.catalog.add_table("t_f32", duckdb_session.catalog.get_columns("t_f32"))
+
+    bucket = f"{cast_kw}({cast_kw}({inner_val} AS {inner_type}) AS INT)"
+    query = f"SELECT * FROM t_f32 PIVOT (MAX(x) FOR y IN ({bucket} AS b))"
+    df = duckdb_session.sql(query, qualify=qualify)
+
+    # Spark exports must preserve the original expression untouched (SQLGlot's optimizer may elide
+    # a redundant inner DOUBLE cast on a float-annotated literal, but never folds the INT cast)
+    spark_raw = df.sql(dialect="spark", optimize=False)
+    assert f"AS {inner_type})" in spark_raw, spark_raw
+    if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+        spark_opt = df.sql(dialect="spark", optimize=True)
+        if inner_type == "FLOAT":
+            assert f"AS {inner_type})" in spark_opt, spark_opt
+        else:
+            assert inner_val in spark_opt, spark_opt
+
+    assert [tuple(r) for r in df.collect()] == expected_row
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+        sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        assert conn.execute(sql).fetchall() == expected_row
+
+    # Native DuckDB control for DOUBLE 8.9999999 rounds to 9 (picking 3, not 7)
+    if inner_type == "DOUBLE" and inner_val == "8.9999999" and not qualify and not registered:
+        import duckdb
+
+        if tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0):
+            df_nat = duckdb_session.sql(query, dialect="duckdb", qualify=False)
+            assert [tuple(r) for r in df_nat.collect()] == [(3,)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize(
+    "rows_sql, bucket_sql, expected_col",
+    [
+        ("(3.9::DOUBLE, 9), (7.9::DOUBLE, 1)", "ABS(-9)", "9"),
+        ("(3.9::DOUBLE, 9), (7.9::DOUBLE, 1)", "ABS(1 - 10)", "9"),
+        ("(3.9::DOUBLE, 9::BIGINT), (7.9::DOUBLE, 1::BIGINT)", "ABS(CAST(-9 AS BIGINT))", "9"),
+    ],
+)
+def test_pivot_integer_cast_unaliased_abs_bucket_and_filter_aggregates(
+    duckdb_session: DuckDBSession, qualify, registered, cast_kw, rows_sql, bucket_sql, expected_col
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    conn = duckdb_session._conn
+    conn.execute(f"CREATE OR REPLACE TABLE t_cabs AS SELECT * FROM (VALUES {rows_sql}) AS v(x, y)")
+    if registered:
+        duckdb_session.catalog.add_table("t_cabs", duckdb_session.catalog.get_columns("t_cabs"))
+
+    q_star = f"SELECT * FROM t_cabs PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({bucket_sql}))"
+    df = duckdb_session.sql(q_star, qualify=qualify)
+    assert "ABS(" in df.sql(dialect="spark", optimize=False).upper()
+    got = df.collect()
+    assert [tuple(r) for r in got] == [(3,)]
+    assert list(got[0].__fields__) == [expected_col]
+
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+        sqls.extend([df.sql(dialect="duckdb"), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == [(3,)]
+        assert [c[0] for c in res.description] == [expected_col]
+
+    q_proj = (
+        f"SELECT `{expected_col}` AS picked FROM t_cabs "
+        f"PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({bucket_sql}))"
+    )
+    df_p = duckdb_session.sql(q_proj, qualify=qualify)
+    assert "ABS(" in df_p.sql(dialect="spark", optimize=False).upper()
+    assert [tuple(r) for r in df_p.collect()] == [(3,)]
+
+
+def test_pivot_integer_cast_legacy_duckdb_first_stddev_median_filters(
+    duckdb_session: DuckDBSession,
+):
+    conn = duckdb_session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cflt_ext AS SELECT * FROM "
+        "(VALUES (8.9::DOUBLE, 10, 9), (2.9::DOUBLE, 1, 9), (3.9::DOUBLE, 2, 9)) AS v(x, z, y)"
+    )
+    df_f = duckdb_session.sql(
+        "SELECT * FROM t_cflt_ext PIVOT (CAST(FIRST(x) FILTER (WHERE z < 5) AS INT) FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    assert [tuple(r) for r in df_f.collect()] == [(2,)]
+    assert conn.execute(df_f.sql(dialect="duckdb", optimize=False)).fetchall() == [(2,)]
+
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cflt_fn AS SELECT * FROM "
+        "(VALUES (8.9::DOUBLE, 10, 9), (NULL::DOUBLE, 1, 9), (3.9::DOUBLE, 2, 9)) AS v(x, z, y)"
+    )
+    df_fn = duckdb_session.sql(
+        "SELECT * FROM t_cflt_fn PIVOT (CAST(FIRST(x) FILTER (WHERE z < 5) AS INT) FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    assert [tuple(r) for r in df_fn.collect()] == [(None,)]
+
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_cflt_stat AS SELECT * FROM "
+        "(VALUES (8.0::DOUBLE, 10, 9), (2.0::DOUBLE, 1, 9), (4.0::DOUBLE, 2, 9)) AS v(x, z, y)"
+    )
+    df_std = duckdb_session.sql(
+        "SELECT * FROM t_cflt_stat PIVOT (CAST(STDDEV_POP(x) FILTER (WHERE z < 5) AS INT) FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    assert [tuple(r) for r in df_std.collect()] == [(1,)]
+    assert conn.execute(df_std.sql(dialect="duckdb", optimize=False)).fetchall() == [(1,)]
+
+    df_med = duckdb_session.sql(
+        "SELECT * FROM t_cflt_stat PIVOT (CAST(MEDIAN(x) FILTER (WHERE z < 5) AS INT) FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    assert [tuple(r) for r in df_med.collect()] == [(3,)]
+    assert conn.execute(df_med.sql(dialect="duckdb", optimize=False)).fetchall() == [(3,)]
