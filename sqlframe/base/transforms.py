@@ -520,7 +520,7 @@ class ContainerTypeAnnotator(TypeAnnotator):
                 if expression.type and expression.type.is_type(exp.DataType.Type.ARRAY)
                 else None
             )
-            if elem_type is None or any(
+            if elem_type is not None and any(
                 _is_placeholder_type(dt) for dt in elem_type.find_all(exp.DataType)
             ):
                 merged = self._merge_data_types(
