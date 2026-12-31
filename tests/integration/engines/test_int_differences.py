@@ -1978,6 +1978,7 @@ def test_review_18a356d_rules_in_get_difference_and_allowlist(session):
                 F.col("s").ilike("k"),
                 F.col("s").ilike(F.col("s")),
                 F.length("c5"),
+                F.array_contains(F.array("c5"), F.col("s")),
                 F.concat("c5", F.lit("!")),
                 F.right("c5", F.lit(2)),
             ]
