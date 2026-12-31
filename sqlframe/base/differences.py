@@ -295,6 +295,13 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
             for x in _get_operands(node.this)
         ):
             return "`round` of a double in SQL rounds halves to the even number"
+    if is_duckdb and isinstance(node, exp.Round) and node.args.get("decimals"):
+        decimals = node.args["decimals"]
+        is_zero = decimals.is_int and decimals.to_py() == 0
+        if not is_zero and not _is_whole(node.this) and not _is_decimal(node.this):
+            return (
+                "`round` of a double with decimal places rounds binary floats instead of decimals"
+            )
 
     if isinstance(node, exp.TsOrDsToDate) and not node.args.get("format"):
         target = exp.DataType.build("date")
@@ -1148,3 +1155,184 @@ def mark_positions_of_lambdas(query: exp.Expr) -> None:
                 function.meta[DIFFERENCE] = (
                     "DuckDB counts the position that it passes to a lambda from 1 instead of 0"
                 )
+
+
+# Core SQL language constructs that inherit from `exp.Func` in SQLGlot (not ordinary functions, or
+# already checked by the cast/struct/array/operator rules above).
+_CORE_SQL_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = (
+    exp.And,
+    exp.Or,
+    exp.Case,
+    exp.If,
+    exp.Coalesce,
+    exp.Nullif,
+    exp.Greatest,
+    exp.Least,
+    exp.Cast,
+    exp.TryCast,
+    exp.TsOrDsToDate,
+    exp.DateStrToDate,
+    exp.TimeStrToTime,
+    exp.Array,
+    exp.Map,
+    exp.VarMap,
+    exp.Struct,
+    exp.Unnest,
+    exp.Explode,
+    exp.Count,
+    exp.Sum,
+    exp.Collate,
+)
+
+# Functions whose behavior in affected write conditions has been verified against PySpark 4.3.0
+# (subject to the specific difference checks in `get_difference`).
+_VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
+    cls
+    for cls in (
+        # List, array, map, JSON, and regex functions covered by `get_difference`
+        exp.ArraySize,
+        getattr(exp, "Cardinality", None),
+        exp.ArrayContains,
+        exp.ArrayOverlaps,
+        exp.ArrayPosition,
+        exp.ArrayRemove,
+        exp.ArrayAppend,
+        exp.ArrayPrepend,
+        exp.ArrayConcat,
+        exp.ArrayDistinct,
+        getattr(exp, "ArrayUnion", None),
+        exp.ArrayExcept,
+        exp.ArrayIntersect,
+        exp.ArraySort,
+        SORT_ARRAY,
+        exp.ArrayCompact,
+        exp.ArrayMax,
+        exp.ArrayMin,
+        exp.ArrayToString,
+        exp.ArrayAgg,
+        exp.ArrayUniqueAgg,
+        exp.ArrayFilter,
+        exp.Transform,
+        exp.Exists,
+        exp.Reduce,
+        exp.ArraySlice,
+        exp.ArraysZip,
+        exp.Flatten,
+        exp.GenerateSeries,
+        exp.MapKeys,
+        getattr(exp, "MapConcat", None),
+        exp.JSONKeys,
+        exp.JSONExtract,
+        exp.JSONExtractScalar,
+        exp.RegexpSplit,
+        exp.RegexpExtractAll,
+        getattr(exp, "ElementAt", None),
+        # Verified scalar math functions (`exp.Round` float/scale differences checked above)
+        exp.Abs,
+        exp.Floor,
+        exp.Ceil,
+        exp.Sign,
+        exp.Round,
+        exp.SafeDivide,
+        # Verified string functions
+        exp.Length,
+        exp.Upper,
+        exp.Lower,
+        exp.Trim,
+        getattr(exp, "Ascii", None),
+        exp.Concat,
+        exp.ConcatWs,
+        exp.Substring,
+        exp.Left,
+        exp.Right,
+        exp.Overlay,
+        exp.StrPosition,
+        # Verified date/time functions (`dayofweek` and `months_between` intentionally excluded)
+        exp.DateAdd,
+        exp.DateSub,
+        exp.DateDiff,
+        exp.TimestampTrunc,
+        exp.Year,
+        exp.Month,
+        exp.Day,
+        exp.DayOfMonth,
+        exp.TimeToStr,
+        exp.StrToDate,
+        exp.StrToTime,
+        exp.StrToUnix,
+        exp.TimeToUnix,
+        exp.UnixSeconds,
+        exp.CurrentDate,
+        exp.CurrentTimestamp,
+    )
+    if cls is not None
+)
+
+_VERIFIED_DUCKDB_ONLY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
+    cls
+    for cls in (
+        getattr(exp, "ArrayInsert", None),
+        getattr(exp, "JSONArrayLength", None),
+    )
+    if cls is not None
+)
+
+_VERIFIED_ANONYMOUS_SHARED = frozenset(
+    {
+        "ANY",
+        "ARRAY_INTERSECT",
+        "ARRAY_POSITION",
+        "ARRAY_UNION",
+        "ASCII",
+        "CARDINALITY",
+        "REGEXP_SPLIT_TO_ARRAY",
+        "SORT_ARRAY",
+    }
+)
+_VERIFIED_ANONYMOUS_DUCKDB = frozenset(
+    {"GENERATE_SERIES", "LIST_SLICE", "LIST_SORT", "MAP_CONCAT", "TRY_STRPTIME"}
+)
+_VERIFIED_EXTRACT_PARTS = frozenset({"YEAR", "MONTH", "DAY", "EPOCH", "HOUR", "MINUTE", "SECOND"})
+
+
+def get_unverified_function_difference(node: exp.Expr, session: _BaseSession) -> t.Optional[str]:
+    """
+    Positive allowlist check for functions in affected row-selection conditions of UPDATE, DELETE
+    and MERGE. Returns a refusal reason if `node` is a function whose relevant behavior has not
+    been verified against PySpark 4.3.0 on the target engine.
+    """
+    if not isinstance(node, exp.Func):
+        return None
+    is_duckdb = session._is_duckdb
+    if not is_duckdb and not session._is_postgres:
+        return None
+    if isinstance(node, _CORE_SQL_FUNCS) or isinstance(node, _VERIFIED_SHARED_FUNCS):
+        return None
+    if is_duckdb and isinstance(node, _VERIFIED_DUCKDB_ONLY_FUNCS):
+        return None
+    if isinstance(node, (exp.Min, exp.Max)) and not node.expressions:
+        return None
+    if (
+        isinstance(node, exp.Extract)
+        and node.this is not None
+        and node.this.name.upper() in _VERIFIED_EXTRACT_PARTS
+    ):
+        return None
+    if isinstance(node, exp.Anonymous):
+        if isinstance(node.parent, exp.Table):
+            return None
+        upper = node.name.upper()
+        if upper in _VERIFIED_ANONYMOUS_SHARED or (
+            is_duckdb and upper in _VERIFIED_ANONYMOUS_DUCKDB
+        ):
+            return None
+        func_name = node.name.lower()
+    elif isinstance(node, exp.Extract) and node.this is not None:
+        func_name = f"extract({node.this.name.lower()})"
+    else:
+        func_name = node.sql_name().lower()
+    engine_name = "DuckDB" if is_duckdb else "Postgres"
+    return (
+        f"SQLFrame has not verified that `{func_name}` matches Spark on {engine_name} "
+        "for affected write conditions"
+    )

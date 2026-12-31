@@ -22,6 +22,7 @@ from sqlglot.schema import MappingSchema
 from sqlframe.base.differences import (
     SQLGLOT_VERSION,
     get_difference,
+    get_unverified_function_difference,
     mark_positions_of_lambdas,
 )
 from sqlframe.base.transforms import ContainerTypeAnnotator
@@ -866,6 +867,18 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "decimal",
     ),
+    "round of a double with decimal places": (
+        lambda F: only(F, "duckdb").round(F.lit(1.005).cast("double"), 2),
+        1.01,
+        ("duckdb",),
+        "`round`",
+    ),
+    "rint": (
+        lambda F: F.rint(F.lit(2.5).cast("double")),
+        2.0,
+        BOTH,
+        "`rint`",
+    ),
 }
 # DuckDB and Postgres return the same as Spark for these.
 SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
@@ -973,7 +986,8 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     "round of a half as int": (lambda F: F.round(F.col("d") - 0.2).cast("int"), 3),
     "round of a decimal in SQL": (lambda F: F.expr("round(k - 0.2)").cast("int"), 6),
     "signum as int": (lambda F: F.signum("d").cast("int"), 1),
-    "round": (lambda F: F.round("d", 1).cast("double"), 2.7),
+    "round of a decimal": (lambda F: F.round("k", 1).cast("double"), 5.7),
+    "round of a double to 0 decimals": (lambda F: F.round("d", 0).cast("double"), 3.0),
     "constant as date": (JANUARY_5, datetime.date(2024, 1, 5)),
     "date_trunc": (
         lambda F: F.date_trunc("month", TIME(F)).cast("date"),
@@ -1713,3 +1727,78 @@ def test_multidimensional_unnest_and_contains_on_postgres(session):
     ):
         assert get_differences(session, df2d.select(expr)) != []
         assert get_differences(session, df1d.select(expr)) == []
+
+
+def test_verified_and_unverified_functions_for_affected_write_conditions(session):
+    if isinstance(session, PySparkSession):
+        pytest.skip("Checks SQLFrame positive function allowlist directly")
+    F = Functions(session)
+
+    def unverified_reasons(col):
+        expr = col.expression.unalias().copy()
+        return [
+            reason
+            for node in expr.walk()
+            if (reason := get_unverified_function_difference(node, session))
+        ]
+
+    # Reviewer-named, unrecognized, and nested functions must be refused with their name.
+    is_pg = isinstance(session, PostgresSession)
+    unverified = [
+        (F.ln("d"), "ln"),
+        (F.log("d"), "ln"),
+        (F.log(2.0, "d"), "log"),
+        (F.log2("d"), "log"),
+        (F.log10("d"), "log"),
+        (F.dayofweek(JANUARY_5(F)), "extract(isodow)" if is_pg else "day_of_week"),
+        (F.months_between(JANUARY_5(F), JANUARY_5(F)), "age" if is_pg else "months_between"),
+        (F.expr("rint(d)"), "rint"),
+        (F.typeof("id"), "pg_typeof" if is_pg else "typeof"),
+        (F.expr("hash(id)"), "hash"),
+        (F.md5("s"), "md5"),
+        (F.expr("my_custom_fn(id)"), "my_custom_fn"),
+        (F.abs(F.ln("d")), "ln"),
+        (F.expr("ln(d) + 1 > 0"), "ln"),
+        (F.expr("EXTRACT(DOW FROM DATE '2024-01-07') > 1"), ("day_of_week", "extract(dow)")),
+        (F.expr("EXTRACT(QUARTER FROM DATE '2024-01-07') > 1"), ("quarter", "extract(quarter)")),
+    ]
+    for col, expected_names in unverified:
+        names = (expected_names,) if isinstance(expected_names, str) else expected_names
+        reasons = unverified_reasons(col)
+        assert reasons, f"Expected unverified refusal for {names}"
+        assert any(any(nm in r for nm in names) and "not verified" in r for r in reasons), (
+            names,
+            reasons,
+        )
+
+    # Known-safe verified controls and PostgreSQL text ordering must pass the positive check.
+    verified = [
+        F.abs("d"),
+        F.floor("d"),
+        F.ceil("d"),
+        F.signum("d"),
+        F.round("d"),
+        F.round("k", 1),
+        F.length("s"),
+        F.upper("s"),
+        F.lower("s"),
+        F.trim("s"),
+        F.ascii("s"),
+        F.substring("s", 1, 2),
+        F.left("s", 1),
+        F.right("s", 1),
+        F.coalesce("n", F.lit(0)),
+        F.nullif("id", F.lit(0)),
+        F.size("a"),
+        F.date_add(JANUARY_5(F), 1),
+        F.datediff(JANUARY_5(F), JANUARY_5(F)),
+        F.year(JANUARY_5(F)),
+        F.month(JANUARY_5(F)),
+        F.dayofmonth(JANUARY_5(F)),
+        F.slice("a", 1, 2),
+        F.col("s") > "a",
+    ]
+    if isinstance(session, DuckDBSession):
+        verified.append(F.day(TIME(F)))
+    for col in verified:
+        assert unverified_reasons(col) == [], (col, unverified_reasons(col))
