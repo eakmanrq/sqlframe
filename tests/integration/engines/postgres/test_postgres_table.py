@@ -45,10 +45,11 @@ def as_json(value):
 
 
 def create_table(session, name, ids):
-    # Postgres reports `text[][]` and `text[][][]` as `text[]`.
+    # Postgres reports `int[][]` and `int[][][]` as `int[]` on CTAS.
     rows = " UNION ALL ".join(
-        f"SELECT {id} AS id, 0 AS x, ARRAY{nested(id, 1)} AS v1, ARRAY{nested(id, 2)} AS v2, "
-        f"ARRAY{nested(id, 3)} AS v3, '{as_json(nested(id, 2))}'::JSONB AS j, "
+        f"SELECT {id} AS id, 0 AS x, ARRAY{nested(id, 1)}::INT[] AS v1, "
+        f"ARRAY{nested(id, 2)}::INT[] AS v2, ARRAY{nested(id, 3)}::INT[] AS v3, "
+        f"'{as_json(nested(id, 2))}'::JSONB AS j, "
         f"ARRAY{[as_json(value) for value in nested(id, 2)]}::JSONB[] AS js, "
         f"ARRAY{nested(id, 2)}::JSONB[] AS js2, "
         f"ARRAY{[[as_json(value) for value in row] for row in nested(id, 3)]}::JSONB[] AS js3"
@@ -790,10 +791,16 @@ def test_scalar_value_is_refused_in_update_and_merge(
             [(1, -1.0), (2, 30.0), (9, -1.0)],
         ),
         (
-            lambda t: {"out_dbl": t["num_ok"][0].cast("int") + 0},
+            lambda t: {"out_dbl": F.lit("42").cast("int") + 0},
             "out_dbl",
             [(1, 42.0), (2, 42.0), (9, -1.0)],
             [(1, -1.0), (2, 42.0), (9, -1.0)],
+        ),
+        (
+            lambda t: {"out_dbl": F.ascii(t["s"][0]) + t["a"][0]},
+            "out_dbl",
+            [(1, ord("a") + 30.0), (2, ord("c") + 30.0), (9, -1.0)],
+            [(1, -1.0), (2, ord("c") + 30.0), (9, -1.0)],
         ),
         (
             lambda t: {"out_dbl": F.length(F.substring(t["s"][0], 1, 2)) + 0},
@@ -818,7 +825,8 @@ def test_scalar_value_is_refused_in_update_and_merge(
         "floor cast",
         "F.round cast",
         "int to bigint",
-        "text to int on PG",
+        "plain literal text to int",
+        "ascii plus int",
         "substring from 1",
         "div by col on PG",
         "div by nullif",
@@ -1316,7 +1324,10 @@ def test_multidimensional_array_wrong_dimension_aborts_atomically(
         postgres_session, "m2d_err", lambda t: changed_lookups(t) & condition(t)
     ):
         postgres_session._execute("SAVEPOINT before")
-        with pytest.raises(psycopg2.errors.InvalidTextRepresentation, match="SQLFrame:"):
+        with pytest.raises(
+            psycopg2.errors.InvalidTextRepresentation,
+            match="SQLFrame Postgres runtime guard.*`.*v`.*roll back",
+        ):
             statement.execute()
         postgres_session._execute("ROLLBACK TO before")
         assert stored(postgres_session, "m2d_err", "*") == before
@@ -1400,7 +1411,7 @@ def test_whitespace_patterns_match_spark(postgres_session, condition, ids):
     check(postgres_session, "ws", lambda t: changed_lookups(t) & condition(t), ids)
 
 
-@pytest.mark.parametrize("pattern", [r"[\S,]+", r"(?x)\s+"])
+@pytest.mark.parametrize("pattern", [r"[\S,]+", r"[a\S]+"])
 def test_unrewritable_whitespace_pattern_is_refused(postgres_session, monkeypatch, pattern):
     sent = record_sql(postgres_session, monkeypatch)
     postgres_session._execute("CREATE TABLE ws (id INT, x INT, a INT[], j JSONB, txt TEXT)")
@@ -1414,4 +1425,723 @@ def test_unrewritable_whitespace_pattern_is_refused(postgres_session, monkeypatc
         "ws",
         lambda t: changed_lookups(t) & (F.size(F.split(t["txt"], pattern)) == 2),
         "whitespace characters",
+    )
+
+
+def test_lookup_text_array_into_text_column(postgres_session):
+    postgres_session._execute(
+        "CREATE TABLE txt_arr AS "
+        "SELECT 1 AS id, '0' AS x, ARRAY['10', '11'] AS v1, "
+        "ARRAY[['100', '101'], ['110', '111']] AS v2, "
+        "'[\"one\"]'::JSONB AS j "
+        "UNION ALL SELECT 2, '0', ARRAY['20', '21'], "
+        "ARRAY[['200', '201'], ['210', '211']], '[\"two\"]'::JSONB"
+    )
+    t = postgres_session.table("txt_arr")
+    t.update({"x": t["v2"][0][1]}, where=(t["v1"][1] == "11") & (t["j"][0] == '"one"')).execute()
+    assert stored(postgres_session, "txt_arr", "id, x") == [(1, "101"), (2, "0")]
+
+
+def _create_pg_dest_type_table(session):
+    session._execute(
+        "CREATE TABLE pg_dt ("
+        "id INT, x INT, n INT, sm SMALLINT, bg BIGINT, out_dbl DOUBLE PRECISION, "
+        "out_dec DECIMAL(10, 2), txt TEXT, a INT[], d DOUBLE PRECISION[], "
+        "s_num TEXT[], dec_col DECIMAL(10, 2), v DOUBLE PRECISION, s TEXT[], j JSONB)"
+    )
+    session._cur.executemany(
+        "INSERT INTO pg_dt VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        [
+            (
+                1,
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                0.0,
+                "",
+                [30, 10],
+                [2.7, -2.7],
+                ["1_000", "0x10"],
+                1.50,
+                2.7,
+                ["ab"],
+                '["one"]',
+            ),
+            (
+                2,
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                0.0,
+                "",
+                [30, 20],
+                [2.7, -2.7],
+                ["0x10", "1_000"],
+                2.50,
+                2.7,
+                ["cd"],
+                '["one"]',
+            ),
+            (
+                9,
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                0.0,
+                "",
+                [7, 8],
+                [1.0, -1.0],
+                ["42", "7"],
+                3.00,
+                1.0,
+                ["xy"],
+                '["two"]',
+            ),
+        ],
+    )
+
+
+PG_RISKY_IMPLICIT_DESTINATIONS = {
+    "div 30/4 into INT": (
+        lambda t: {"n": t["a"][0] / 4},
+        lambda t: changed_lookups(t),
+        "rounds a fraction",
+    ),
+    "negative div -30/4 into INT": (
+        lambda t: {"n": (-t["a"][0]) / 4},
+        lambda t: changed_lookups(t),
+        "rounds a fraction",
+    ),
+    "double lookup 2.7 into INT": (
+        lambda t: {"n": t["d"][0]},
+        lambda t: changed_lookups(t),
+        "rounds a fraction",
+    ),
+    "negative double lookup -2.7 into INT": (
+        lambda t: {"n": t["d"][1]},
+        lambda t: changed_lookups(t),
+        "rounds a fraction",
+    ),
+    "literal 2.7 into INT with changed predicate": (
+        lambda t: {"n": F.lit(2.7)},
+        lambda t: changed_lookups(t),
+        "rounds a fraction",
+    ),
+    "div into SMALLINT": (
+        lambda t: {"sm": t["a"][0] / 4},
+        lambda t: changed_lookups(t),
+        "rounds a fraction",
+    ),
+    "div into BIGINT": (
+        lambda t: {"bg": t["a"][0] / 4},
+        lambda t: changed_lookups(t),
+        "rounds a fraction",
+    ),
+    "double into TEXT": (
+        lambda t: {"txt": t["d"][0]},
+        lambda t: changed_lookups(t),
+        "look different as text",
+    ),
+    "literal 1e10 into TEXT with changed predicate": (
+        lambda t: {"txt": F.lit(1e10)},
+        lambda t: changed_lookups(t),
+        "look different as text",
+    ),
+    "decimal scale into TEXT": (
+        lambda t: {"txt": F.coalesce(t["dec_col"], t["a"][0]) + 0},
+        lambda t: changed_lookups(t),
+        "no digits after the point",
+    ),
+    "text 1_000/0x10 into INT": (
+        lambda t: {"n": t["s_num"][0]},
+        lambda t: changed_lookups(t),
+        "1_000",
+    ),
+    "text 1_000/0x10 into DOUBLE": (
+        lambda t: {"out_dbl": t["s_num"][0]},
+        lambda t: changed_lookups(t),
+        "1_000",
+    ),
+    "text 1_000/0x10 into DECIMAL": (
+        lambda t: {"out_dec": t["s_num"][0]},
+        lambda t: changed_lookups(t),
+        "1_000",
+    ),
+    "explicit cast text to INT": (
+        lambda t: {"n": t["s_num"][0].cast("int") + 0},
+        lambda t: changed_lookups(t),
+        "1_000",
+    ),
+    "explicit cast text to DOUBLE": (
+        lambda t: {"out_dbl": t["s_num"][0].cast("double") + 0},
+        lambda t: changed_lookups(t),
+        "1_000",
+    ),
+    "explicit cast text to DECIMAL": (
+        lambda t: {"out_dec": t["s_num"][0].cast("decimal(10, 2)")},
+        lambda t: changed_lookups(t),
+        "1_000",
+    ),
+    "multiple assignments with one risky destination": (
+        lambda t: {"x": t["a"][0], "n": t["v"]},
+        lambda t: changed_lookups(t),
+        "rounds a fraction",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "values, condition, reason",
+    PG_RISKY_IMPLICIT_DESTINATIONS.values(),
+    ids=PG_RISKY_IMPLICIT_DESTINATIONS,
+)
+def test_pg_update_implicit_destination_conversion_is_refused(
+    postgres_session, monkeypatch, values, condition, reason
+):
+    sent = record_sql(postgres_session, monkeypatch)
+    _create_pg_dest_type_table(postgres_session)
+    df = postgres_session.table("pg_dt")
+    before = stored(postgres_session, "pg_dt", "*")
+    sent.clear()
+
+    with pytest.raises(ValueError, match="no rows were changed") as error:
+        df.update(values(df), where=condition(df)).execute()
+
+    assert reason in str(error.value)
+    assert "F.element_at" in str(error.value)
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(postgres_session, "pg_dt", "*") == before
+
+
+def test_pg_update_implicit_destination_with_stale_table_type_is_refused(
+    postgres_session, monkeypatch
+):
+    sent = record_sql(postgres_session, monkeypatch)
+    postgres_session._execute(
+        "CREATE TABLE pg_stale_dt (id INT, n DOUBLE PRECISION, a INT[], j JSONB)"
+    )
+    postgres_session._cur.execute(
+        "INSERT INTO pg_stale_dt VALUES (%s, %s, %s, %s)", (1, 0.0, [30], '["one"]')
+    )
+    df = postgres_session.table("pg_stale_dt")  # sees n as DOUBLE PRECISION
+    postgres_session._execute("DROP TABLE pg_stale_dt")
+    postgres_session._execute("CREATE TABLE pg_stale_dt (id INT, n INT, a INT[], j JSONB)")
+    postgres_session._cur.execute(
+        "INSERT INTO pg_stale_dt VALUES (%s, %s, %s, %s)", (1, 0, [30], '["one"]')
+    )
+    before = stored(postgres_session, "pg_stale_dt", "*")
+    sent.clear()
+
+    with pytest.raises(ValueError, match="no rows were changed.*rounds a fraction"):
+        df.update({"n": df["a"][0] / 4}, where=changed_lookups(df)).execute()
+
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(postgres_session, "pg_stale_dt", "*") == before
+
+
+def test_pg_merge_implicit_destination_conversion_is_refused(postgres_session, monkeypatch):
+    sent = record_sql(postgres_session, monkeypatch)
+    _create_pg_dest_type_table(postgres_session)
+    postgres_session._execute("CREATE TABLE pg_dt_src AS SELECT * FROM pg_dt")
+    target, source = postgres_session.table("pg_dt"), postgres_session.table("pg_dt_src")
+    before = stored(postgres_session, "pg_dt", "*")
+
+    for clauses, src_df, reason in [
+        (
+            [
+                WhenMatched(target["id"] == 2).update({"x": F.lit(5)}),
+                WhenMatched(changed_lookups(target)).update({"n": source["a"][0] / 4}),
+            ],
+            source,
+            "rounds a fraction",
+        ),
+        (
+            [WhenMatched().update({"n": F.col("val")})],
+            source.select(
+                "id",
+                (F.when(source["j"][0] == "one", source["a"][0] / 4).otherwise(F.lit(0.0))).alias(
+                    "val"
+                ),
+            ),
+            "rounds a fraction",
+        ),
+        (
+            [
+                WhenMatched(target["id"] == 1).update({"x": F.lit(5)}),
+                WhenNotMatched(changed_lookups(source)).insert(
+                    {"id": source["id"] + 100, "n": source["a"][0] / 4}
+                ),
+            ],
+            source,
+            "rounds a fraction",
+        ),
+        (
+            [WhenMatched(changed_lookups(target)).update_all()],
+            source.select(
+                "id",
+                "x",
+                (source["a"][0] / 4).alias("n"),
+                "sm",
+                "bg",
+                "out_dbl",
+                "out_dec",
+                "txt",
+                "a",
+                "d",
+                "s_num",
+                "dec_col",
+                "v",
+                "s",
+                "j",
+            ),
+            "rounds a fraction",
+        ),
+        (
+            [WhenNotMatched(changed_lookups(source)).insert_all()],
+            source.select(
+                (source["id"] + 100).alias("id"),
+                "x",
+                (source["a"][0] / 4).alias("n"),
+                "sm",
+                "bg",
+                "out_dbl",
+                "out_dec",
+                "txt",
+                "a",
+                "d",
+                "s_num",
+                "dec_col",
+                "v",
+                "s",
+                "j",
+            ),
+            "rounds a fraction",
+        ),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            target.merge(src_df, target["id"] == src_df["id"], clauses).execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(postgres_session, "pg_dt", "*") == before
+
+
+def test_pg_update_safe_destination_conversions_still_run(postgres_session):
+    _create_pg_dest_type_table(postgres_session)
+    df = postgres_session.table("pg_dt")
+
+    df.update({"n": F.floor(df["a"][0] / 4) + 0}, where=changed_lookups(df)).execute()
+    assert stored(postgres_session, "pg_dt", "id, n") == [(1, 7), (2, 7), (9, 0)]
+
+    df.update(
+        {"bg": df["a"][0], "n": F.ascii(df["s"][0]) + df["a"][0]}, where=changed_lookups(df)
+    ).execute()
+    assert stored(postgres_session, "pg_dt", "id, bg, n") == [
+        (1, 30, ord("a") + 30),
+        (2, 30, ord("c") + 30),
+        (9, 0, 0),
+    ]
+
+    # Independent unchanged assignment into INT alongside a safe changed assignment stays allowed.
+    df.update({"x": df["a"][0], "n": df["v"]}, where=df["id"] == 1).execute()
+    assert stored(postgres_session, "pg_dt", "id, x, n") == [
+        (1, 30, 3),
+        (2, 0, ord("c") + 30),
+        (9, 0, 0),
+    ]
+
+    # Narrowing overflow raises a database error (0 rows changed), matching Spark INSERT.
+    before = stored(postgres_session, "pg_dt", "*")
+    postgres_session._execute("SAVEPOINT before_overflow")
+    with pytest.raises(psycopg2.errors.NumericValueOutOfRange):
+        df.update({"sm": F.lit(100000)}, where=changed_lookups(df)).execute()
+    postgres_session._execute("ROLLBACK TO before_overflow")
+    assert stored(postgres_session, "pg_dt", "*") == before
+
+
+def test_pg_multidim_json_array_dimension_guard_aborts_atomically(postgres_session):
+    # 2D jsonb[] with text key: j[0]["k"].isNull()
+    postgres_session._execute(
+        "CREATE TABLE j2d_key AS "
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY[ARRAY['{\"k\":1}'::JSONB, '{\"k\":2}'::JSONB]] AS js "
+        "UNION ALL SELECT 2, 0, ARRAY[7], '[\"two\"]'::JSONB, "
+        "ARRAY[ARRAY['{\"k\":3}'::JSONB, '{\"k\":4}'::JSONB]]"
+    )
+    before_2d = stored(postgres_session, "j2d_key", "*")
+    for statement in get_statements(
+        postgres_session, "j2d_key", lambda t: changed_lookups(t) & t["js"][0]["k"].isNull()
+    ):
+        postgres_session._execute("SAVEPOINT before_j2d")
+        with pytest.raises(
+            psycopg2.errors.InvalidTextRepresentation,
+            match="SQLFrame Postgres runtime guard.*js.*roll back",
+        ):
+            statement.execute()
+        postgres_session._execute("ROLLBACK TO before_j2d")
+        assert stored(postgres_session, "j2d_key", "*") == before_2d
+
+    # 3D jsonb[] with two numeric indices inside coalesce: coalesce(js[0][1].cast("int"), 5) == 5
+    postgres_session._execute(
+        "CREATE TABLE j3d_num AS "
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY[ARRAY[ARRAY['1'::JSONB, '2'::JSONB]]] AS js "
+        "UNION ALL SELECT 2, 0, ARRAY[7], '[\"two\"]'::JSONB, "
+        "ARRAY[ARRAY[ARRAY['3'::JSONB, '4'::JSONB]]]"
+    )
+    before_3d = stored(postgres_session, "j3d_num", "*")
+    for statement in get_statements(
+        postgres_session,
+        "j3d_num",
+        lambda t: changed_lookups(t) & (F.coalesce(t["js"][0][1].cast("int"), F.lit(5)) == 5),
+    ):
+        postgres_session._execute("SAVEPOINT before_j3d")
+        with pytest.raises(
+            psycopg2.errors.InvalidTextRepresentation,
+            match="SQLFrame Postgres runtime guard.*js.*roll back",
+        ):
+            statement.execute()
+        postgres_session._execute("ROLLBACK TO before_j3d")
+        assert stored(postgres_session, "j3d_num", "*") == before_3d
+
+    # 2D json[] (non-binary) with text key
+    postgres_session._execute(
+        "CREATE TABLE json2d_key AS "
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY[ARRAY['{\"k\":1}'::JSON, '{\"k\":2}'::JSON]] AS js"
+    )
+    before_json = stored(postgres_session, "json2d_key", "*")
+    for statement in get_statements(
+        postgres_session, "json2d_key", lambda t: changed_lookups(t) & t["js"][0]["k"].isNull()
+    ):
+        postgres_session._execute("SAVEPOINT before_json2d")
+        with pytest.raises(
+            psycopg2.errors.InvalidTextRepresentation,
+            match="SQLFrame Postgres runtime guard.*js.*roll back",
+        ):
+            statement.execute()
+        postgres_session._execute("ROLLBACK TO before_json2d")
+        assert stored(postgres_session, "json2d_key", "*") == before_json
+
+    # 1D / NULL / empty jsonb[] controls stay green
+    postgres_session._execute(
+        "CREATE TABLE j1d_key AS "
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY['{\"k\":1}'::JSONB, '{\"k\":2}'::JSONB] AS js "
+        "UNION ALL SELECT 2, 0, ARRAY[30], '[\"one\"]'::JSONB, ARRAY['{\"m\":1}'::JSONB] "
+        "UNION ALL SELECT 3, 0, ARRAY[30], '[\"one\"]'::JSONB, '{}'::JSONB[] "
+        "UNION ALL SELECT 4, 0, ARRAY[30], '[\"one\"]'::JSONB, NULL::JSONB[]"
+    )
+    check(
+        postgres_session,
+        "j1d_key",
+        lambda t: changed_lookups(t) & t["js"][0]["k"].isNull(),
+        [2, 3, 4],
+    )
+
+
+def test_pg_non_default_lower_bound_arrays_match_spark(postgres_session):
+    def make_lb(name):
+        postgres_session._execute(
+            f"CREATE TABLE {name} (id INT, x INT, a INT[], v INT[], j JSONB, js JSONB[])"
+        )
+        postgres_session._cur.executemany(
+            f"INSERT INTO {name} VALUES (%s, %s, %s::INT[], %s::INT[], %s::JSONB, %s::JSONB[])",
+            [
+                (
+                    1,
+                    0,
+                    "[0:1]={10,30}",
+                    "[0:1][5:6]={{10,20},{30,40}}",
+                    '["one"]',
+                    '[0:1]={"{\\"k\\":1}","{\\"k\\":2}"}',
+                ),
+                (
+                    2,
+                    0,
+                    "[5:6]={30,10}",
+                    "[0:1][5:6]={{50,60},{70,80}}",
+                    '["one"]',
+                    '[5:6]={"{\\"k\\":9}","{\\"k\\":8}"}',
+                ),
+                (
+                    3,
+                    0,
+                    "[0:1]={NULL,30}",
+                    "{}",
+                    '["one"]',
+                    "{}",
+                ),
+                (
+                    4,
+                    0,
+                    "{30,10}",
+                    None,
+                    '["one"]',
+                    None,
+                ),
+            ],
+        )
+
+    for idx, (cond, ids) in enumerate(
+        [
+            # a[0] == 30 matches rows 2 ([5:6]={30,10}) and 4 ({30,10}), NOT row 1 or 3
+            (lambda t: (t["j"][0] == '"one"') & (t["a"][0] == 30), [2, 4]),
+            # a[1] == 30 matches rows 1 and 3
+            (lambda t: (t["j"][0] == '"one"') & (t["a"][1] == 30), [1, 3]),
+            # a[0].isNull() matches row 3
+            (lambda t: (t["j"][0] == '"one"') & t["a"][0].isNull(), [3]),
+            # 2D non-default lower bounds v[0][1] == 20 matches row 1
+            (lambda t: (t["j"][0] == '"one"') & (t["v"][0][1] == 20), [1]),
+            # 1D non-default lower bound jsonb[] js[0]["k"] == 9 matches row 2
+            (lambda t: (t["j"][0] == '"one"') & (t["js"][0]["k"].cast("int") == 9), [2]),
+        ]
+    ):
+        tbl = f"lb_{idx}"
+        make_lb(tbl)
+        check(postgres_session, tbl, cond, ids)
+
+
+@pytest.mark.parametrize("kind", ["ctas", "saveAsTable", "like_ctas", "ddl_1d_with_2d"])
+def test_pg_multidim_cardinality_and_array_max_min(postgres_session, kind):
+    _create_unreliable_2d_table(postgres_session, "m2d_fn1", kind)
+    # SQL cardinality(v) matches Spark F.size(v) (outer length 2, not total elements 4)
+    check(
+        postgres_session,
+        "m2d_fn1",
+        lambda t: changed_lookups(t) & F.expr("cardinality(v) = 2"),
+        [1, 3],
+    )
+    _create_unreliable_2d_table(postgres_session, "m2d_fn2", kind)
+    check(
+        postgres_session,
+        "m2d_fn2",
+        lambda t: changed_lookups(t) & F.expr("cardinality(v) = 4"),
+        [],
+    )
+    # Stored value: UPDATE sets x = F.size(v) + 0 -> stores 2 (not 4) on SQLGlot >= 30.33
+    _create_unreliable_2d_table(postgres_session, "m2d_fn3", kind)
+    t = postgres_session.table("m2d_fn3")
+    if tuple(map(int, version("sqlglot").split(".")[:2])) >= (30, 33):
+        t.update({"x": F.size(t["v"]) + 0}, where=changed_lookups(t)).execute()
+        assert stored(postgres_session, "m2d_fn3") == [(1, 2), (2, 0), (3, 2), (4, 0), (5, None)]
+    else:
+        before = stored(postgres_session, "m2d_fn3", "*")
+        with pytest.raises(ValueError, match="no rows were changed.*30.33"):
+            t.update({"x": F.size(t["v"]) + 0}, where=changed_lookups(t)).execute()
+        assert stored(postgres_session, "m2d_fn3", "*") == before
+    # Stored value via MERGE: cardinality(v) -> stores 2 (not 4)
+    _create_unreliable_2d_table(postgres_session, "m2d_fn4", kind)
+    t4 = postgres_session.table("m2d_fn4")
+    src = t4.select("id", F.expr("cardinality(v)").alias("c"), "a", "j")
+    t4.merge(
+        src,
+        (t4["id"] == src["id"]) & changed_lookups(src),
+        [WhenMatched().update({"x": src["c"]})],
+    ).execute()
+    assert stored(postgres_session, "m2d_fn4") == [(1, 2), (2, 0), (3, 2), (4, 0), (5, None)]
+
+
+@pytest.mark.parametrize("kind", ["ctas", "ddl_1d_with_2d"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        lambda t: F.array_max(t["v"]).isNull(),
+        lambda t: F.array_min(t["v"]).isNull(),
+        lambda t: F.array_contains(t["v"], F.lit(1)),
+        lambda t: F.expr("array_contains(v, 1)"),
+        lambda t: F.array_join(t["v"], ",") == "1,2,3,4",
+    ],
+    ids=["array_max", "array_min", "array_contains", "expr_array_contains", "array_join"],
+)
+def test_pg_multidim_array_functions_abort_atomically(postgres_session, kind, condition):
+    rows_sql = (
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY[ARRAY[NULL::INT]] AS v "
+        "UNION ALL SELECT 2, 0, ARRAY[30], '[\"one\"]'::JSONB, ARRAY[[1, 2], [3, 4]] "
+        "UNION ALL SELECT 3, 0, ARRAY[7], '[\"two\"]'::JSONB, ARRAY[[5, 6], [7, 8]]"
+    )
+    if kind == "ctas":
+        postgres_session._execute(f"CREATE TABLE m2d_agg AS {rows_sql}")
+    else:
+        postgres_session._execute(
+            f"CREATE TABLE m2d_agg (id INT, x INT, a INT[], j JSONB, v INT[]); "
+            f"INSERT INTO m2d_agg {rows_sql}"
+        )
+    before = stored(postgres_session, "m2d_agg", "*")
+    for statement in get_statements(
+        postgres_session, "m2d_agg", lambda t: changed_lookups(t) & condition(t)
+    ):
+        postgres_session._execute("SAVEPOINT before_agg")
+        with pytest.raises(
+            psycopg2.errors.InvalidTextRepresentation,
+            match="SQLFrame Postgres runtime guard.*v.*roll back",
+        ):
+            statement.execute()
+        postgres_session._execute("ROLLBACK TO before_agg")
+        assert stored(postgres_session, "m2d_agg", "*") == before
+
+
+def test_pg_multidim_array_max_in_merge_stored_value_aborts_atomically(postgres_session):
+    postgres_session._execute(
+        "CREATE TABLE m2d_mv AS "
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY[[1, 2], [3, 4]] AS v"
+    )
+    before = stored(postgres_session, "m2d_mv", "*")
+    target = postgres_session.table("m2d_mv")
+    src = target.select("id", F.array_max(target["v"]).alias("mx"), "a", "j")
+    postgres_session._execute("SAVEPOINT before_mv")
+    with pytest.raises(
+        psycopg2.errors.InvalidTextRepresentation,
+        match="SQLFrame Postgres runtime guard.*v.*roll back",
+    ):
+        target.merge(
+            src,
+            (target["id"] == src["id"]) & changed_lookups(src),
+            [WhenMatched().update({"x": src["mx"]})],
+        ).execute()
+    postgres_session._execute("ROLLBACK TO before_mv")
+    assert stored(postgres_session, "m2d_mv", "*") == before
+
+
+def test_pg_declared_2d_array_functions_refused_before_dml(postgres_session, monkeypatch):
+    sent = record_sql(postgres_session, monkeypatch)
+    postgres_session._execute(
+        "CREATE TABLE d2d_fn (id INT, x INT, a INT[], j JSONB, v INT[][]); "
+        "INSERT INTO d2d_fn VALUES (1, 0, ARRAY[30], '[\"one\"]'::JSONB, ARRAY[[1, 2], [3, 4]])"
+    )
+    for cond, reason in [
+        (lambda t: F.array_max(t["v"]).isNull(), "arrays are in another order"),
+        (lambda t: F.array_min(t["v"]).isNull(), "arrays are in another order"),
+        (lambda t: F.expr("cardinality(v) = 2"), "two dimensions"),
+        (lambda t: F.array_contains(t["v"], F.lit(1)), "two dimensions"),
+    ]:
+        check_refused(
+            postgres_session,
+            sent,
+            "d2d_fn",
+            lambda t, c=cond: changed_lookups(t) & c(t),
+            reason,
+        )
+
+
+def test_pg_1d_cardinality_and_array_max_min_safe_controls(postgres_session):
+    rows_sql = (
+        "SELECT 1 AS id, 0 AS x, ARRAY[30] AS a, '[\"one\"]'::JSONB AS j, ARRAY[1, 2] AS v "
+        "UNION ALL SELECT 2, 0, ARRAY[30], '[\"one\"]'::JSONB, ARRAY[NULL::INT, 2] "
+        "UNION ALL SELECT 3, 0, ARRAY[30], '[\"one\"]'::JSONB, ARRAY[NULL::INT] "
+        "UNION ALL SELECT 4, 0, ARRAY[30], '[\"one\"]'::JSONB, '{}'::INT[] "
+        "UNION ALL SELECT 5, 0, ARRAY[30], '[\"one\"]'::JSONB, NULL::INT[]"
+    )
+    for idx, (cond, ids) in enumerate(
+        [
+            (lambda t: F.expr("cardinality(v) = 2"), [1, 2]),
+            (lambda t: F.array_max(t["v"]).isNull(), [3, 4, 5]),
+            (lambda t: F.array_min(t["v"]).isNull(), [3, 4, 5]),
+            (lambda t: F.array_contains(t["v"], F.lit(2)), [1, 2]),
+            (lambda t: F.array_join(t["v"], ",") == "1,2", [1]),
+        ]
+    ):
+        tbl = f"one_d_fn_{idx}"
+        postgres_session._execute(f"CREATE TABLE {tbl} AS {rows_sql}")
+        check(postgres_session, tbl, lambda t, c=cond: changed_lookups(t) & c(t), ids)
+
+
+def test_pg_runtime_guard_transaction_and_sequence_effects(postgres_session):
+    _create_unreliable_2d_table(postgres_session, "m2d_tx", "ctas")
+    postgres_session._execute("CREATE SEQUENCE m2d_seq START 1")
+    postgres_session._execute("CREATE TABLE m2d_log (id INT)")
+    postgres_session._conn.commit()
+    before = stored(postgres_session, "m2d_tx", "*")
+
+    # Start an open transaction with an uncommitted insert and sequence nextval.
+    postgres_session._execute("INSERT INTO m2d_log VALUES (nextval('m2d_seq'))")
+    t = postgres_session.table("m2d_tx")
+    with pytest.raises(
+        psycopg2.errors.InvalidTextRepresentation,
+        match="SQLFrame Postgres runtime guard.*v.*roll back.*F.element_at",
+    ):
+        t.delete(changed_lookups(t) & (F.coalesce(t["v"][0], F.lit(99)) == 99)).execute()
+
+    # The open transaction is aborted until rolled back.
+    with pytest.raises(psycopg2.errors.InFailedSqlTransaction):
+        postgres_session._execute("SELECT 1")
+    postgres_session._conn.rollback()
+
+    # Rolling back discards the uncommitted insert and leaves m2d_tx untouched, while sequences stay advanced.
+    assert stored(postgres_session, "m2d_tx", "*") == before
+    assert stored(postgres_session, "m2d_log", "*") == []
+    postgres_session._cur.execute("SELECT nextval('m2d_seq')")
+    assert postgres_session._cur.fetchone()[0] == 2
+
+
+@pytest.mark.parametrize(
+    "pattern, reason",
+    [
+        (r"(?m)^b", "flags"),
+        (r"(?m)[^a]", "flags"),
+        (r"(?x)[ ,]", "flags"),
+        (r"(?x)\s+", "flags"),
+        (r"(?U)\w+", "flags"),
+        (r"(?d)^b", "flags"),
+        (r"\x41b", "two digits"),
+        (r"\x2Cb", "two digits"),
+        (r"[\x41b]", "two digits"),
+        (r"[\D,]+", "digits"),
+        (r"[a\D]+", "digits"),
+    ],
+)
+def test_pg_expanded_regex_patterns_are_refused(postgres_session, monkeypatch, pattern, reason):
+    sent = record_sql(postgres_session, monkeypatch)
+    postgres_session._execute("CREATE TABLE rx (id INT, x INT, a INT[], j JSONB, txt TEXT)")
+    postgres_session._cur.execute(
+        "INSERT INTO rx VALUES (%s, %s, %s, %s, %s)",
+        (1, 0, [30], '["one"]', "a\nb"),
+    )
+    check_refused(
+        postgres_session,
+        sent,
+        "rx",
+        lambda t: changed_lookups(t) & (F.size(F.split(t["txt"], pattern)) == 2),
+        reason,
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern, expected_ids",
+    [
+        (r"\\x41b", [1]),
+        (r"\x41", [2]),
+        (r"\d+", [1, 3]),
+        (r"\D+", [1, 3]),
+        (r"[\d,]+", [1, 3, 4]),
+    ],
+    ids=["escaped \\\\x41b", "2-hex \\x41", "\\d+", "\\D+", "[\\d,]+"],
+)
+def test_pg_safe_and_normalized_regex_patterns_run(postgres_session, pattern, expected_ids):
+    postgres_session._execute("CREATE TABLE rx_ok (id INT, x INT, a INT[], j JSONB, txt TEXT)")
+    postgres_session._cur.executemany(
+        "INSERT INTO rx_ok VALUES (%s, %s, %s, %s, %s)",
+        [
+            (1, 0, [30], '["one"]', "p\\x41bq"),
+            (2, 0, [30], '["one"]', "pAq"),
+            (3, 0, [30], '["one"]', "a1b"),
+            (4, 0, [30], '["one"]', "a,b"),
+            (5, 0, [30], '["one"]', "a\u0663b"),  # Arabic-Indic digit 3: NOT matched by ASCII [0-9]
+            (9, 0, [7], '["two"]', "a1b"),
+        ],
+    )
+    expected_size = 3 if pattern == r"\D+" else 2
+    check(
+        postgres_session,
+        "rx_ok",
+        lambda t: changed_lookups(t) & (F.size(F.split(t["txt"], pattern)) == expected_size),
+        expected_ids,
     )

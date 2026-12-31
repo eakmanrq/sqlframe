@@ -81,6 +81,12 @@ LOOKAHEAD = re.compile(r"(\\.)|\(\?" + _REST)
 TEXT_START = re.compile(r"(?<!\\)(\\\\)*(\\A|(?<!\[)\^)")
 # Inline case-insensitive flag such as `(?i)` or `(?im)`, not `(?-i)`
 CASE_INSENSITIVE = re.compile(r"\(\?[a-zA-Z]*i")
+# Inline flags that mean something else in Java: `(?m)`, `(?x)`, `(?U)` and `(?d)`
+OTHER_FLAGS = re.compile(r"\(\?[a-zA-Z]*[mxUd]")
+# Postgres takes all hexadecimal digits after `\x`, Java only two (ignore escaped `\\x`).
+LONG_HEX = re.compile(r"(?<!\\)(?:\\\\)*\\x[0-9a-fA-F]{3}")
+# Plain decimal literals that every engine parses identically as float/double/decimal
+PLAIN_DECIMAL = re.compile(r"[+-]?\d+(?:\.\d+)?$")
 # A part of a pattern: an escape, a class such as `[a-z]`, or a character
 PATTERN_PART = re.compile(r"\\.|\[(?:\\.|[^\\\]])*\]|.", re.DOTALL)
 # Parts that only Java knows: a class in a class, `&&` in one, and `\v` for all line breaks
@@ -156,8 +162,23 @@ def _get_shared_difference(
         unclassed = "".join(part for part in parts if not part.startswith(("[", "\\")))
         if CASE_INSENSITIVE.search(unclassed):
             return "`(?i)` in a pattern matches uppercase and lowercase letters differently"
+        if OTHER_FLAGS.search(unclassed):
+            return "flags such as `(?m)`, `(?x)` and `(?U)` in a pattern mean something else"
+        if not is_duckdb and pattern.is_string and LONG_HEX.search(pattern.name):
+            return "`\\x` in a pattern takes more than two digits"
         if is_split and _can_match_nothing(pattern.name):
             return "`split` returns one element less if the pattern can match an empty text"
+        if (
+            is_duckdb
+            and isinstance(node, exp.RegexpExtractAll)
+            and pattern.is_string
+            and (not pattern.name or _can_match_nothing(pattern.name))
+            and not (text.is_string and all(ord(c) <= 0xFFFF for c in text.name))
+        ):
+            return (
+                "`regexp_extract_all` with a pattern that can match an empty text "
+                "splits non-BMP characters differently"
+            )
         if any(part in ("\\b", "\\B") for part in parts):
             return "`\\b` and `\\B` in a pattern don't match the edge of a word in the same way"
         if IS_RIGHT not in pattern.meta and has_whitespace_class(parts):
@@ -166,6 +187,9 @@ def _get_shared_difference(
             )
             if not is_safe_text:
                 return "`\\s` and `\\S` in a pattern don't match the same whitespace characters"
+        if not is_duckdb and IS_RIGHT not in pattern.meta and has_digit_class(parts):
+            if not (text.is_string and text.name.isascii()):
+                return "`\\d` and `\\D` in a pattern don't match the same digits in an ICU locale"
 
     is_overlap = isinstance(node, exp.ArrayOverlaps) or (
         isinstance(node, exp.GT)
@@ -307,7 +331,8 @@ def _compare_types(
         return None
 
     is_text = source.is_type(*TEXTS) or _is_text(value)
-    is_unknown = source.is_type(TYPE.UNKNOWN) and not is_text
+    is_whole_expr = _is_whole(value)
+    is_unknown = source.is_type(TYPE.UNKNOWN) and not is_text and not is_whole_expr
     is_double = _is_double(value or source)
     if is_double and source.is_type(TYPE.DATE):
         source = exp.DataType(this=TYPE.DOUBLE)
@@ -319,20 +344,28 @@ def _compare_types(
             return KEEPS_DIGITS
         if target.expressions and not is_duckdb:
             return "a cast to `varchar(n)` cuts off a longer text"
-    elif target.is_type(*INTEGERS) and not _is_whole(value):
-        if _is_seconds(value):
-            can_be_rounded = not is_duckdb
-        else:
-            can_be_rounded = is_unknown or (is_text and is_duckdb) or _can_have_fraction(source)
-        if can_be_rounded:
-            return "a cast to a whole number rounds a fraction instead of cutting it off"
+    elif target.is_type(*INTEGERS):
+        if not is_whole_expr:
+            if _is_seconds(value):
+                can_be_rounded = not is_duckdb
+            else:
+                can_be_rounded = is_unknown or (is_text and is_duckdb) or _can_have_fraction(source)
+            if can_be_rounded:
+                return "a cast to a whole number rounds a fraction instead of cutting it off"
+            if is_text and not is_duckdb:
+                return "a text such as `1_000` or `0x10` is a number there, but not in Spark"
         if target.is_type(TYPE.TINYINT) and not is_duckdb and not source.is_type(TYPE.TINYINT):
             return "a cast to `tinyint` returns numbers that are too large for it"
+    elif target.is_type(*exp.DataType.FLOAT_TYPES):
+        if is_text and not _is_plain_decimal(value):
+            return "a text such as `1_000` or `0x10` is a number there, but not in Spark"
     elif target.is_type(TYPE.DECIMAL) and not target.expressions:
         if not source.is_type(TYPE.INT, TYPE.SMALLINT, TYPE.TINYINT):
             return "a cast to `decimal` isn't the same as to `decimal(10, 0)`"
-    elif target.is_type(TYPE.DECIMAL) and (is_unknown or is_double):
-        if not value or not (value.is_number or _is_whole(value)):
+    elif target.is_type(TYPE.DECIMAL):
+        if is_text and not _is_plain_decimal(value):
+            return "a text such as `1_000` or `0x10` is a number there, but not in Spark"
+        if (is_unknown or is_double) and (not value or not (value.is_number or is_whole_expr)):
             return "a cast of a double to a decimal can round the last digit differently"
     elif target.is_type(*exp.DataType.TEMPORAL_TYPES):
         if is_text or (is_unknown and not isinstance(value, RETURNS_TIME)):
@@ -606,6 +639,16 @@ def _is_plain_text(value: t.Optional[exp.Expr]) -> bool:
     return bool(value) and value.is_string and bool(PLAIN_TEXT.match(value.name))
 
 
+def _is_plain_decimal(value: t.Optional[exp.Expr]) -> bool:
+    return bool(value) and value.is_string and bool(PLAIN_DECIMAL.match(value.name))
+
+
+def _is_ascii(value: t.Optional[exp.Expr]) -> bool:
+    return bool(value) and (
+        _get_name(value) == "ASCII" or (hasattr(exp, "Ascii") and isinstance(value, exp.Ascii))
+    )
+
+
 def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
     """
     Get what a cast reads, which is the same with a cast to text in between.
@@ -672,17 +715,34 @@ def _can_be_too_large(number: exp.Expr, target: exp.Expr) -> bool:
 
 
 def _is_whole(value: t.Optional[exp.Expr]) -> bool:
-    """Whether a function returns a number without a fraction, or its text."""
-    if isinstance(value, (exp.Ceil, exp.Floor, exp.Round, exp.Sign)):
-        return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
-    if isinstance(value, (exp.Extract, exp.TimeToUnix)):
-        value = value.expression or value.this  # What unix_timestamp() counts the seconds for
-        while isinstance(value, exp.Cast) and not value.is_type(TYPE.DATE):
-            value = value.this
-        if value.is_type(TYPE.DATE):
-            return True
+    """Whether an expression returns a number without a fraction, or its text."""
+    if value is None:
+        return False
+    value = value.unnest()
+    if isinstance(value, exp.Div):
+        return False
     if isinstance(value, (exp.StrToTime, exp.StrToUnix)):
         return not SECOND_FRACTION.search(value.args["format"].sql())
+    if _is_seconds(value) or isinstance(value, exp.TimeToUnix):
+        inner = value.expression or value.this  # What unix_timestamp() counts the seconds for
+        while isinstance(inner, exp.Cast) and not inner.is_type(TYPE.DATE):
+            inner = inner.this
+        return inner.is_type(TYPE.DATE) or (isinstance(inner, exp.StrToTime) and _is_whole(inner))
+    if value.is_int or value.is_type(*INTEGERS) or isinstance(value, COUNTS) or _is_ascii(value):
+        return True
+    if isinstance(value, (exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)):
+        operands = list(value.iter_expressions())
+        return bool(operands) and all(_is_whole(x) for x in operands)
+    if isinstance(value, (exp.Coalesce, exp.Nullif, exp.Greatest, exp.Least)):
+        operands = list(value.iter_expressions())
+        return bool(operands) and all(isinstance(x, exp.Null) or _is_whole(x) for x in operands)
+    if isinstance(value, exp.Case):
+        results = [if_.args["true"] for if_ in value.args.get("ifs", ())]
+        if value.args.get("default") is not None:
+            results.append(value.args["default"])
+        return bool(results) and all(isinstance(x, exp.Null) or _is_whole(x) for x in results)
+    if isinstance(value, (exp.Ceil, exp.Floor, exp.Round, exp.Sign)):
+        return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
     return isinstance(value, exp.TimeToStr) and "." not in value.args["format"].sql()
 
 
@@ -836,16 +896,26 @@ def _can_count_down(series: exp.Expr) -> bool:
     return True
 
 
-def has_whitespace_class(parts: t.List[str]) -> bool:
-    """Whether a pattern uses `\\s` or `\\S`, including inside a character class `[...]`."""
+def _has_escape_class(parts: t.List[str], escapes: t.Tuple[str, ...]) -> bool:
+    """Whether a pattern uses any of `escapes`, including inside a character class `[...]`."""
     for part in parts:
-        if part in ("\\s", "\\S"):
+        if part in escapes:
             return True
         if part.startswith("["):
             inner = re.findall(r"\\.|.", part[1:-1], re.DOTALL)
-            if any(token in ("\\s", "\\S") for token in inner):
+            if any(token in escapes for token in inner):
                 return True
     return False
+
+
+def has_whitespace_class(parts: t.List[str]) -> bool:
+    """Whether a pattern uses `\\s` or `\\S`, including inside a character class `[...]`."""
+    return _has_escape_class(parts, ("\\s", "\\S"))
+
+
+def has_digit_class(parts: t.List[str]) -> bool:
+    """Whether a pattern uses `\\d` or `\\D`, including inside a character class `[...]`."""
+    return _has_escape_class(parts, ("\\d", "\\D"))
 
 
 def _can_match_nothing(pattern: str) -> bool:

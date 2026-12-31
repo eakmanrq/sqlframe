@@ -478,6 +478,36 @@ DIFFERENT: t.Dict[str, t.Tuple[t.Callable, t.Any, t.Tuple[str, ...], str]] = {
         ("duckdb",),
         "rounds a fraction",
     ),
+    "text with underscore as int on Postgres": (
+        lambda F: only(F, "postgres").lit("1_000").cast("int"),
+        None,
+        ("postgres",),
+        "1_000",
+    ),
+    "text with hex as int on Postgres": (
+        lambda F: only(F, "postgres").lit("0x10").cast("int"),
+        None,
+        ("postgres",),
+        "0x10",
+    ),
+    "text with underscore as double on DuckDB": (
+        lambda F: only(F, "duckdb").lit("1_000").cast("double"),
+        None,
+        ("duckdb",),
+        "1_000",
+    ),
+    "text with hex as double on Postgres": (
+        lambda F: only(F, "postgres").lit("0x10").cast("double"),
+        None,
+        ("postgres",),
+        "0x10",
+    ),
+    "text with underscore as decimal": (
+        lambda F: F.lit("1_000").cast("decimal(10, 2)"),
+        None,
+        BOTH,
+        "1_000",
+    ),
     "text compared with an int": (
         lambda F: only(F, "duckdb").col("s") == 3,
         False,
@@ -922,29 +952,20 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     ),
     "days as int": (lambda F: DAYS(F).cast("int"), 7),
     "days as text": (lambda F: DAYS(F).cast("string"), "7"),
-    "text as double": (lambda F: F.col("s").cast("double"), 2.7),
-    "text as decimal(10, 2)": (
-        lambda F: F.col("s").cast("decimal(10, 2)").cast("string"),
-        "2.70",
-    ),
-    "regexp_replace as decimal(10, 2)": (
-        lambda F: F.regexp_replace("s", ",", "").cast("decimal(10, 2)").cast("string"),
-        "2.70",
-    ),
+    "plain decimal text as double": (lambda F: F.lit("2.7").cast("double"), 2.7),
     "date_format as int": (
         lambda F: F.date_format(F.lit(datetime.date(2024, 1, 5)), "yyyyMM").cast("int"),
         202401,
     ),
-    "regexp_replace as int on Postgres": (
-        lambda F: only(F, "postgres").regexp_replace("s", "[.].*", "").cast("int"),
-        2,
-    ),
-    "text as int on Postgres": (
-        lambda F: only(F, "postgres").substring("s", 1, 1).cast("int"),
-        2,
-    ),
     "text of an int as int": (lambda F: F.col("id").cast("string").cast("int"), 1),
+    "plain decimal text as decimal": (
+        lambda F: F.lit("2.70").cast("decimal(10, 2)").cast("string"),
+        "2.70",
+    ),
     "floor as int": (lambda F: F.floor("d").cast("int"), 2),
+    "floor_plus_int as int": (lambda F: (F.floor("d") + 0).cast("int"), 2),
+    "ascii_plus_int as int": (lambda F: (F.ascii("s") + F.col("id")).cast("int"), 51),
+    "ascii as text": (lambda F: F.ascii("s").cast("string"), "50"),
     "ceil as int": (lambda F: F.ceil("d").cast("int"), 3),
     "floor as decimal": (lambda F: F.floor("d").cast("decimal(10, 2)").cast("string"), "2.00"),
     "round as int": (lambda F: F.round("d").cast("int"), 3),
@@ -985,7 +1006,7 @@ SAME: t.Dict[str, t.Tuple[t.Callable, t.Any]] = {
     ),
     "int compared with a constant": (lambda F: F.col("id") == "1", True),
     "float compared with other numbers": (
-        lambda F: (F.col("s").cast("float") > 2.5) & (F.col("s").cast("float") != F.col("d")),
+        lambda F: (F.col("d").cast("float") > 2.5) & (F.col("d").cast("float") != F.col("d")),
         True,
     ),
     "decimal(10, 0) as int": (lambda F: F.col("k").cast("decimal(10, 0)").cast("int"), 6),
@@ -1278,7 +1299,7 @@ def test_function_with_the_same_result(session, function, expected):
 
 
 # DuckDB raises an error for these patterns, so they only need to be right on Postgres.
-NOT_ON_DUCKDB = re.compile(r"\(\?<?[=!]|\\Z")
+NOT_ON_DUCKDB = re.compile(r"\(\?<?[=!x]|\\Z")
 
 
 @pytest.mark.parametrize(
@@ -1345,6 +1366,14 @@ NOT_ON_DUCKDB = re.compile(r"\(\?<?[=!]|\\Z")
         ("[ab]c|[ab]c[cd]1", "acd1", ["", "d1"], ("postgres",)),
         ("x+,|x+[,] or", "x, or", ["", " or"], ("postgres",)),
         (r"a\s\d\t|a\s\d\t\n\r", "a 1\t\n\r", ["", "\n\r"], ("postgres",)),
+        ("(?m)^b", "a\rb", ["a\r", ""], BOTH),
+        ("(?x)[ ,]", "a b", ["a b"], ("postgres",)),
+        ("(?x)[ ,]+", "a b", ["a b"], ("postgres",)),
+        (r"\x41b", "Ab", ["", ""], ("postgres",)),
+        (r"\x2Cb", ",b", ["", ""], ("postgres",)),
+        (r"[\x41b]", "a b", ["a ", ""], ("postgres",)),
+        (r"\\x41b", r"a\x41bc", ["a", "c"], ()),
+        (r"\x41", "aAb", ["a", "b"], ()),
     ],
 )
 def test_pattern_of_split(session, pattern, text, expected, engines):
@@ -1460,6 +1489,19 @@ def test_whitespace_in_pattern_of_split(session, pattern, text, expected):
         (r"\\b", r"a\bb", [r"\b"], False),
         (r"\\s", r"a\sb", [r"\s"], False),
         ("(?-i)a", "aA", ["a"], False),
+        ("(?-m)^b", "a\nb", [], False),
+        ("(?m)^b", "a\rb", ["b"], True),
+        ("(?m:^b)", "a\rb", ["b"], True),
+        (r"(?U)\w+", "é b", ["é", "b"], True),
+        (r"(?U)\d+", "a٣b", ["٣"], True),
+        (r"(?U)\s+", "a\x0bb", ["\x0b"], True),
+        (r"\s*", "a😀b", ["", "", "", "", ""], True),
+        ("a*", "a😀b", ["a", "", "", "", ""], True),
+        ("a?", "a😀b", ["a", "", "", "", ""], True),
+        ("(?:)", "a😀b", ["", "", "", "", ""], True),
+        ("", "a😀b", ["", "", "", "", ""], True),
+        ("a*", "abc", ["a", "", "", ""], False),
+        ("[a-z]+", "a😀b", ["a", "b"], False),
     ],
 )
 def test_pattern_of_regexp_extract_all(session, pattern, text, expected, is_different):
@@ -1636,3 +1678,38 @@ def test_division_guarded_by_where(session):
         session, df.where((df["n"] != 0) | (df["id"] == 1)).select(df["a"][0] / df["n"])
     )
     assert "division by 0" in diff
+
+
+def test_inline_flags_and_digit_class_in_pattern(session):
+    if isinstance(session, PySparkSession):
+        pytest.skip("Checks SQLFrame pattern detection directly")
+    F = Functions(session)
+    df = session.createDataFrame([("a1b",)], "s string")
+    for pattern in ("(?m)^b", "(?m)[^a]", "(?m)[^a]+", "(?x)[ ,]", r"(?U)\w+", "(?d)^b"):
+        diffs = get_differences(session, df.select(F.split("s", pattern)))
+        assert any("flags" in d for d in diffs), (pattern, diffs)
+    if isinstance(session, PostgresSession):
+        assert get_result(session, F.split(F.lit("a\nb"), "(?m)[^a]")) == [["a\n", ""]]
+    for pattern in (r"\d", r"\d+", r"\D+", r"[\d,]+", r"[\D,]+", r"[^\d]+"):
+        diffs = get_differences(session, df.select(F.split("s", pattern)))
+        if isinstance(session, PostgresSession):
+            assert any("\\d" in d for d in diffs), (pattern, diffs)
+        else:
+            assert diffs == [], (pattern, diffs)
+    assert get_differences(session, df.select(F.split(F.lit("a1b"), r"\d+"))) == []
+    assert get_differences(session, df.select(F.split("s", r"\\d"))) == []
+
+
+def test_multidimensional_unnest_and_contains_on_postgres(session):
+    if not isinstance(session, PostgresSession):
+        pytest.skip("Postgres-specific multidimensional array rules")
+    F = Functions(session)
+    df2d = session.createDataFrame([([[1, 2], [3, 4]],)], "v array<array<int>>")
+    df1d = session.createDataFrame([([1, 2],)], "v array<int>")
+    for expr in (
+        F.expr("(SELECT max(x) FROM unnest(v) AS t(x))"),
+        F.expr("(SELECT min(x) FROM unnest(v) AS t(x))"),
+        F.array_contains("v", F.lit(1)),
+    ):
+        assert get_differences(session, df2d.select(expr)) != []
+        assert get_differences(session, df1d.select(expr)) == []

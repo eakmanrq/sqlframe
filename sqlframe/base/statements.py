@@ -28,11 +28,15 @@ from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.schema import MappingSchema
 
 from sqlframe.base.differences import (
+    CASE_INSENSITIVE,
     DIFFERENCE,
     IS_RIGHT,
+    LONG_HEX,
+    OTHER_FLAGS,
     PATTERN_PART,
     SQLGLOT_VERSION,
     get_difference,
+    has_digit_class,
     has_whitespace_class,
     mark_positions_of_lambdas,
 )
@@ -55,7 +59,7 @@ ARRAY = exp.DataType.Type.ARRAY
 JSONS = (exp.DataType.Type.JSON, exp.DataType.Type.JSONB)
 UNKNOWN = exp.DataType.Type.UNKNOWN
 _SPARK_WHITESPACE = r" \t\n\x0b\f\r"
-_UNSAFE_WHITESPACE_FLAGS = re.compile(r"\(\?[a-zA-Z]*[xU]")
+_SPARK_DIGITS = "0-9"
 
 WAY_OUT = (
     " To run it anyway, use `F.element_at(array, position + 1)` or `F.element_at(map, key)` instead of "
@@ -97,6 +101,8 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
             exp.RegexpExtractAll: texts,
             exp.RegexpSplit: texts,
         }
+        if hasattr(exp, "Cardinality"):
+            self.expression_metadata[exp.Cardinality] = {"returns": exp.DataType.Type.INT}
         if session._is_duckdb:
             # SQLGlot merges the types of `x` and `path` in `x -> path`. For any `x`, DuckDB returns
             # JSON or, if the path has a wildcard, an array.
@@ -107,6 +113,8 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
         name = function.name.upper()
         if name == "REGEXP_SPLIT_TO_ARRAY":
             return exp.DataType.build("ARRAY<VARCHAR>")
+        if name == "CARDINALITY":
+            return exp.DataType.build("INT")
         if self._session._is_duckdb and name in ("GENERATE_SERIES", "LIST_SORT"):
             element = self._get_content_types(function)[0] if name == "LIST_SORT" else None
             return _array_of(element)
@@ -156,12 +164,46 @@ def _array_of(element: t.Optional[exp.Expr]) -> exp.DataType:
     return exp.DataType(this=ARRAY, expressions=[element.copy()] if element else [], nested=True)
 
 
+def _get_value_assignments(statement: exp.Expr) -> t.List[t.Tuple[t.Optional[str], exp.Expr]]:
+    """Get `(target_column_name, value_expr)` pairs for every explicit UPDATE or MERGE assignment."""
+    assignments: t.List[t.Tuple[t.Optional[str], exp.Expr]] = []
+    for update in statement.find_all(exp.Update):
+        for expr in update.expressions:
+            if isinstance(expr, exp.EQ) and expr.expression is not None:
+                name = expr.this.name if isinstance(expr.this, exp.Expr) else str(expr.this)
+                assignments.append((name, expr.expression))
+    for insert in statement.find_all(exp.Insert):
+        if isinstance(insert.expression, exp.Star) or not insert.expression:
+            continue
+        cols = insert.this.expressions if isinstance(insert.this, exp.Tuple) else []
+        for idx, value in enumerate(insert.expression.expressions):
+            if value is not None:
+                col_expr = cols[idx] if idx < len(cols) else None
+                name = (
+                    (col_expr.name if isinstance(col_expr, exp.Expr) else str(col_expr))
+                    if col_expr is not None
+                    else None
+                )
+                assignments.append((name, value))
+    return assignments
+
+
 def _get_values(statement: exp.Expr) -> t.List[exp.Expr]:
     """Get the values that an UPDATE or MERGE stores."""
-    values = [x.expression for update in statement.find_all(exp.Update) for x in update.expressions]
-    for insert in statement.find_all(exp.Insert):
-        values += insert.expression.expressions
-    return [value for value in values if value]
+    return [value for _, value in _get_value_assignments(statement)]
+
+
+def _get_star_assignments(statement: exp.Expr) -> t.Tuple[bool, bool]:
+    """Return `(has_update_all, has_insert_all)` for MERGE star clauses."""
+    has_update_all = any(
+        isinstance(expr, exp.Star)
+        for update in statement.find_all(exp.Update)
+        for expr in update.expressions
+    )
+    has_insert_all = any(
+        isinstance(insert.expression, exp.Star) for insert in statement.find_all(exp.Insert)
+    )
+    return has_update_all, has_insert_all
 
 
 def _get_conditions(statement: exp.Expr) -> t.List[exp.Expr]:
@@ -184,12 +226,15 @@ def stores_lambda(statement: exp.Expr) -> bool:
 _KEEP_NAMES = ", normalization_strategy=case_sensitive"
 
 
-def _read_schema(query: exp.Expr, session: _BaseSession) -> MappingSchema:
+def _read_schema(
+    query: exp.Expr, session: _BaseSession
+) -> t.Tuple[MappingSchema, t.Dict[str, exp.DataType]]:
     """
     Read the types of the columns that a query uses, for exactly the tables that it reads.
 
     Each of these tables gets a name of its own in the query, because tables in several schemas can
     share a name. Its columns don't change, because they refer to the table's alias.
+    Also returns the ordered parsed column types for the target table in `FROM`.
     """
     tables = {
         id(source): source
@@ -204,6 +249,17 @@ def _read_schema(query: exp.Expr, session: _BaseSession) -> MappingSchema:
     types = {name: session.catalog._get_column_types(name) for name in dict.fromkeys(names)}
 
     engine = session.execution_dialect
+    from_table = query.args.get("from_")
+    target_source = from_table.this if from_table else None
+    target_types: t.Dict[str, exp.DataType] = {}
+    for table, name in zip(tables.values(), names):
+        if table is target_source:
+            target_types = {
+                _normalize(column, engine): _parse_type(type_, engine)
+                for column, type_ in types[name].items()
+            }
+            break
+
     for dialect in (session.input_dialect, engine):  # like session._to_sql()
         normalize_identifiers(query, dialect=dialect)
 
@@ -225,7 +281,7 @@ def _read_schema(query: exp.Expr, session: _BaseSession) -> MappingSchema:
                     for x, y in columns.items()
                 },
             )
-    return schema
+    return schema, target_types
 
 
 def _normalize(name: str, engine: Dialect) -> str:
@@ -283,7 +339,9 @@ def _name_tables_of_columns(query: exp.Expr, schema: MappingSchema) -> None:
                 column.set("table", exp.to_identifier(table))
 
 
-def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
+def _annotate(
+    statement: exp.Expr, session: _BaseSession
+) -> t.Tuple[MappingSchema, t.Dict[str, exp.DataType]]:
     """
     Find the types in a copy of a statement.
 
@@ -307,9 +365,10 @@ def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
             alias = exp.TableAlias(this=name, columns=[name.copy()])
             parent.replace(exp.Unnest(expressions=[function.this], alias=alias))
     schema = MappingSchema(dialect=_KEEP_NAMES)
+    target_types: t.Dict[str, exp.DataType] = {}
     try:
         qualify_tables(query, dialect=session.input_dialect)
-        schema = _read_schema(query, session)
+        schema, target_types = _read_schema(query, session)
         _name_tables_of_columns(query, schema)
         qualify(
             query,
@@ -325,6 +384,7 @@ def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
     except (OptimizeError, SchemaError):
         pass  # The types that depend on the rest stay unknown.
     StatementTypeAnnotator(schema, session).annotate(query)
+    return schema, target_types
 
 
 def _depends_on_type(
@@ -439,7 +499,7 @@ def _is_in_json_of_array(chain: t.List[exp.Bracket]) -> bool:
 
 def _look_up_json_in_array(
     chain: t.List[exp.Bracket], typed: t.List[exp.Bracket], session: _BaseSession
-) -> t.Tuple[exp.Expr, exp.Expr, int]:
+) -> t.Tuple[exp.Expr, t.List[exp.Bracket], t.List[t.List[exp.Bracket]], int]:
     """
     Write lookups such as `js[0][1]` for Postgres.
 
@@ -451,24 +511,39 @@ def _look_up_json_in_array(
     keys = (number for number, lookup in enumerate(typed) if not _has_number(lookup))
     max_dimensions = next(keys, len(typed))
     results: t.List[exp.Expr] = []
+    first_array_brackets: t.List[exp.Bracket] = []
+    all_array_brackets: t.List[t.List[exp.Bracket]] = []
     for dimensions in range(max_dimensions, 0, -1):
         result = chain[-1].copy()
-        for number, lookup in enumerate(_get_chain(result)):
+        branch_chain = _get_chain(result)
+        array_brackets = branch_chain[:dimensions]
+        if not first_array_brackets:
+            first_array_brackets = array_brackets
+        all_array_brackets.append(array_brackets)
+        for number, lookup in enumerate(branch_chain):
             if number < dimensions:
                 _count_from_one(lookup, session)
             else:
                 lookup.set("offset", 1)  # JSON counts from 0, so this keeps the number.
             if number == dimensions:
                 # Only JSONB has positions.
-                part = exp.cast(lookup.this.unnest(), "jsonb") if is_json else lookup.this.unnest()
+                part = (
+                    exp.cast(lookup.this.unnest(), "jsonb", copy=False)
+                    if is_json
+                    else lookup.this.unnest()
+                )
                 lookup.set("this", exp.paren(part, copy=False))
             elif number:
                 lookup.set("this", lookup.this.unnest())
         is_cast = is_json and dimensions < len(chain)
-        results.append(exp.cast(result, "json") if is_cast else result)
-    replacement = exp.func("COALESCE", *results) if len(results) > 1 else exp.paren(results[0])
+        results.append(exp.cast(result, "json", copy=False) if is_cast else result)
+    replacement = (
+        exp.func("COALESCE", *results, copy=False)
+        if len(results) > 1
+        else exp.paren(results[0], copy=False)
+    )
     chain[-1].replace(replacement)
-    return replacement, results[0], max_dimensions
+    return replacement, first_array_brackets, all_array_brackets, max_dimensions
 
 
 def _unwrap_parens(expr: exp.Expr) -> exp.Expr:
@@ -494,6 +569,51 @@ def _ensure_one_based(lookup: exp.Bracket, session: _BaseSession) -> None:
         _count_from_one(lookup, session)
     lookup.set("offset", session.execution_dialect.INDEX_OFFSET)
     lookup.set("source_offset", None)
+
+
+def _postgres_lower_position(array: exp.Expr, dim: int, one_based_pos: exp.Expr) -> exp.Expr:
+    """Offset a 1-based Spark position by `ARRAY_LOWER(array, dim)` for custom lower bounds."""
+    lower = exp.Anonymous(this="ARRAY_LOWER", expressions=[array.copy(), exp.Literal.number(dim)])
+    if one_based_pos.is_int:
+        delta = one_based_pos.to_py() - 1
+        if delta == 0:
+            return lower
+        return exp.Add(this=lower, expression=exp.Literal.number(delta))
+    delta_expr = exp.Sub(
+        this=exp.paren(one_based_pos.copy(), copy=False),
+        expression=exp.Literal.number(1),
+    )
+    return exp.Add(this=lower, expression=delta_expr)
+
+
+def _multidim_runtime_error(
+    array: exp.Expr, detail: str, ndims_expr: exp.Expr, session: _BaseSession
+) -> exp.Expr:
+    """Build a Postgres runtime error message for multidimensional arrays with unreliable attndims."""
+    col = array.sql(session.input_dialect)
+    prefix = (
+        f"SQLFrame Postgres runtime guard stopped this statement because `{col}` {detail} (ndims="
+    )
+    suffix = (
+        "). Rows from this statement were rolled back; if inside an open transaction, roll back "
+        "the transaction. Declare array dimensions on the table or use F.element_at() / explicit "
+        "Postgres indexing to avoid runtime aborts."
+    )
+    return exp.DPipe(
+        this=exp.DPipe(this=exp.Literal.string(prefix), expression=ndims_expr.copy()),
+        expression=exp.Literal.string(suffix),
+    )
+
+
+def _get_size_array(node: exp.Expr) -> t.Optional[exp.Expr]:
+    """Return the array argument of `size(v)` or `cardinality(v)` across SQLGlot versions."""
+    if isinstance(node, exp.ArraySize) or (
+        hasattr(exp, "Cardinality") and isinstance(node, exp.Cardinality)
+    ):
+        return node.this
+    if isinstance(node, exp.Anonymous) and node.name.upper() == "CARDINALITY" and node.expressions:
+        return node.expressions[0]
+    return None
 
 
 def _get_null_check(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
@@ -550,20 +670,16 @@ def _wrap_multidim_null_check(
     check_node.replace(exp.paren(case, copy=False))
 
 
-def _guard_multidim_subscript(lookup: exp.Bracket, array: exp.Expr, dims: int) -> None:
+def _guard_multidim_subscript(
+    lookup: exp.Bracket, array: exp.Expr, dims: int, session: _BaseSession
+) -> None:
     """
     Abort the statement atomically with 0 rows changed if a Postgres array with unreliable
     `attndims` actually has more than `dims` dimensions at runtime, while leaving 1D (or `dims`-D)
     arrays, NULL arrays, and empty arrays untouched.
     """
     ndims = exp.Anonymous(this="ARRAY_NDIMS", expressions=[array.copy()])
-    error_msg = exp.DPipe(
-        this=exp.DPipe(
-            this=exp.Literal.string(f"SQLFrame: array has more than {dims} dimension(s) (ndims="),
-            expression=ndims.copy(),
-        ),
-        expression=exp.Literal.string(")"),
-    )
+    error_msg = _multidim_runtime_error(array, f"has more than {dims} dimension(s)", ndims, session)
     guarded = exp.Case(
         ifs=[
             exp.If(
@@ -576,29 +692,56 @@ def _guard_multidim_subscript(lookup: exp.Bracket, array: exp.Expr, dims: int) -
     lookup.set("expressions", [guarded])
 
 
+def _get_unnest_arrays(select: exp.Select) -> t.List[exp.Expr]:
+    """Return array expressions passed to `UNNEST(...)` in a `SELECT`'s `FROM` or `JOIN` clauses."""
+    arrays: t.List[exp.Expr] = []
+    sources: t.List[exp.Expr] = []
+    if select.args.get("from_"):
+        sources.append(select.args["from_"])
+    sources.extend(select.args.get("joins") or [])
+    for source in sources:
+        for node in source.walk(prune=lambda n: isinstance(n, exp.Select)):
+            if isinstance(node, exp.Explode) and node.this is not None:
+                arrays.append(node.this)
+            elif isinstance(node, exp.Unnest) and node.expressions:
+                arrays.extend(node.expressions)
+    return arrays
+
+
 def _protect_postgres_multidimensional(
     checks: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr]]],
-    json_chains: t.Dict[int, t.Tuple[exp.Expr, exp.Expr, int, t.List[exp.Bracket]]],
+    json_chains: t.Dict[
+        int,
+        t.Tuple[
+            exp.Expr, t.List[exp.Bracket], t.List[t.List[exp.Bracket]], int, t.List[exp.Bracket]
+        ],
+    ],
     node_map: t.Dict[int, exp.Expr],
     session: _BaseSession,
 ) -> None:
     """
     Protect checked Postgres statements against arrays whose runtime dimensionality exceeds what
-    `pg_attribute.attndims` reports (CTAS, saveAsTable, LIKE, or 2D values inserted into `T[]`).
+    `pg_attribute.attndims` reports (CTAS, saveAsTable, LIKE, or 2D values inserted into `T[]`),
+    and adjust Postgres array subscripts for non-default lower bounds (`ARRAY_LOWER`).
     """
     size_nodes: t.List[exp.Expr] = []
     overlap_nodes: t.List[t.Tuple[exp.Expr, t.List[exp.Expr]]] = []
+    unnest_selects: t.List[t.Tuple[exp.Select, t.List[exp.Expr]]] = []
+    contains_nodes: t.List[t.Tuple[exp.Expr, exp.Expr]] = []
+    join_nodes: t.List[t.Tuple[exp.Expr, exp.Expr]] = []
     bracket_entries: t.List[
         t.Tuple[str, t.Any]
     ] = []  # ("json", ...) or ("array", (prepared_chain, typed_chain))
     seen_brackets: t.Set[int] = set()
+    seen_selects: t.Set[int] = set()
 
     for part, _ in checks:
         for node in part.walk():
+            size_arr = _get_size_array(node)
             if (
-                isinstance(node, exp.ArraySize)
-                and node.this.is_type(ARRAY)
-                and not _is_known_1d_array(node.this)
+                size_arr is not None
+                and size_arr.is_type(ARRAY)
+                and not _is_known_1d_array(size_arr)
             ):
                 prepared_node = node_map.get(id(node))
                 if prepared_node is not None:
@@ -616,6 +759,50 @@ def _protect_postgres_multidimensional(
                     ]
                     if ops:
                         overlap_nodes.append((prepared_node, ops))
+            elif isinstance(node, exp.Select) and id(node) not in seen_selects:
+                typed_arrs = [
+                    arr
+                    for arr in _get_unnest_arrays(node)
+                    if arr.is_type(ARRAY) and not _is_known_1d_array(arr)
+                ]
+                if typed_arrs:
+                    prepared_select = node_map.get(id(node))
+                    if isinstance(prepared_select, exp.Select):
+                        prep_arrs = _get_unnest_arrays(prepared_select)
+                        if prep_arrs:
+                            seen_selects.add(id(node))
+                            unnest_selects.append((prepared_select, prep_arrs))
+            elif (
+                isinstance(node, exp.ArrayContains)
+                and node.this.is_type(ARRAY)
+                and not _is_known_1d_array(node.this)
+            ):
+                prepared_node = node_map.get(id(node))
+                if isinstance(prepared_node, exp.ArrayContains):
+                    contains_nodes.append((prepared_node, prepared_node.this))
+            elif (
+                isinstance(node, exp.EQ)
+                and isinstance(node.expression, exp.Anonymous)
+                and node.expression.name.upper() == "ANY"
+                and node.expression.expressions
+                and node.expression.expressions[0].is_type(ARRAY)
+                and not _is_known_1d_array(node.expression.expressions[0])
+            ):
+                prepared_node = node_map.get(id(node))
+                if (
+                    isinstance(prepared_node, exp.EQ)
+                    and isinstance(prepared_node.expression, exp.Anonymous)
+                    and prepared_node.expression.expressions
+                ):
+                    contains_nodes.append((prepared_node, prepared_node.expression.expressions[0]))
+            elif (
+                isinstance(node, exp.ArrayToString)
+                and node.this.is_type(ARRAY)
+                and not _is_known_1d_array(node.this)
+            ):
+                prepared_node = node_map.get(id(node))
+                if isinstance(prepared_node, exp.ArrayToString):
+                    join_nodes.append((prepared_node, prepared_node.this))
             elif isinstance(node, exp.Bracket) and id(node) not in seen_brackets:
                 typed_chain = _get_chain(node)
                 seen_brackets.update(id(b) for b in typed_chain)
@@ -633,9 +820,11 @@ def _protect_postgres_multidimensional(
                             ("array", (t.cast(t.List[exp.Bracket], prepared_chain), typed_chain))
                         )
 
-    # Rewrite ArraySize & ArrayOverlaps first (innermost first) so outer lookups see updated ASTs.
+    # Rewrite size/cardinality, overlaps, unnest, contains, and join first (innermost first).
     for prepared_size in reversed(size_nodes):
-        arr = prepared_size.this
+        arr = _get_size_array(prepared_size)
+        if arr is None:
+            continue
         exact_size = exp.func(
             "COALESCE",
             exp.Anonymous(this="ARRAY_LENGTH", expressions=[arr.copy(), exp.Literal.number(1)]),
@@ -654,14 +843,8 @@ def _protect_postgres_multidimensional(
             if len(ndims_exprs) == 1
             else exp.func("COALESCE", *(nd.copy() for nd in ndims_exprs))
         )
-        err = exp.DPipe(
-            this=exp.DPipe(
-                this=exp.Literal.string(
-                    "SQLFrame: arrays_overlap on multidimensional array (ndims="
-                ),
-                expression=ndims_any,
-            ),
-            expression=exp.Literal.string(")"),
+        err = _multidim_runtime_error(
+            ops[0], "has more than 1 dimension(s) in `arrays_overlap`", ndims_any, session
         )
         guarded_overlap = exp.Case(
             ifs=[exp.If(this=cond, true=exp.cast(err, "boolean"))],
@@ -669,50 +852,146 @@ def _protect_postgres_multidimensional(
         )
         prepared_overlap.replace(exp.paren(guarded_overlap, copy=False))
 
+    for prepared_select, prep_arrs in reversed(unnest_selects):
+        cond = None
+        ndims_exprs = [exp.Anonymous(this="ARRAY_NDIMS", expressions=[a.copy()]) for a in prep_arrs]
+        for nd in ndims_exprs:
+            gt = exp.GT(this=nd, expression=exp.Literal.number(1))
+            cond = gt if cond is None else exp.Or(this=cond, expression=gt)
+        ndims_any = (
+            ndims_exprs[0].copy()
+            if len(ndims_exprs) == 1
+            else exp.func("COALESCE", *(nd.copy() for nd in ndims_exprs))
+        )
+        err = _multidim_runtime_error(
+            prep_arrs[0], "has more than 1 dimension(s) in `UNNEST`", ndims_any, session
+        )
+        guard_pred = exp.Case(
+            ifs=[exp.If(this=cond, true=exp.cast(err, "boolean"))],
+            default=exp.Boolean(this=True),
+        )
+        existing_where = prepared_select.args.get("where")
+        if existing_where is not None and existing_where.this is not None:
+            existing_where.set(
+                "this", exp.And(this=existing_where.this.copy(), expression=guard_pred)
+            )
+        else:
+            prepared_select.set("where", exp.Where(this=guard_pred))
+
+    for prepared_contains, arr in reversed(contains_nodes):
+        ndims = exp.Anonymous(this="ARRAY_NDIMS", expressions=[arr.copy()])
+        err = _multidim_runtime_error(
+            arr, "has more than 1 dimension(s) in `array_contains`", ndims, session
+        )
+        guarded_contains = exp.Case(
+            ifs=[
+                exp.If(
+                    this=exp.GT(this=ndims, expression=exp.Literal.number(1)),
+                    true=exp.cast(err, "boolean"),
+                )
+            ],
+            default=prepared_contains.copy(),
+        )
+        prepared_contains.replace(exp.paren(guarded_contains, copy=False))
+
+    for prepared_join, arr in reversed(join_nodes):
+        ndims = exp.Anonymous(this="ARRAY_NDIMS", expressions=[arr.copy()])
+        err = _multidim_runtime_error(
+            arr, "has more than 1 dimension(s) in `array_join`", ndims, session
+        )
+        guarded_join = exp.Case(
+            ifs=[
+                exp.If(
+                    this=exp.GT(this=ndims, expression=exp.Literal.number(1)),
+                    true=exp.cast(exp.cast(err, "int"), "text"),
+                )
+            ],
+            default=prepared_join.copy(),
+        )
+        prepared_join.replace(exp.paren(guarded_join, copy=False))
+
     # Process bracket chains innermost first so nested lookups (e.g. a[v[0]]) compose cleanly.
     for kind, payload in reversed(bracket_entries):
         if kind == "json":
-            replacement, first_result, max_dims, typed_chain = payload
+            replacement, first_array_brackets, all_array_brackets, max_dims, typed_chain = payload
             if _is_known_1d_array(typed_chain[0].this):
                 continue
-            first_chain = _get_chain(first_result)
-            array = _unwrap_parens(first_chain[0].this)
+            array = _unwrap_parens(first_array_brackets[0].this)
+            positions = [b.expressions[0].copy() for b in first_array_brackets]
+            for branch_brackets in all_array_brackets:
+                branch_arr = _unwrap_parens(branch_brackets[0].this)
+                for dim, bracket in enumerate(branch_brackets, 1):
+                    bracket.set(
+                        "expressions",
+                        [_postgres_lower_position(branch_arr, dim, bracket.expressions[0])],
+                    )
             null_check = (
                 _get_null_check(replacement) if all(_has_number(b) for b in typed_chain) else None
             )
             if null_check is not None:
                 check_node, is_null = null_check
-                positions = [b.expressions[0] for b in first_chain[:max_dims]]
                 _wrap_multidim_null_check(check_node, is_null, array, positions)
             else:
-                _guard_multidim_subscript(first_chain[max_dims - 1], array, max_dims)
+                _guard_multidim_subscript(
+                    first_array_brackets[max_dims - 1], array, max_dims, session
+                )
         else:
             prepared_chain, _ = payload
             for bracket in prepared_chain:
                 _ensure_one_based(bracket, session)
             array = _unwrap_parens(prepared_chain[0].this)
+            positions = [b.expressions[0].copy() for b in prepared_chain]
+            for dim, bracket in enumerate(prepared_chain, 1):
+                bracket.set(
+                    "expressions",
+                    [_postgres_lower_position(array, dim, bracket.expressions[0])],
+                )
             null_check = _get_null_check(prepared_chain[-1])
             if null_check is not None:
                 check_node, is_null = null_check
-                positions = [b.expressions[0] for b in prepared_chain]
                 _wrap_multidim_null_check(check_node, is_null, array, positions)
             else:
-                _guard_multidim_subscript(prepared_chain[-1], array, len(prepared_chain))
+                _guard_multidim_subscript(prepared_chain[-1], array, len(prepared_chain), session)
 
 
-def _normalize_whitespace_pattern(pattern: str) -> t.Optional[str]:
+def _rewrite_char_class(
+    inner: t.List[str], escape: str, neg_escape: str, chars: str
+) -> t.Optional[t.List[str]]:
+    if neg_escape in inner:
+        if inner == [neg_escape]:
+            return ["^", chars]
+        if inner == ["^", neg_escape]:
+            return [chars]
+        return None
+    if escape not in inner:
+        return inner
+    for idx, token in enumerate(inner):
+        if token != escape:
+            continue
+        is_range_end = idx >= 2 and inner[idx - 1] == "-" and not (idx == 2 and inner[0] == "^")
+        is_range_start = idx + 2 < len(inner) and inner[idx + 1] == "-"
+        if is_range_end or is_range_start:
+            return None
+    return [chars if tok == escape else tok for tok in inner]
+
+
+def _normalize_regex_pattern(pattern: str, is_duckdb: bool) -> t.Optional[str]:
     """
-    Rewrite `\\s` and `\\S` to Spark's exact ASCII whitespace class `[ \\t\\n\\x0b\\f\\r]`, so
-    DuckDB (which omits `\\x0b`) and Postgres (whose `\\s` is locale-dependent) match Spark.
-    Returns None if the pattern uses constructs that can't be safely rewritten.
+    Rewrite `\\s`/`\\S` (both engines) and `\\d`/`\\D` (Postgres) to Spark's exact ASCII classes
+    `[ \\t\\n\\x0b\\f\\r]` and `[0-9]` so DuckDB and Postgres match Spark across locales.
+    Returns None if the pattern needs no rewrite or uses constructs that can't be safely rewritten.
     """
     parts = PATTERN_PART.findall(pattern)
-    if not has_whitespace_class(parts):
+    needs_ws = has_whitespace_class(parts)
+    needs_digit = not is_duckdb and has_digit_class(parts)
+    if not (needs_ws or needs_digit):
         return None
     if any(part in ("\\Q", "[]", "[^]") for part in parts):
         return None
     unclassed = "".join(part for part in parts if not part.startswith(("[", "\\")))
-    if _UNSAFE_WHITESPACE_FLAGS.search(unclassed):
+    if CASE_INSENSITIVE.search(unclassed) or OTHER_FLAGS.search(unclassed):
+        return None
+    if not is_duckdb and LONG_HEX.search(pattern):
         return None
 
     rewritten: t.List[str] = []
@@ -721,33 +1000,71 @@ def _normalize_whitespace_pattern(pattern: str) -> t.Optional[str]:
             rewritten.append(f"[{_SPARK_WHITESPACE}]")
         elif part == "\\S":
             rewritten.append(f"[^{_SPARK_WHITESPACE}]")
+        elif not is_duckdb and part == "\\d":
+            rewritten.append(f"[{_SPARK_DIGITS}]")
+        elif not is_duckdb and part == "\\D":
+            rewritten.append(f"[^{_SPARK_DIGITS}]")
         elif part.startswith("["):
-            inner = re.findall(r"\\.|.", part[1:-1], re.DOTALL)
-            if "\\S" in inner:
-                if inner == ["\\S"]:
-                    rewritten.append(f"[^{_SPARK_WHITESPACE}]")
-                elif inner == ["^", "\\S"]:
-                    rewritten.append(f"[{_SPARK_WHITESPACE}]")
-                else:
-                    return None
-            elif "\\s" in inner:
-                for idx, token in enumerate(inner):
-                    if token != "\\s":
-                        continue
-                    is_range_end = (
-                        idx >= 2 and inner[idx - 1] == "-" and not (idx == 2 and inner[0] == "^")
-                    )
-                    is_range_start = idx + 2 < len(inner) and inner[idx + 1] == "-"
-                    if is_range_end or is_range_start:
-                        return None
-                rewritten.append(
-                    "[" + "".join(_SPARK_WHITESPACE if tok == "\\s" else tok for tok in inner) + "]"
-                )
-            else:
-                rewritten.append(part)
+            inner: t.Optional[t.List[str]] = re.findall(r"\\.|.", part[1:-1], re.DOTALL)
+            if inner is not None and needs_ws:
+                inner = _rewrite_char_class(inner, "\\s", "\\S", _SPARK_WHITESPACE)
+            if inner is not None and needs_digit:
+                inner = _rewrite_char_class(inner, "\\d", "\\D", _SPARK_DIGITS)
+            if inner is None:
+                return None
+            rewritten.append("[" + "".join(inner) + "]")
         else:
             rewritten.append(part)
     return "".join(rewritten)
+
+
+def _get_source_columns(
+    using: t.Optional[exp.Expr], schema: MappingSchema, engine: Dialect
+) -> t.List[t.Tuple[str, exp.Expr]]:
+    """Extract `(normalized_col_name, annotated_expr)` pairs from a MERGE USING source."""
+    if using is None:
+        return []
+    inner = using.this if isinstance(using, exp.Subquery) else using
+    if isinstance(inner, exp.Query):
+        return [
+            (_normalize(sel.alias_or_name, engine), sel.unalias())
+            for sel in inner.selects
+            if sel.alias_or_name
+        ]
+    if isinstance(inner, exp.Table):
+        cols = []
+        for col_name in schema.column_names(inner):
+            col_expr = exp.column(col_name)
+            col_expr.type = schema.get_column_type(inner, col_name)
+            cols.append((_normalize(col_name, engine), col_expr))
+        return cols
+    return []
+
+
+def _check_destination_type(
+    col_name: str,
+    target_type: t.Optional[exp.DataType],
+    typed_val: exp.Expr,
+    display_val: exp.Expr,
+    session: _BaseSession,
+    is_new: bool,
+    has_unknown_lookup: bool = False,
+) -> None:
+    if not target_type or target_type.is_type(UNKNOWN):
+        return
+    typed_val = typed_val.unalias()
+    if has_unknown_lookup and (not typed_val.type or typed_val.is_type(UNKNOWN)):
+        return
+    engine = session.execution_dialect
+    stored = exp.Cast(this=typed_val.copy(), to=target_type.copy())
+    difference = get_difference(stored, session)
+    if difference:
+        raise _refuse(
+            f"storing `{display_val.sql(session.input_dialect)}` into column `{col_name}` of type "
+            f"`{target_type.sql(engine)}` can have another result on {type(engine).__name__} than "
+            f"in Spark: {difference}. The statement could then write other rows or values."
+            + ("" if is_new else WAY_OUT)
+        )
 
 
 def _is_regex_list_function(node: exp.Expr) -> bool:
@@ -795,7 +1112,9 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         if isinstance(lookup, exp.Bracket)
     ]
     typed_parts = [get_parts(typed) for get_parts in (_get_conditions, _get_values)]
-    _annotate(typed, session)
+    value_targets = [col_name for col_name, _ in _get_value_assignments(statement)]
+    typed_using = typed.args.get("using")
+    schema, target_types = _annotate(typed, session)
 
     problems = [_set_type(lookup, typed_lookup, session) for lookup, typed_lookup in typed_lookups]
     if session._is_duckdb:
@@ -815,10 +1134,23 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 typed_lookup.meta[DIFFERENCE] = (
                     "positions start at 1 there, and SQLFrame only converts plain numbers"
                 )
-    json_chains: t.Dict[int, t.Tuple[exp.Expr, exp.Expr, int, t.List[exp.Bracket]]] = {}
+    json_chains: t.Dict[
+        int,
+        t.Tuple[
+            exp.Expr, t.List[exp.Bracket], t.List[t.List[exp.Bracket]], int, t.List[exp.Bracket]
+        ],
+    ] = {}
     for chain, typed_chain in reversed(chains):
-        replacement, first_result, max_dims = _look_up_json_in_array(chain, typed_chain, session)
-        json_chains[id(typed_chain[-1])] = (replacement, first_result, max_dims, typed_chain)
+        replacement, first_brackets, all_brackets, max_dims = _look_up_json_in_array(
+            chain, typed_chain, session
+        )
+        json_chains[id(typed_chain[-1])] = (
+            replacement,
+            first_brackets,
+            all_brackets,
+            max_dims,
+            typed_chain,
+        )
     conditions, values = (
         list(zip(get_parts(statement), get_parts(prepared), parts))
         for get_parts, parts in zip((_get_conditions, _get_values), typed_parts)
@@ -829,7 +1161,12 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
 
     # Values that are the same as before can still be wrong for the rows that a statement selects now.
     selects_new_rows = is_new or any(map(is_changed, conditions))
-    checked_values = [part for part in values if selects_new_rows or is_changed(part)]
+    checked_value_entries = [
+        (col_name, part)
+        for col_name, part in zip(value_targets, values)
+        if selects_new_rows or is_changed(part)
+    ]
+    checked_values = [part for _, part in checked_value_entries]
     checks = [(part, part) for *_, part in conditions if selects_new_rows or checked_values]
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
@@ -839,7 +1176,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             if _is_regex_list_function(node):
                 pattern = node.expression or node.expressions[1]
                 if pattern.is_string:
-                    normalized = _normalize_whitespace_pattern(pattern.name)
+                    normalized = _normalize_regex_pattern(pattern.name, session._is_duckdb)
                     if normalized is not None:
                         prepared_pattern = node_map.get(id(pattern))
                         if prepared_pattern is not None:
@@ -855,6 +1192,58 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 )
 
     problem = next(filter(None, problems), None)
+    if target_types:
+        has_unknown_lookup = bool(problem)
+        for col_name, (_, prepared_val, typed_val) in checked_value_entries:
+            if col_name is not None:
+                _check_destination_type(
+                    col_name,
+                    target_types.get(_normalize(col_name, engine)),
+                    typed_val,
+                    prepared_val,
+                    session,
+                    is_new,
+                    has_unknown_lookup,
+                )
+        has_update_all, has_insert_all = _get_star_assignments(statement)
+        if selects_new_rows and (has_update_all or has_insert_all):
+            src_cols = _get_source_columns(typed_using, schema, engine)
+            if has_update_all:
+                for src_name, src_expr in src_cols:
+                    _check_destination_type(
+                        src_name,
+                        target_types.get(src_name),
+                        src_expr,
+                        node_map.get(id(src_expr), src_expr),
+                        session,
+                        is_new,
+                        has_unknown_lookup,
+                    )
+            if has_insert_all:
+                target_items = list(target_types.items())
+                by_name = all(src_name in target_types for src_name, _ in src_cols)
+                pairs = (
+                    [
+                        (src_name, target_types[src_name], src_expr)
+                        for src_name, src_expr in src_cols
+                    ]
+                    if by_name
+                    else [
+                        (t_name, t_type, src_expr)
+                        for (t_name, t_type), (_, src_expr) in zip(target_items, src_cols)
+                    ]
+                )
+                for col_name, target_type, src_expr in pairs:
+                    _check_destination_type(
+                        col_name,
+                        target_type,
+                        src_expr,
+                        node_map.get(id(src_expr), src_expr),
+                        session,
+                        is_new,
+                        has_unknown_lookup,
+                    )
+
     if problem and is_new:
         raise _refuse(problem)
     if problem:
