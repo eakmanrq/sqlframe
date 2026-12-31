@@ -22,6 +22,8 @@ from tests.statement_checks import (
     READS_TYPES,
     check,
     check_floor_ceil,
+    check_integer_intermediates,
+    check_mixed_rounding,
     check_refused,
     check_rounding_precision,
     check_sibling_functions,
@@ -2790,6 +2792,42 @@ def test_rounding_precision(session, sent, fn):
     check_rounding_precision(session, sent, F, fn)
 
 
+def test_integer_intermediates(session, sent):
+    check_integer_intermediates(session, sent, F)
+
+
+def test_mixed_rounding(session, sent):
+    check_mixed_rounding(session, F)
+
+
+def test_nested_real_arrays(session, sent):
+    session._execute("""
+        CREATE TABLE nested_real(id INT, a INT[], m MAP(INT, INT), f REAL[][], d DOUBLE, x BOOLEAN);
+        INSERT INTO nested_real VALUES (1,[30],MAP {1:1},[[0.1]],0.1,NULL),
+            (2,[30],MAP {1:1},[[0.5]],0.5,NULL), (3,[7],MAP {1:1},[[0.1]],0.1,NULL)
+    """)
+    t = session.table("nested_real")
+    for comparison in (
+        t.f == F.array(F.array(t.d)),
+        F.array(F.array(t.d)) == t.f,
+        t.f.isin(F.array(F.array(t.d))),
+    ):
+        gate = (t.a[0] == 30) & (t.m[1] == 1)
+        t.update({"x": comparison}, where=gate).execute()
+        assert stored(session, "nested_real") == [(1, False), (2, True), (3, None)]
+    t.delete(gate & (t.id == 1) & F.array_contains(t.f, F.array(t.d))).execute()
+    assert stored(session, "nested_real") == [(1, False), (2, True), (3, None)]
+    t.update({"x": t.f == F.array(F.array(F.lit(0.1)))}, where=gate).execute()
+    assert stored(session, "nested_real") == [(1, False), (2, False), (3, None)]
+    check_stopped(
+        session,
+        sent,
+        "nested_real",
+        lambda: t.delete(gate & F.expr("f=array(array(0.1))")),
+        "float",
+    )
+
+
 def test_real_array_comparisons(session, sent):
     session._execute("""
         CREATE TABLE real_arrays(id INT, a INT[], m MAP(INT,INT), f REAL, fa REAL[], x BOOLEAN);
@@ -2819,19 +2857,13 @@ def test_real_array_comparisons(session, sent):
         lambda: F.array(t.f) == tenth,
         lambda: t.fa.isin(tenth),
     ):
-        if DUCKDB_VERSION < (2,):
-            check_stopped(session, sent, "real_arrays", lambda: t.delete(w & comparison()), "float")
-            check_stopped(
-                session,
-                sent,
-                "real_arrays",
-                lambda: t.update({"x": comparison()}, where=w),
-                "float",
-            )
-        else:
-            t.delete(w & comparison()).execute()
-            t.update({"x": comparison()}, where=w).execute()
-            assert stored(session, "real_arrays") == [(1, False), (2, False), (3, None)]
+        # Older DuckDB needs an explicit conversion of the REAL array, even
+        # when the other operand is already a Python DOUBLE.
+        sent.clear()
+        t.delete(w & comparison()).execute()
+        t.update({"x": comparison()}, where=w).execute()
+        assert stored(session, "real_arrays") == [(1, False), (2, False), (3, None)]
+        assert sum(sql.startswith(("DELETE", "UPDATE")) for sql in sent) == 2
     t.delete(w & F.array_contains(t.fa, 0.1)).execute()
     for test in (t.f == 0.1, F.array(t.f.cast("double")) == tenth):
         t.update({"x": test}, where=w).execute()

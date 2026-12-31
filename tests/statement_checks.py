@@ -134,6 +134,17 @@ def check_floor_ceil(session, sent, F, overflow):
             (99, -1),
         ]
 
+        # A LONG calculation needs an exact intermediate, but the DOUBLE
+        # destination and comparison must still accept native infinities.
+        df.update(
+            {"out_d": fn(df["v"]) + 1},
+            where=changing(df) & (fn(df["v"]) + 1 > 1e20),
+        ).execute()
+        assert [row for row in stored(session, "fc", "id,out_d") if row[0] in (1, 9, 99)] == [
+            (1, float("inf")),
+            (9, 1e30),
+            (99, -1),
+        ]
         df.update(
             {"out_i": fn(df["v"])}, where=changing(df) & df["id"].isin(3, 4, 5, 7, 11, 12)
         ).execute()
@@ -388,3 +399,110 @@ def check_rounding_precision(session, sent, F, fn):
         ).execute()
         assert sum(sql.startswith("MERGE") for sql in sent) == 1
         assert stored(session, "exact_dst", columns) == expected
+
+
+def check_integer_intermediates(session, sent, F):
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE precise(id INT, a INT[], {key}, b BIGINT, v DOUBLE PRECISION,
+            n DECIMAL(24,0), x BOOLEAN);
+        INSERT INTO precise VALUES
+            (1,ARRAY[30],{one},9007199254740993,9007199254740992,NULL,NULL),
+            (2,ARRAY[30],{one},-9007199254740993,-9007199254740992,NULL,NULL),
+            (3,ARRAY[30],{one},7,576460752303423616,NULL,NULL),
+            (4,ARRAY[7],{one},1,1,NULL,NULL),
+            (5,ARRAY[30],{one},9,'NaN',NULL,NULL),
+            (6,ARRAY[30],{one},8,NULL,NULL,NULL);
+        CREATE TABLE precise_dst AS SELECT id,n,x FROM precise WHERE id IN (1,4)
+    """)
+    t = session.table("precise")
+
+    def gate():
+        return (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+
+    t.delete(gate() & (F.floor(t.v) == t.b)).execute()
+    assert stored(session, "precise", "id") == [(i,) for i in range(1, 7)]
+
+    def values():
+        return {"x": t.b == F.ceil(t.v), "n": F.round(F.floor(t.v) + 1)}
+
+    expected = [
+        (1, 2**53 + 1, False),
+        (2, 1 - 2**53, False),
+        (3, 576460752303423617, False),
+        (4, None, None),
+        (5, 1, False),
+        (6, None, None),
+    ]
+    t.update(values(), where=gate()).execute()
+    assert stored(session, "precise", "id,n,x") == expected
+    dst = session.table("precise_dst")
+    if isinstance(dst, MergeSupportMixin):
+        dst.merge(
+            t,
+            dst.id == t.id,
+            [
+                WhenMatched(gate()).update(values()),
+                WhenNotMatched(gate()).insert({"id": t.id, **values()}),
+            ],
+        ).execute()
+        assert stored(session, "precise_dst", "id,n,x") == expected
+    for n in (
+        F.floor(F.ceil(t.b) + 0),
+        F.coalesce(t.b, F.floor(t.v)),
+        F.when(t.id == 0, F.ceil(t.v)).otherwise(t.b),
+    ):
+        t.update({"n": n}, where=gate()).execute()
+        assert stored(session, "precise", "id,n") == [
+            (1, 2**53 + 1),
+            (2, -(2**53 + 1)),
+            (3, 7),
+            (4, None),
+            (5, 9),
+            (6, 8),
+        ]
+    for n in (
+        F.round(F.floor(t.v) * 1),
+        F.round(F.coalesce(F.floor(t.v), t.id)),
+        F.expr("TRY_CAST(round(floor(v)+0) AS DECIMAL(24,0))"),
+    ):
+        t.update({"n": n}, where=gate() & (t.id == 3)).execute()
+        assert stored(session, "precise", "id,n")[2] == (3, 576460752303423616)
+    t.update({"n": F.expr("TRY_CAST(floor(v) AS DECIMAL(5,2))")}, where=gate()).execute()
+    assert stored(session, "precise", "id,n") == [
+        (1, None),
+        (2, None),
+        (3, None),
+        (4, None),
+        (5, 0),
+        (6, None),
+    ]
+
+
+def check_mixed_rounding(session, F):
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE mixed(id INT, a INT[], {key}, v DOUBLE PRECISION, n DECIMAL(28,2));
+        INSERT INTO mixed VALUES (1,ARRAY[30],{one},576460752303423616,NULL),
+            (2,ARRAY[30],{one},'NaN',NULL),(3,ARRAY[30],{one},NULL,NULL),
+            (4,ARRAY[30],{one},'9223372036854775808',NULL),
+            (5,ARRAY[30],{one},'-18446744073709551616',NULL),
+            (6,ARRAY[7],{one},2.5,NULL)
+    """)
+    t = session.table("mixed")
+    for n in (
+        F.when(t.id == 1, F.floor(t.v)).otherwise(F.round(t.v)),
+        F.when(t.id != 1, F.round(t.v)).otherwise(F.floor(t.v)),
+    ):
+        gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+        t.update({"n": n}, where=gate).execute()
+        assert stored(session, "mixed", "id,n") == [
+            (1, 576460752303423620),
+            (2, None),
+            (3, None),
+            (4, 9223372036854776000),
+            (5, -18446744073709552000),
+            (6, None),
+        ]
