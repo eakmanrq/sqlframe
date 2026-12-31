@@ -227,6 +227,15 @@ in a later assignment or merge clause. The `ValueError` identifies the expressio
 risk. A correction in one assignment triggers checks on the other assignments too. Reads and writes
 without a lookup correction keep their existing behavior.
 
+Array comparisons use the elements in order, independent of the PostgreSQL lower bound. This
+includes both sides of `IN` and `NOT IN`, set operations and grouping by a projected alias. For
+ambiguous star projections, specify the array columns explicitly.
+
+Unscaled rounding preserves exact BIGINT inputs. A `round` inside a CASE condition leaves integer
+result branches intact. An in-range whole floating result passes through an exact integer before
+conversion to NUMERIC. For `round(DOUBLE)` the conversion follows the significant digits observed
+with PySpark 4.3.0 on Java 17. A rounded DOUBLE NaN stores as NULL in NUMERIC.
+
 Scalar text comparisons follow the PostgreSQL collation. Unscaled `floor` and `ceil` map NaN to
 zero, preserve NULL and keep PostgreSQL results for infinities and values outside the signed
 64-bit range. Spark clamps these results to the nearest limit in non-ANSI mode and raises an

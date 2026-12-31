@@ -23,6 +23,7 @@ from tests.statement_checks import (
     check,
     check_floor_ceil,
     check_refused,
+    check_rounding_precision,
     check_sibling_functions,
     check_stopped,
     check_unicode_like,
@@ -2782,3 +2783,58 @@ def test_lower_in_mixed_stored_lookup(session, sent):
     check_stopped(
         session, sent, "nested", lambda: df.update({"x": value}, where=df["id"] == 1), "lower"
     )
+
+
+@pytest.mark.parametrize("fn", [F.floor, F.ceil, F.round])
+def test_rounding_precision(session, sent, fn):
+    check_rounding_precision(session, sent, F, fn)
+
+
+def test_real_array_comparisons(session, sent):
+    session._execute("""
+        CREATE TABLE real_arrays(id INT, a INT[], m MAP(INT,INT), f REAL, fa REAL[], x BOOLEAN);
+        INSERT INTO real_arrays VALUES (1,[30],MAP {1:1},0.1,[0.1],NULL),
+            (2,[30],MAP {1:1},0.5,[0.5],NULL), (3,[7],MAP {1:1},0.1,[0.1],NULL)
+    """)
+    t = session.table("real_arrays")
+    w = (t.a[0] == 30) & (t.m[1] == 1)
+    check_stopped(
+        session,
+        sent,
+        "real_arrays",
+        lambda: t.delete(w & F.expr("array_contains(fa,0.1)")),
+        "float",
+    )
+    check_stopped(
+        session,
+        sent,
+        "real_arrays",
+        lambda: t.update({"x": F.expr("array_contains(fa,0.1)")}, where=w),
+        "array_contains",
+    )
+    tenth = F.array(F.lit(0.1))
+    for comparison in (
+        lambda: t.fa == tenth,
+        lambda: tenth == t.fa,
+        lambda: F.array(t.f) == tenth,
+        lambda: t.fa.isin(tenth),
+    ):
+        if DUCKDB_VERSION < (2,):
+            check_stopped(session, sent, "real_arrays", lambda: t.delete(w & comparison()), "float")
+            check_stopped(
+                session,
+                sent,
+                "real_arrays",
+                lambda: t.update({"x": comparison()}, where=w),
+                "float",
+            )
+        else:
+            t.delete(w & comparison()).execute()
+            t.update({"x": comparison()}, where=w).execute()
+            assert stored(session, "real_arrays") == [(1, False), (2, False), (3, None)]
+    t.delete(w & F.array_contains(t.fa, 0.1)).execute()
+    for test in (t.f == 0.1, F.array(t.f.cast("double")) == tenth):
+        t.update({"x": test}, where=w).execute()
+        assert stored(session, "real_arrays") == [(1, False), (2, False), (3, None)]
+    t.update({"x": t.fa == F.array(F.lit(0.5))}, where=w).execute()
+    assert stored(session, "real_arrays") == [(1, False), (2, True), (3, None)]
