@@ -462,7 +462,7 @@ def _get_cast_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
                     return "`concat_ws` and `array_join` write `t` instead of `true`"
 
     if not is_duckdb and isinstance(node, exp.Round) and not node.args.get("decimals"):
-        if any(
+        if not _is_integer_result(node.this) and any(
             not x.is_number and x.is_type(*exp.DataType.FLOAT_TYPES)
             for x in _get_operands(node.this)
         ):
@@ -671,17 +671,30 @@ def _get_like_difference(node: exp.Expr, is_duckdb: bool) -> t.Optional[str]:
 
 
 def _array_elements(value: exp.Expr) -> t.List[exp.Expr]:
-    """Use the literal elements when possible, otherwise the declared element type."""
+    """Inspect leaves at every depth, including arrays built from stored arrays."""
     value = value.unnest()
     if isinstance(value, exp.Array):
-        return list(value.expressions)
-    if value.type and value.is_type(ARRAY):
-        return list(value.type.expressions)
-    return []
+        members = value.expressions
+    elif value.is_type(ARRAY):
+        dtype = value if isinstance(value, exp.DataType) else value.type
+        members = dtype.expressions if dtype else []
+    else:
+        return []
+    return [leaf for item in members for leaf in (_array_elements(item) or [item])]
 
 
-def _float_operands(node: exp.Expr) -> t.List[exp.Expr]:
-    """Operands that DuckDB can coerce to a common REAL before a comparison."""
+def _array_comparison(node: exp.Expr) -> t.List[exp.Expr]:
+    if isinstance(node, exp.ArrayContains):
+        return [node.this, node.expression]
+    return _get_compared_values(node)
+
+
+def _array_leaves(node: exp.Expr) -> t.List[exp.Expr]:
+    return [leaf for value in _array_comparison(node) for leaf in _array_elements(value)]
+
+
+def _result_inputs(node: exp.Expr) -> t.List[exp.Expr]:
+    """Only value arms contribute to the type of a conditional result."""
     if isinstance(node, exp.If):
         return [v for key in ("true", "false") if (v := node.args.get(key)) is not None]
     if isinstance(node, exp.Case):
@@ -689,6 +702,13 @@ def _float_operands(node: exp.Expr) -> t.List[exp.Expr]:
         if node.args.get("default"):
             results.append(node.args["default"])
         return results
+    return list(node.iter_expressions())
+
+
+def _float_operands(node: exp.Expr) -> t.List[exp.Expr]:
+    """Operands that DuckDB can coerce to a common REAL before a comparison."""
+    if isinstance(node, (exp.If, exp.Case)):
+        return _result_inputs(node)
     if isinstance(node, exp.ArrayContains):
         return [*_array_elements(node.this), node.expression]
     if isinstance(
@@ -792,8 +812,8 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
 def _get_duckdb_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) -> t.Optional[str]:
     name = _get_name(node)
     compared = _get_compared_values(node)
-    elements = [element for value in compared for element in _array_elements(value)]
-    if any(x.is_type(TYPE.FLOAT) for x in elements):
+    elements = _array_leaves(node)
+    if any(x.is_type(TYPE.FLOAT) for x in elements) and not node.meta.get("widened_arrays"):
         # Before DuckDB 2 even a Python double in an array may be narrowed to REAL.
         old = _get_duckdb_version() < (2,)
         if any(
@@ -1014,10 +1034,8 @@ def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
         and not isinstance(value.expressions[0], exp.Slice)
         and isinstance(transform := value.this.unnest(), exp.Transform)
         and isinstance(transform.expression, exp.Lambda)
-        and isinstance(
-            result := transform.expression.this.unnest(), (exp.Floor, exp.Ceil, exp.Round)
-        )
-        and _is_whole(result)
+        and _is_whole(result := transform.expression.this.unnest())
+        and any(isinstance(x, (exp.Floor, exp.Ceil, exp.Round)) for x in _get_operands(result))
     ):
         return [result]
     if isinstance(value, exp.Column):
@@ -1037,20 +1055,32 @@ def _get_operands(number: exp.Expr) -> t.Iterator[exp.Expr]:
     yield number
     types = (TYPE.DATE, TYPE.DECIMAL, *INTEGERS, *exp.DataType.FLOAT_TYPES, TYPE.UNKNOWN)
     if isinstance(number, RETURNS_OPERAND) and (not number.type or number.is_type(*types)):
-        if isinstance(number, exp.If):
-            operands = [x for k in ("true", "false") if (x := number.args.get(k)) is not None]
-        elif isinstance(number, exp.Case):
-            operands = [
-                if_.args["true"]
-                for if_ in number.args.get("ifs", ())
-                if if_.args.get("true") is not None
-            ]
-            if (default := number.args.get("default")) is not None:
-                operands.append(default)
-        else:
-            operands = list(number.iter_expressions())
-        for operand in operands:
+        for operand in _result_inputs(number):
             yield from _get_operands(operand)
+
+
+def _rounding_input(node: exp.Expr) -> exp.Expr:
+    # SQLFrame implements PostgreSQL round(x) as ROUND(CAST(x AS NUMERIC)).
+    if (
+        isinstance(node, exp.Round)
+        and type(node.this) is exp.Cast
+        and node.this.to == exp.DataType.build("decimal")
+    ):
+        return node.this.this
+    return node.this
+
+
+def _is_integer_result(value: exp.Expr) -> bool:
+    """Does Spark keep an integer type, even where the engine infers DOUBLE?"""
+    value = value.unalias().unnest()
+    if isinstance(value, (exp.Floor, exp.Ceil)):
+        return _is_whole(value) and not _rounding_input(value).is_type(TYPE.DECIMAL)
+    if isinstance(value, exp.Round):
+        return _is_whole(value) and _is_integer_result(_rounding_input(value))
+    if isinstance(value, (*CHOOSES, exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)):
+        args = _result_inputs(value)
+        return bool(args) and all(isinstance(x, exp.Null) or _is_integer_result(x) for x in args)
+    return value.is_type(*INTEGERS) and _is_whole(value) and not _is_double(value)
 
 
 def _is_double(value: exp.Expr) -> bool:
