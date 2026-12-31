@@ -1,6 +1,7 @@
 # This code is based on code from Apache Spark under the license found in the LICENSE file located in the 'sqlframe' folder.
 
 import copy
+import re
 import typing as t
 
 import sqlglot
@@ -422,6 +423,24 @@ def _aggregate_is_null_preserving(
     return aggregate, is_null
 
 
+def _pivot_label_name(val: exp.Expr) -> t.Optional[str]:
+    if isinstance(val, exp.PivotAlias):
+        return val.alias or None
+    if isinstance(val, exp.Paren):
+        return _pivot_label_name(val.this)
+    if isinstance(val, exp.Null):
+        return "null"
+    if isinstance(val, exp.Boolean):
+        return "true" if val.this else "false"
+    if isinstance(val, exp.Literal):
+        return val.name
+    if isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal):
+        return f"-{val.this.name}"
+    if isinstance(val, exp.Cast):
+        return _pivot_label_name(val.this)
+    return None
+
+
 def _pivot_value_entries(
     pivot: exp.Pivot,
 ) -> t.Optional[t.Tuple[exp.Expr, t.List[t.Tuple[exp.Expr, str]]]]:
@@ -432,21 +451,12 @@ def _pivot_value_entries(
         return None
     entries: t.List[t.Tuple[exp.Expr, str]] = []
     for val in field.expressions:
-        if isinstance(val, exp.PivotAlias) and val.alias:
-            entries.append((val.this, val.alias))
-        elif isinstance(val, exp.Literal):
-            entries.append((val, val.name))
-        elif isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal):
-            entries.append((val, f"-{val.this.name}"))
-        else:
+        label = _pivot_label_name(val)
+        if label is None:
             return None
+        val_expr = val.this if isinstance(val, exp.PivotAlias) else val
+        entries.append((val_expr, label))
     return field.this, entries
-
-
-def _pivot_match_condition(key_expr: exp.Expr, val_expr: exp.Expr) -> exp.Expr:
-    if isinstance(val_expr, exp.Null):
-        return key_expr.copy().is_(exp.null())
-    return exp.EQ(this=key_expr.copy(), expression=val_expr.copy())
 
 
 def _top_level_aggregates(node: exp.Expr) -> t.List[exp.Expr]:
@@ -482,36 +492,32 @@ def _top_level_aggregates(node: exp.Expr) -> t.List[exp.Expr]:
     return aggs
 
 
-def _attach_filter_to_aggregates(expr: exp.Expr, condition: exp.Expr) -> exp.Expr:
-    copy_expr = expr.copy()
-    if isinstance(copy_expr, exp.AggFunc):
-        return exp.Filter(this=copy_expr, expression=exp.Where(this=condition.copy()))
-    for agg in _top_level_aggregates(copy_expr):
-        if agg is copy_expr:
-            return exp.Filter(this=copy_expr, expression=exp.Where(this=condition.copy()))
-        if isinstance(agg.parent, exp.Filter) and agg.arg_key == "this":
-            where = agg.parent.args.get("expression")
-            if isinstance(where, exp.Where) and where.this is not None:
-                where.set("this", exp.and_(where.this.copy(), condition.copy()))
-            else:
-                agg.parent.set("expression", exp.Where(this=condition.copy()))
-        else:
-            agg.replace(exp.Filter(this=agg.copy(), expression=exp.Where(this=condition.copy())))
-    return copy_expr
-
-
-def _column_inside_pivot_subquery_or_lambda(column: exp.Column, pivot: exp.Pivot) -> bool:
+def _column_inside_pivot_subquery_or_lambda(column: exp.Column, root: exp.Expr) -> bool:
     if not column.parts or not isinstance(column.parts[0], exp.Identifier):
         return True
     lead = column.parts[0].name
     node: t.Optional[exp.Expr] = column.parent
-    while node is not None and node is not pivot:
+    while node is not None and node is not root:
         if isinstance(node, exp.Query):
             return True
         if isinstance(node, exp.Lambda) and any(p.name == lead for p in node.expressions):
             return True
         node = node.parent
     return False
+
+
+def _strip_parent_qualifier(node: exp.Expr, parent_name: str) -> exp.Expr:
+    copy_node = node.copy()
+    if not parent_name:
+        return copy_node
+    for col in copy_node.find_all(exp.Column):
+        if _column_inside_pivot_subquery_or_lambda(col, copy_node):
+            continue
+        if col.db and not col.catalog and col.db.lower() == parent_name:
+            col.set("db", None)
+        elif col.table and not col.db and not col.catalog and col.table.lower() == parent_name:
+            col.set("table", None)
+    return copy_node
 
 
 def _pivot_excluded_columns(pivot: exp.Pivot, parent: exp.Expr) -> t.List[exp.Column]:
@@ -545,16 +551,25 @@ def _pivot_excluded_columns(pivot: exp.Pivot, parent: exp.Expr) -> t.List[exp.Co
     return excluded
 
 
-def desugar_pivot_to_group_by_all(
+def wrap_pivot_preserving_native(
     pivot: exp.Pivot,
-    build_cell: t.Callable[[exp.Expr, str, exp.Expr], t.Tuple[exp.Expr, str]],
+    inner_agg_exprs: t.Sequence[exp.Expr],
+    build_post_projections: t.Callable[
+        [t.Sequence[t.Tuple[str, str]], t.Sequence[str]],
+        t.Sequence[t.Tuple[exp.Expr, str]],
+    ],
 ) -> bool:
     """
-    Rewrite a PIVOT into `SELECT * EXCLUDE (<used_cols>), <filtered_aggs> FROM <source> GROUP BY ALL`.
+    Wrap a DuckDB PIVOT while preserving native PIVOT execution semantics (key-type coercion,
+    null-safe matching, dynamic `pivot_filter_threshold` switching, and single-pass wide pivots)
+    and preventing grouping columns from ever colliding with generated pivot output names.
 
-    Because every pivot output is computed directly with `FILTER (WHERE ...)` and aliased only to
-    its public name, no synthetic internal column names exist and grouping columns can never collide
-    with generated names.
+    Grouping columns are bijectively prefixed via `COLUMNS(* EXCLUDE (<used_cols>)) AS "<P>\\0"`
+    before the native PIVOT (where `<P>` is chosen so no pivot output starts with `<P>`), post-pivot
+    expressions project the final public names excluding internal pivot columns, and an outer
+    `SELECT COLUMNS('^(?s:<P>(.*)|(.+))$') AS "\\1\\2"` unwraps every grouping column while leaving
+    all public pivot outputs intact — working identically for 0, 1, or many grouping columns and
+    for empty tables without any sentinel column.
     """
     parent = pivot.parent
     if not isinstance(parent, (exp.Table, exp.Subquery)):
@@ -567,20 +582,22 @@ def desugar_pivot_to_group_by_all(
         return False
     key_expr, entries = parsed
 
-    group = pivot.args.get("group")
-    if isinstance(group, exp.Group) and group.expressions:
-        group_exprs = [expr.copy() for expr in group.expressions]
-        projections: t.List[exp.Expr] = [expr.copy() for expr in group.expressions]
-    else:
-        group_exprs = [exp.Var(this="ALL")]
-        excluded = _pivot_excluded_columns(pivot, parent)
-        projections = [exp.Star(except_=excluded) if excluded else exp.Star()]
+    bucket_aliases = [f"_v{i}" for i in range(len(entries))]
+    agg_aliases = [f"_p{i}" for i in range(len(inner_agg_exprs))]
+    buckets = [(v_alias, pub_prefix) for v_alias, (_, pub_prefix) in zip(bucket_aliases, entries)]
+    post_specs = list(build_post_projections(buckets, agg_aliases))
+    if not post_specs:
+        return False
 
-    for val_expr, prefix in entries:
-        cond = _pivot_match_condition(key_expr, val_expr)
-        for aggregation in pivot.expressions:
-            cell_expr, public_name = build_cell(aggregation, prefix, cond)
-            projections.append(exp.alias_(cell_expr, exp.to_identifier(public_name, quoted=True)))
+    output_names_lower = [
+        *(f"{v}_{a}".lower() for v in bucket_aliases for a in agg_aliases),
+        *(pub_name.lower() for _, pub_name in post_specs),
+    ]
+    group_prefix = "__g_"
+    suffix_idx = 0
+    while any(name.startswith(group_prefix) for name in output_names_lower):
+        group_prefix = f"__g{suffix_idx}_"
+        suffix_idx += 1
 
     idx = pivots.index(pivot)
     before_pivots = pivots[:idx]
@@ -595,10 +612,80 @@ def desugar_pivot_to_group_by_all(
     else:
         outer_alias = exp.TableAlias(this=exp.to_identifier("_pivot_wrapper", quoted=True))
 
+    parent_name = parent.alias_or_name.lower()
+    used_cols = _pivot_excluded_columns(pivot, parent)
     inner_parent = parent.copy()
     inner_parent.set("pivots", before_pivots or None)
-    wrapper_select = exp.select(*projections).from_(inner_parent).group_by(*group_exprs)
-    wrapper = exp.Subquery(this=wrapper_select, alias=outer_alias, pivots=after_pivots or None)
+
+    group = pivot.args.get("group")
+    inner_group: t.Optional[exp.Group] = None
+    if isinstance(group, exp.Group) and group.expressions:
+        prefixed_group_projs: t.List[exp.Expr] = []
+        inner_group_refs: t.List[exp.Expr] = []
+        for g_expr in group.expressions:
+            g_name = f"{group_prefix}{g_expr.alias_or_name}"
+            g_id = exp.to_identifier(g_name, quoted=True)
+            prefixed_group_projs.append(exp.alias_(g_expr.copy(), g_id))
+            inner_group_refs.append(exp.column(g_name, quoted=True))
+        inner_select = exp.select(*prefixed_group_projs, *[c.copy() for c in used_cols]).from_(
+            inner_parent
+        )
+        inner_group = exp.Group(expressions=inner_group_refs)
+    else:
+        star_expr = exp.Star(except_=used_cols) if used_cols else exp.Star()
+        prefixed_groups = exp.alias_(
+            exp.Anonymous(this="COLUMNS", expressions=[star_expr]),
+            exp.to_identifier(f"{group_prefix}\\0", quoted=True),
+        )
+        inner_select = exp.select(prefixed_groups, *[c.copy() for c in used_cols]).from_(
+            inner_parent
+        )
+
+    pivot_aggs = [
+        exp.alias_(
+            _strip_parent_qualifier(agg_expr, parent_name),
+            exp.to_identifier(a_alias, quoted=True),
+        )
+        for agg_expr, a_alias in zip(inner_agg_exprs, agg_aliases)
+    ]
+    pivot_in_vals = [
+        exp.PivotAlias(
+            this=val_expr.copy(),
+            alias=exp.to_identifier(v_alias, quoted=True),
+        )
+        for v_alias, (val_expr, _) in zip(bucket_aliases, entries)
+    ]
+    inner_pivot = exp.Pivot(
+        expressions=pivot_aggs,
+        fields=[
+            exp.In(this=_strip_parent_qualifier(key_expr, parent_name), expressions=pivot_in_vals)
+        ],
+        group=inner_group,
+    )
+    pivoted_subquery = exp.Subquery(this=inner_select, pivots=[inner_pivot])
+
+    internal_cols = [
+        exp.column(f"{v_alias}_{a_alias}", quoted=True)
+        for v_alias in bucket_aliases
+        for a_alias in agg_aliases
+    ]
+    middle_select = exp.select(
+        exp.Star(except_=internal_cols),
+        *[
+            exp.alias_(expr, exp.to_identifier(pub_name, quoted=True))
+            for expr, pub_name in post_specs
+        ],
+    ).from_(pivoted_subquery)
+
+    unwrap_regex = f"^(?s:{re.escape(group_prefix)}(.*)|(.+))$"
+    outer_select = exp.select(
+        exp.alias_(
+            exp.Anonymous(this="COLUMNS", expressions=[exp.Literal.string(unwrap_regex)]),
+            exp.to_identifier("\\1\\2", quoted=True),
+        )
+    ).from_(exp.Subquery(this=middle_select))
+
+    wrapper = exp.Subquery(this=outer_select, alias=outer_alias, pivots=after_pivots or None)
     parent.replace(wrapper)
     return True
 
@@ -684,11 +771,8 @@ def _zero_fallback_for_count(aggregation: exp.Expr, aggregate: exp.Expr) -> t.Op
     return copy_body
 
 
-def _is_duckdb_pivot_first_type_expr(agg_expr: exp.Expr) -> exp.Expr:
-    # FILTER (WHERE FALSE) keeps the exact DuckDB aggregate result type while evaluating
-    # user expressions (including volatile sequences) zero times and using zero internal aliases.
-    probe = _attach_filter_to_aggregates(agg_expr.unalias(), exp.false())
-    typeof = exp.Anonymous(this="TYPEOF", expressions=[probe])
+def _is_duckdb_pivot_first_type(col_name: str) -> exp.Expr:
+    typeof = exp.Anonymous(this="TYPEOF", expressions=[exp.column(col_name, quoted=True)])
     return exp.or_(
         exp.In(
             this=typeof,
@@ -742,8 +826,8 @@ def _wrap_unresolved_pivot_with_typeof(
         id(agg): (agg, node, count_expr, name) for agg, node, count_expr, name in rewritable_counts
     }
     has_types = bool(types and len(types) == len(pivot.expressions))
-    specs_by_id: t.Dict[int, t.Tuple[str, t.Optional[exp.Expr], bool]] = {}
-    unknown_aggs: t.List[exp.Expr] = []
+    specs: t.List[t.Tuple[exp.Expr, str, t.Optional[exp.Expr], bool]] = []
+    unknown_indices: t.List[int] = []
     for i, aggregation in enumerate(pivot.expressions):
         is_unknown = (
             not has_types or types[i] is None or types[i].is_type(exp.DataType.Type.UNKNOWN)  # type: ignore[index]
@@ -756,67 +840,72 @@ def _wrap_unresolved_pivot_with_typeof(
             fallback = _zero_fallback_for_count(aggregation, aggregate)
             if fallback is None:
                 return False
-            specs_by_id[id(aggregation)] = (suffix, fallback, is_unknown)
+            specs.append((aggregation, suffix, fallback, is_unknown))
             if is_unknown:
-                unknown_aggs.append(aggregation)
+                unknown_indices.append(i)
         elif is_unknown:
             suffix = _unknown_sibling_suffix(aggregation)
             if not suffix:
                 return False
-            specs_by_id[id(aggregation)] = (suffix, None, True)
-            unknown_aggs.append(aggregation)
+            specs.append((aggregation, suffix, None, True))
+            unknown_indices.append(i)
         else:
-            specs_by_id[id(aggregation)] = (_known_sibling_suffix(aggregation), None, False)
+            specs.append((aggregation, _known_sibling_suffix(aggregation), None, False))
 
-    if not unknown_aggs:
+    if not unknown_indices:
         return False
 
     if not rewrite:
         return True
 
-    typeof_conds = [_is_duckdb_pivot_first_type_expr(agg) for agg in unknown_aggs]
-    pivot_first_cond = typeof_conds[0]
-    for cond in typeof_conds[1:]:
-        pivot_first_cond = exp.and_(pivot_first_cond, cond)
-
-    def build_cell(aggregation: exp.Expr, prefix: str, cond: exp.Expr) -> t.Tuple[exp.Expr, str]:
-        public_suffix, fallback, _ = specs_by_id[id(aggregation)]
-        public_name = f"{prefix}_{public_suffix}"
+    inner_agg_exprs: t.List[exp.Expr] = []
+    for aggregation, _, fallback, _ in specs:
         if fallback is not None:
             _, aggregate, count_expr, _ = counts_by_id[id(aggregation)]
-            filtered_count = _attach_filter_to_aggregates(count_expr, cond)
-            body = aggregation.unalias()
-            fallback_case = (
-                exp.case().when(pivot_first_cond.copy(), exp.null()).else_(fallback.copy())
-            )
-            if body is aggregate:
-                return exp.Coalesce(this=filtered_count, expressions=[fallback_case]), public_name
-            if type(body) is exp.Cast and body.this is aggregate:
-                wrapped = exp.Cast(this=filtered_count, to=body.to.copy())
-                return exp.Coalesce(this=wrapped, expressions=[fallback_case]), public_name
-            body_copy = body.copy()
-            for node in list(body_copy.find_all(type(aggregate))):
-                if node == aggregate:
-                    node.replace(exp.column("e"))
-                    break
-            e_col = exp.column("e")
-            case_expr = (
-                exp.case()
-                .when(e_col.is_(exp.null()).not_(), body_copy)
-                .when(pivot_first_cond.copy(), exp.null())
-                .else_(fallback.copy())
-            )
-            comp = exp.Comprehension(
-                this=case_expr,
-                expression=exp.to_identifier("e"),
-                iterator=exp.func("LIST_PACK", filtered_count),
-            )
-            arr = exp.Bracket(this=exp.Var(this=""), expressions=[comp], offset=1)
-            return exp.func("LIST_EXTRACT", arr, exp.Literal.number(1)), public_name
+            inner_agg_exprs.append(count_expr.copy())
+        else:
+            inner_agg_exprs.append(aggregation.unalias().copy())
 
-        return _attach_filter_to_aggregates(aggregation.unalias(), cond), public_name
+    def build_post_projections(
+        buckets: t.Sequence[t.Tuple[str, str]],
+        agg_aliases: t.Sequence[str],
+    ) -> t.Sequence[t.Tuple[exp.Expr, str]]:
+        first_v = buckets[0][0]
+        typeof_conds = [
+            _is_duckdb_pivot_first_type(f"{first_v}_{agg_aliases[i]}") for i in unknown_indices
+        ]
+        pivot_first_cond = typeof_conds[0]
+        for cond in typeof_conds[1:]:
+            pivot_first_cond = exp.and_(pivot_first_cond, cond)
 
-    return desugar_pivot_to_group_by_all(pivot, build_cell)
+        projections: t.List[t.Tuple[exp.Expr, str]] = []
+        for v_alias, pub_prefix in buckets:
+            for (aggregation, public_suffix, fallback, _), a_alias in zip(specs, agg_aliases):
+                col_ref = exp.column(f"{v_alias}_{a_alias}", quoted=True)
+                public_name = f"{pub_prefix}_{public_suffix}"
+                if fallback is not None:
+                    _, aggregate, _, _ = counts_by_id[id(aggregation)]
+                    body = aggregation.unalias()
+                    if body is aggregate:
+                        present_expr: exp.Expr = col_ref.copy()
+                    else:
+                        present_expr = body.copy()
+                        for node in list(present_expr.find_all(type(aggregate))):
+                            if node == aggregate:
+                                node.replace(col_ref.copy())
+                                break
+                    expr: exp.Expr = (
+                        exp.case()
+                        .when(col_ref.is_(exp.null()).not_(), present_expr)
+                        .when(pivot_first_cond.copy(), exp.null())
+                        .else_(fallback.copy())
+                    )
+                else:
+                    expr = col_ref
+                projections.append((expr, public_name))
+        return projections
+
+    return wrap_pivot_preserving_native(pivot, inner_agg_exprs, build_post_projections)
 
 
 def use_spark_nulls_in_pivots(
