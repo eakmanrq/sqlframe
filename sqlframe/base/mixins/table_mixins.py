@@ -79,7 +79,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
         self_expr = self.expression.ctes[0].this.args["from_"].this
 
         condition = self._ensure_where_condition(where)
-        update_set = self._ensure_and_normalize_update_set(set_)
+        update_set = self._ensure_and_normalize_update_set(set_, condition)
         update_expr = exp.Update(
             this=self_expr,
             expressions=[
@@ -97,6 +97,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
     def _ensure_and_normalize_update_set(
         self,
         set_: t.Dict[t.Union[Column, str], t.Union[Column, "ColumnOrLiteral", exp.Expression]],
+        condition: exp.Expr,
     ) -> t.Dict[str, exp.Expression]:
         self_name = self.expression.ctes[0].this.args["from_"].this.alias_or_name
         update_set = {}
@@ -109,7 +110,19 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
 
             val_column: Column = self._ensure_and_normalize_col(val)
             for col_expr in val_column.expression.find_all(exp.Column):
-                if col_expr.table == self.expression.args["from_"].this.alias_or_name:
+                # F.expr("sin(v)") leaves v unqualified. Bind only real target columns,
+                # outside subqueries, so the statement checker can inspect the function.
+                local_input = (
+                    not col_expr.table
+                    and self.session._is_duckdb
+                    and col_expr.name in self._columns
+                    and not col_expr.find_ancestor(exp.Query, exp.Lambda)
+                    and (condition.find(exp.Bracket) or val_column.expression.find(exp.Bracket))
+                )
+                if (
+                    local_input
+                    or col_expr.table == self.expression.args["from_"].this.alias_or_name
+                ):
                     col_expr.set("table", exp.to_identifier(self_name))
                 else:
                     raise ValueError(

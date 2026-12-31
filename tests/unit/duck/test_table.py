@@ -2675,3 +2675,42 @@ def test_duckdb_unverified_stored_values_refused_before_dml(session, sent):
 
 def test_duckdb_floor_ceil_extremes_and_bigint_overflow(session, sent):
     check_floor_ceil(session, sent, F, duckdb.ConversionException)
+
+
+def test_update_sql_expressions_with_unqualified_target_columns(session, sent):
+    _create_function_table(session)
+    t = session.table("fn_values")
+    before = stored(session, "fn_values", "*")
+    for expr, condition, name in [
+        ("sin(v)", "a[0] = 30 AND m[1] = 1", "sin"),
+        ("abs(my_udf(a[0] + m[1]))", "id = 1", "my_udf"),
+        ("same(v)", "a[0] = 30 AND m[1] = 1", "same"),
+    ]:
+        sent.clear()
+        with pytest.raises(
+            ValueError, match=f"no rows were changed.*`{name}`.*for affected stored values"
+        ):
+            t.update({"x": F.lit(5), "out_d": F.expr(expr)}, where=F.expr(condition)).execute()
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "fn_values", "*") == before
+    t.update({"out_d": F.expr("floor(v)")}, where=F.expr("a[0] = 30 AND m[1] = 1")).execute()
+    assert stored(session, "fn_values", "id, out_d") == [(1, 2), (2, 4), (9, 0)]
+
+
+def test_unix_seconds_element_at_stored_value(session, sent):
+    session._execute(
+        "CREATE TABLE seconds_input AS SELECT 1 AS id, 0 AS x, [30] AS a, "
+        "MAP([1],[1]) AS m, [TIMESTAMP '2024-01-05 00:00:01.7'] AS ts"
+    )
+    t = session.table("seconds_input")
+    before = stored(session, "seconds_input", "*")
+    sent.clear()
+    with pytest.raises(
+        ValueError, match="no rows were changed.*`unix_seconds`.*for affected stored values"
+    ):
+        t.update(
+            {"x": F.unix_seconds(F.element_at(t["ts"], 1)) + 0},
+            where=(t["a"][0] == 30) & (t["m"][1] == 1),
+        ).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "seconds_input", "*") == before
