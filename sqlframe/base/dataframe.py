@@ -1106,8 +1106,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     self.display_name_mapping[column_name], quoted=True
                 )
                 display_name_identifier._meta = {"case_sensitive": True, **(column._meta or {})}
-                select_expression.expressions[index] = exp.alias_(
-                    column.unalias(), display_name_identifier, quoted=True
+                select_expression.set(
+                    "expressions",
+                    exp.alias_(column.unalias(), display_name_identifier, quoted=True),
+                    index=index,
                 )
 
     def _get_expressions(

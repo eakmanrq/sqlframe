@@ -524,6 +524,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         preserve_bracket_offsets = (
             dialect.INDEX_OFFSET != 0 and expression.find(exp.Bracket) is not None
         )
+        preserve_duckdb_qualify = (
+            self._is_duckdb
+            and isinstance(dialect, sqlglot.dialects.DuckDB)
+            and expression.find(exp.Qualify) is not None
+        )
         own_names: t.Dict[str, str] = {}
         if not preserve_nested_ctes and not preserve_bracket_offsets:
             if has_nested_ctes and self._is_duckdb:
@@ -535,7 +540,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 own_names = {
                     cte.alias: cte.args["own_name"] for cte in expression.find_all(exp.CTE)
                 }
-            elif isinstance(sqlQuery, str):
+            elif isinstance(sqlQuery, str) and not preserve_duckdb_qualify:
                 expression = sqlglot.parse_one(
                     normalize_string(sqlQuery, from_dialect=dialect, is_query=True), read=dialect
                 )
@@ -567,11 +572,13 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         if preserve_nested_ctes:
             # The SQLGlot generator hoists nested CTEs, which changes their scope.
             expression = normalize_identifiers(expression.copy(), dialect=self.input_dialect)
-        elif preserve_bracket_offsets:
-            # Retain bracket indices and source offsets until DataFrame SQL generation, where
-            # qualification and temp-view expansion have resolved container types.
-            expression = normalize_identifiers(expression.copy(), dialect=dialect)
-            expression = normalize_identifiers(expression, dialect=self.input_dialect)
+        elif preserve_bracket_offsets or preserve_duckdb_qualify:
+            # Retain bracket indices/source offsets and DuckDB QUALIFY clauses until DataFrame
+            # SQL generation instead of round-tripping through Spark (which lowers QUALIFY to an
+            # outer WHERE that reads SELECT aliases instead of input columns).
+            if not own_names:
+                expression = normalize_identifiers(expression.copy(), dialect=dialect)
+                expression = normalize_identifiers(expression, dialect=self.input_dialect)
         else:
             expression = sqlglot.parse_one(
                 normalize_string(
