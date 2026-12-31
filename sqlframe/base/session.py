@@ -17,7 +17,6 @@ from sqlglot.dialects.dialect import DialectType, NormalizationStrategy
 from sqlglot.expressions import parse_identifier
 from sqlglot.helper import ensure_list, seq_get
 from sqlglot.optimizer import RULES as OPTIMIZER_RULES
-from sqlglot.optimizer import optimize
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify as qualify_func
 from sqlglot.optimizer.qualify_columns import (
@@ -28,6 +27,7 @@ from sqlglot.schema import MappingSchema
 from sqlframe.base.catalog import _BaseCatalog
 from sqlframe.base.dataframe import BaseDataFrame
 from sqlframe.base.normalize import normalize_dict
+from sqlframe.base.optimizer import optimize
 from sqlframe.base.readerwriter import _BaseDataFrameReader, _BaseDataFrameWriter
 from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parameters
 from sqlframe.base.table import _BaseTable
@@ -725,6 +725,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         expression: exp.Expr,
         dialect: t.Optional[Dialect] = None,
         quote_identifiers: bool = True,
+        output_dialect: t.Optional[Dialect] = None,
     ) -> exp.Expr:
         dialect = dialect or self.input_dialect
         normalize_identifiers(expression, dialect=dialect)
@@ -736,6 +737,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         return optimize(
             expression,
             dialect=dialect,
+            engine=output_dialect or self._engine_dialect,
             schema=self.catalog._schema,
             infer_schema=True,
             quote_identifiers=quote_identifiers,
@@ -811,6 +813,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
     @property
     def _is_standalone(self) -> bool:
         return False
+
+    @property
+    def _engine_dialect(self) -> Dialect:
+        """The dialect of the engine. The user runs the SQL of a standalone session."""
+        return self.output_dialect if self._is_standalone else self.execution_dialect
 
     class Builder:
         SQLFRAME_INPUT_DIALECT_KEY = "sqlframe.input.dialect"

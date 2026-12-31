@@ -26,7 +26,9 @@ from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
 from sqlframe.base.catalog import Column as CatalogColumn
+from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.operations import Operation, operation
+from sqlframe.base.origin import Origin, add_hidden_columns, get_output_name, set_new_id
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
     parenthesize_bitwise_not,
@@ -144,6 +146,68 @@ def _copy_sharing_ctes(expression: EXPRESSION) -> EXPRESSION:
     shared_with.parent = copied
     shared_with.arg_key = "with_"
     return copied
+
+
+def _missing_node_safeguards(target: exp.Expression, source: exp.Expression) -> t.Dict[str, bool]:
+    """Safeguard metadata present on `source` that `target` does not already have."""
+    updates: t.Dict[str, bool] = {}
+    for key in ("is_changed", "repeats_columns"):
+        if source.meta.get(key) and not target.meta.get(key):
+            updates[key] = True
+    if isinstance(source, exp.Order) and isinstance(target, exp.Order):
+        if (
+            "is_plain" in source.meta
+            and not source.meta["is_plain"]
+            and target.meta.get("is_plain", True)
+        ):
+            updates["is_plain"] = False
+        if source.meta.get("is_unsupported") and not target.meta.get("is_unsupported"):
+            updates["is_unsupported"] = True
+    return updates
+
+
+def _preserve_cte_safeguards(existing_cte: exp.CTE, cte: exp.CTE) -> exp.CTE:
+    """Keep optimizer and ordering safeguards from either copy of a reused CTE without mutating shared ASTs."""
+    incoming_nodes = list(cte.this.find_all(exp.Order, exp.Query))
+    has_incoming_changed = any(node.meta.get("is_changed") for node in incoming_nodes)
+    has_incoming_repeats = any(node.meta.get("repeats_columns") for node in incoming_nodes)
+    has_incoming_order_flags = any(
+        isinstance(node, exp.Order)
+        and (
+            ("is_plain" in node.meta and not node.meta["is_plain"])
+            or node.meta.get("is_unsupported")
+        )
+        for node in incoming_nodes
+    )
+    if not (has_incoming_changed or has_incoming_repeats or has_incoming_order_flags):
+        return existing_cte
+
+    existing_nodes = list(existing_cte.this.find_all(exp.Order, exp.Query))
+    node_updates = [
+        (index, updates)
+        for index, (existing_node, incoming_node) in enumerate(zip(existing_nodes, incoming_nodes))
+        if type(existing_node) is type(incoming_node)
+        and (updates := _missing_node_safeguards(existing_node, incoming_node))
+    ]
+    needs_root_changed = has_incoming_changed and not any(
+        node.meta.get("is_changed") for node in existing_nodes
+    )
+    needs_root_repeats = has_incoming_repeats and not any(
+        node.meta.get("repeats_columns") for node in existing_nodes
+    )
+    if not node_updates and not needs_root_changed and not needs_root_repeats:
+        return existing_cte
+
+    merged = existing_cte.copy()
+    merged_nodes = list(merged.this.find_all(exp.Order, exp.Query))
+    for index, updates in node_updates:
+        merged_nodes[index].meta.update(updates)
+    root = merged.this.unnest()
+    if has_incoming_changed and not any(node.meta.get("is_changed") for node in merged_nodes):
+        root.meta["is_changed"] = True
+    if has_incoming_repeats and not any(node.meta.get("repeats_columns") for node in merged_nodes):
+        root.meta["repeats_columns"] = True
+    return merged
 
 
 class OpenAIMode(enum.Enum):
@@ -284,6 +348,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     ):
         self.session = session
         self.expression: exp.Select = expression
+        if "id" not in expression.meta:
+            set_new_id(expression)
         self.branch_id = branch_id or self.session._random_branch_id
         self.sequence_id = sequence_id or self.session._random_sequence_id
         self.join_on_uuid = join_on_uuid or str(uuid4())
@@ -306,6 +372,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         column_name = f"{self.branch_id}.{column_name}"
         col = col_func(column_name)
         col.expression.meta["join_on_uuid"] = self.join_on_uuid
+        # The field of a struct can be around the column
+        column = col.expression.find(exp.Column)
+        if column and column.table:
+            column.meta["origin"] = Origin(self.expression, column.parts[1:])
         return col
 
     def __copy__(self):
@@ -689,10 +759,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             replaced_cte_names = {}
             for index, cte in enumerate(ctes):
                 if replaced_cte_names:
-                    cte = cte.transform(replace_id_value, replaced_cte_names)
+                    cte = t.cast(exp.CTE, cte.transform(replace_id_value, replaced_cte_names))
                 if cte.alias_or_name in existing_cte_names:
-                    existing_cte = next(
-                        c for c in existing_ctes if c.alias_or_name == cte.alias_or_name
+                    existing_cte_index, existing_cte = next(
+                        (i, c)
+                        for i, c in enumerate(existing_ctes)
+                        if c.alias_or_name == cte.alias_or_name
                     )
                     if self._create_hash_from_expression(
                         existing_cte.this
@@ -700,7 +772,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         "sequence_id"
                     ) == cte.args.get("sequence_id"):
                         # Same content and same origin: this is a common ancestor CTE shared by
-                        # both branches — reuse the existing one instead of creating a duplicate.
+                        # both branches — reuse the existing one instead of creating a duplicate,
+                        # preserving optimizer safeguards from either branch on a private copy.
+                        merged_cte = _preserve_cte_safeguards(existing_cte, cte)
+                        if merged_cte is not existing_cte:
+                            existing_ctes[existing_cte_index] = merged_cte
                         continue
                     if cte is ctes[index]:
                         # Other DataFrames may share this CTE, so rename a copy. The copy goes
@@ -862,6 +938,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         optimize: bool = False,
         openai_config: t.Optional[OpenAIConfig] = None,
         quote_identifiers: bool = True,
+        output_dialect: t.Optional[Dialect] = None,
     ) -> t.List[exp.Expr]:
         df = self._resolve_pending_hints()
         select_expressions = df._get_select_expressions()
@@ -875,7 +952,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             if optimize:
                 select_expression = t.cast(
                     exp.Select,
-                    self.session._optimize(select_expression, quote_identifiers=quote_identifiers),
+                    self.session._optimize(
+                        select_expression,
+                        quote_identifiers=quote_identifiers,
+                        output_dialect=output_dialect,
+                    ),
                 )
             elif openai_config:
                 qualify(
@@ -1041,7 +1122,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             openai_config = OpenAIConfig.from_dict(t.cast(t.Dict[str, t.Any], openai_config))
         results = []
         for expression in self._get_expressions(
-            optimize=optimize, openai_config=openai_config, quote_identifiers=quote_identifiers
+            optimize=optimize,
+            openai_config=openai_config,
+            quote_identifiers=quote_identifiers,
+            output_dialect=dialect,
         ):
             sql = self.session._to_sql(
                 expression,
@@ -1191,6 +1275,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         expression = _copy_sharing_ctes(self.expression).select(
             *[x.expression for x in columns], copy=False, **kwargs
         )
+        set_new_id(expression)
         return self.copy(expression=expression, **kwargs)
 
     @operation(Operation.NO_OP)
@@ -1204,7 +1289,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 if expression.alias_or_name == self.sequence_id:
                     expression.set("this", Column.ensure_col(new_sequence_id).expression)
         df.session._add_alias_to_mapping(name, new_sequence_id)
-        return df._convert_leaf_to_cte(sequence_id=new_sequence_id)
+        df = df._convert_leaf_to_cte(sequence_id=new_sequence_id)
+        df.expression.ctes[-1].set("alias_name", df.session._normalize_string(name))
+        return df
 
     @operation(Operation.WHERE)
     def where(self, column: t.Union[Column, str, bool], **kwargs) -> Self:
@@ -1415,6 +1502,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             join_expression.ctes[-1].alias,
         )
         join_expression = join_expression.join(effective_join_alias, join_type=join_type)
+        set_new_id(join_expression.args["joins"][-1])
         self_columns = self._get_outer_select_columns(join_expression)
         other_columns = self._get_outer_select_columns(other_df.expression)
         join_columns = self._ensure_and_normalize_cols(on)
@@ -1493,10 +1581,36 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         return new_df
 
+    def _move_projection_to_cte(self, hidden: t.List[exp.Expr]) -> t.Tuple[Self, t.List[str]]:
+        """Move the projection to a CTE that has some hidden columns, too. This also returns their names."""
+        expression = _copy_sharing_ctes(self.expression)
+        names = [name.lower() for name in expression.named_selects]
+        taken_names = get_names(expression.selects)
+        aliases: t.Dict[str, exp.Identifier] = {}
+        selects: t.List[exp.Expr] = []
+
+        def add_name(name: str) -> str:
+            name = find_new_name(taken_names, name)
+            taken_names.add(name)
+            return name
+
+        for select in expression.selects:
+            if names.count(select.alias_or_name.lower()) > 1:
+                # The columns of a CTE need different names
+                name = add_name("__column__")
+                aliases[name] = get_output_name(select)
+                select = exp.alias_(select.unalias(), name)
+            selects.append(select)
+        expression.set("expressions", selects)
+        hidden_columns = {add_name("__hidden__"): column for column in hidden}
+        df = self.copy(expression=expression)._convert_leaf_to_cte()
+        add_hidden_columns(df.expression.args["with_"], {df.latest_cte_name: hidden_columns})
+        return df._with_aliases(aliases) if aliases else df, list(hidden_columns)
+
     @operation(Operation.ORDER_BY)
     def orderBy(
         self,
-        *cols: t.Union[str, Column],
+        *cols: t.Union[str, Column, t.List[t.Union[str, Column]]],
         ascending: t.Optional[t.Union[t.Any, t.List[t.Any]]] = None,
     ) -> Self:
         """
@@ -1504,10 +1618,30 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         has irregular behavior and can result in runtime errors. Users shouldn't be mixing the two anyways so this
         is unlikely to come up.
         """
-        columns = self._ensure_and_normalize_cols(cols)
-        pre_ordered_col_indexes = [
-            i for i, col in enumerate(columns) if isinstance(col.expression, exp.Ordered)
-        ]
+        from sqlframe.base.ordering import OrderResolver, has_no_effect
+
+        order = self.expression.args.get("order")
+        unsorted_df = self
+        if order:
+            # Like in Spark, this replaces the earlier order
+            unsorted_df = self.copy(expression=order.meta["unsorted"].query)
+            # It's still the same DataFrame for the columns that come from it
+            unsorted_df.join_on_uuid = self.join_on_uuid
+        resolver = OrderResolver(unsorted_df, replaces_order=bool(order))
+        is_unsupported = False
+        try:
+            df, columns = resolver.resolve(cols)
+        except UnsupportedOperationError:
+            if not resolver.is_plain:
+                raise
+            # A plain sort uses the name of the column then, even if it belongs to another one here
+            df, columns = self, self._ensure_and_normalize_cols(cols)
+            is_unsupported = True
+        if not resolver.is_plain and resolver.has_unsupported_limit():
+            raise UnsupportedOperationError(
+                "Cannot sort like this after a `limit()` that chose its rows by a column that isn't available"
+                " anymore. Keep that column under another name to sort by it."
+            )
         if ascending is None:
             ascending = [True] * len(columns)
         elif not isinstance(ascending, list):
@@ -1516,7 +1650,16 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         assert len(columns) == len(ascending), (
             "The length of items in ascending must equal the number of columns provided"
         )
-        col_and_ascending = list(zip(columns, ascending))
+        col_and_ascending = [
+            # Every function has an alias, which SQL doesn't allow in an ordering
+            ((col.asc() if asc else col.desc()) if col.is_alias else col, asc)
+            for col, asc in zip(columns, ascending)
+            if not has_no_effect(col.expression, is_changed=df is not unsorted_df)
+        ]
+        columns = [col for col, _ in col_and_ascending]
+        pre_ordered_col_indexes = [
+            i for i, col in enumerate(columns) if isinstance(col.expression, exp.Ordered)
+        ]
         order_by_columns = [
             (
                 sqlglot.parse_one(
@@ -1529,7 +1672,22 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             )
             for i, (col, asc) in enumerate(col_and_ascending)
         ]
-        return self.copy(expression=self.expression.order_by(*order_by_columns))
+        if not order_by_columns:
+            result = self.copy()
+            if resolver.is_changed:
+                result.expression.meta["is_changed"] = True
+            return result
+        expression = df.expression.order_by(*order_by_columns)
+        expression.args["order"].meta["unsorted"] = Origin(unsorted_df.expression, ())
+        expression.args["order"].meta.update(
+            is_plain=resolver.is_plain,
+            is_unsupported=is_unsupported,
+            is_changed=resolver.is_changed and not is_unsupported,
+        )
+        if df is not unsorted_df:
+            # The changed sort can read the same column as the projection
+            expression.meta["repeats_columns"] = True
+        return df.copy(expression=expression)
 
     sort = orderBy
 
@@ -2316,11 +2474,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
         selects = []
         for value in value_columns:
+            value_expression = value.alias(valueColumnName).expression
+            # It has the values of other columns, too
+            set_new_id(value_expression)
             selects.append(
                 exp.select(
                     *[x.expression for x in id_columns],
                     F.lit(value.alias_or_name).alias(variableColumnName).expression,
-                    value.alias(valueColumnName).expression,
+                    value_expression,
                 ).from_(df.expression.ctes[-1].alias_or_name)
             )
         unioned_expression = functools.reduce(lambda x, y: x.union(y, distinct=False), selects)
