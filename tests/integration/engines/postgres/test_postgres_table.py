@@ -3,6 +3,8 @@ Which rows and values UPDATE, DELETE and MERGE write if they look something up i
 The expected rows are written by hand.
 """
 
+import datetime
+import re
 from importlib.metadata import version
 
 import psycopg2
@@ -2068,9 +2070,10 @@ def test_pg_runtime_guard_transaction_and_sequence_effects(postgres_session):
     t = postgres_session.table("m2d_tx")
     with pytest.raises(
         psycopg2.errors.InvalidTextRepresentation,
-        match="SQLFrame Postgres runtime guard.*v.*roll back.*F.element_at",
-    ):
+        match="SQLFrame Postgres runtime guard.*v.*roll back",
+    ) as err:
         t.delete(changed_lookups(t) & (F.coalesce(t["v"][0], F.lit(99)) == 99)).execute()
+    assert "F.element_at" not in str(err.value)
 
     # The open transaction is aborted until rolled back.
     with pytest.raises(psycopg2.errors.InFailedSqlTransaction):
@@ -2176,11 +2179,11 @@ UNVERIFIED_PG_CONDITIONS = {
     "log(2, k)": (lambda t: F.log(2.0, t["k"]) > 0, "log"),
     "log2": (lambda t: F.log2(t["k"]) > 0, "log"),
     "log10": (lambda t: F.log10(t["k"]) > 0, "log"),
-    "dayofweek Sunday": (lambda t: F.dayofweek(t["dt"]) > 1, "extract(isodow)"),
-    "months_between": (lambda t: F.months_between(t["d2"], t["d1"]) < 1, "extract(month)"),
+    "dayofweek Sunday": (lambda t: F.dayofweek(t["dt"]) > 1, "dayofweek"),
+    "months_between": (lambda t: F.months_between(t["d2"], t["d1"]) < 1, "months_between"),
     "age SQL": (lambda t: F.expr("age(d2, d1) IS NOT NULL"), "age"),
     "rint(2.5)": (lambda t: F.rint(t["v"]) == 3, "`rint`"),
-    "typeof": (lambda t: F.typeof(t["id"]) != "int", "pg_typeof"),
+    "typeof": (lambda t: F.typeof(t["id"]) != "int", "typeof"),
     "hashtext": (lambda t: F.expr("hashtext(s) != 0"), "hashtext"),
     "md5": (lambda t: F.md5(t["s"]) != "", "md5"),
     "custom UDF": (lambda t: F.expr("my_pg_udf(id) > 0"), "my_pg_udf"),
@@ -2189,19 +2192,19 @@ UNVERIFIED_PG_CONDITIONS = {
     "signum(NaN)": (lambda t: F.signum(t["v"]) == 0, "sign"),
     "overlay": (lambda t: F.overlay(t["s"], F.lit("XY"), F.lit(2), F.lit(-1)) == "aXY", "overlay"),
     "endswith": (lambda t: F.endswith(t["s"], F.lit("%")), "endswith"),
-    "locate(pos=0)": (lambda t: F.locate("a", t["s"], 0) == 1, "str_position"),
-    "date_format(SSS)": (lambda t: F.date_format(t["dt"], "SSS") == "000", "time_to_str"),
-    "to_date(fmt)": (lambda t: F.to_date(t["s"], "dd-MM-yyyy").isNotNull(), "ts_or_ds_to_date"),
+    "locate(pos=0)": (lambda t: F.locate("a", t["s"], 0) == 1, "locate"),
+    "date_format(SSS)": (lambda t: F.date_format(t["dt"], "SSS") == "000", "date_format"),
+    "to_date(fmt)": (lambda t: F.to_date(t["s"], "dd-MM-yyyy").isNotNull(), "to_date"),
     "to_timestamp(fmt)": (
         lambda t: F.to_timestamp(t["s"], "yyyy-MM-dd").isNotNull(),
-        "str_to_time",
+        "to_timestamp",
     ),
     "unix_timestamp": (
         lambda t: F.unix_timestamp(F.lit("5.1.2024"), "d.M.yyyy") > t["id"],
         "extract(epoch)",
     ),
-    "date_trunc": (lambda t: F.date_trunc("week", t["dt"]) == t["dt"], "timestamp_trunc"),
-    "get_json_object": (lambda t: F.get_json_object(t["s"], "$.a").isNull(), "json_extract"),
+    "date_trunc": (lambda t: F.date_trunc("week", t["dt"]) == t["dt"], "date_trunc"),
+    "get_json_object": (lambda t: F.get_json_object(t["s"], "$.a").isNull(), "get_json_object"),
     "upper(eszett)": (lambda t: F.upper(t["s"]) == "SS", "upper"),
     "upper(non-ascii)": (lambda t: F.upper(t["s"]) == "É", "upper"),
     "lower(turkish-I)": (lambda t: F.lower(t["s"]) == "i", "lower"),
@@ -2210,7 +2213,7 @@ UNVERIFIED_PG_CONDITIONS = {
         "extract(epoch)",
     ),
     "year(string)": (lambda t: F.expr("year(s) = 2024"), "is a date there"),
-    "date_add(string)": (lambda t: F.expr("date_add(s, 1) > dt"), "ts_or_ds_add"),
+    "date_add(string)": (lambda t: F.expr("date_add(s, 1) > dt"), "date_add"),
 }
 
 
@@ -2237,7 +2240,7 @@ def test_pg_unverified_function_in_merge_source_is_refused(postgres_session, mon
     before = stored(postgres_session, "pg_fn_t", "*")
     filtered_src = src.where(changed_lookups(src) & (F.dayofweek(src["dt"]) > 1))
     sent.clear()
-    with pytest.raises(ValueError, match="no rows were changed.*isodow"):
+    with pytest.raises(ValueError, match="no rows were changed.*dayofweek"):
         target.merge(
             filtered_src,
             target["id"] == filtered_src["id"],
@@ -2262,7 +2265,7 @@ def test_pg_text_order_follows_database_locale_and_keeps_function_guards(
     # Text ordering exception does NOT waive unverified-function safeguards in the same statement.
     _create_pg_fn_policy_table(postgres_session, "pg_ord_guard")
     for cond, reason in [
-        (lambda t: (t["s"] > "a") & (F.dayofweek(t["dt"]) > 1), "extract(isodow)"),
+        (lambda t: (t["s"] > "a") & (F.dayofweek(t["dt"]) > 1), "dayofweek"),
         (lambda t: (t["s"] > "a") & F.expr("my_pg_udf(id) > 0"), "my_pg_udf"),
     ]:
         check_refused(
@@ -2296,3 +2299,507 @@ def test_pg_verified_controls_and_unaffected_writes_still_run(postgres_session):
         where=(F.element_at(t["a"], 1) == 30) & (F.rint(t["v"]) == 3) & (t["id"] == 1),
     ).execute()
     assert stored(postgres_session, "pg_unaff") == [(1, 7), (2, 0), (3, 0), (4, 0), (9, 0)]
+
+
+def test_review_pg_round_double_and_floor_ceil_nan_match_spark(postgres_session, monkeypatch):
+    sent = record_sql(postgres_session, monkeypatch)
+
+    # round(double) near 2.5, 0.5, and at 16 digits must match Spark (not 15-digit NUMERIC cast).
+    for tbl, col_vals, cond, expected_deleted in [
+        ("pg_rn1", ("2.4999999999999996", "5.5"), lambda t: F.round(t["v"]) > 2, [2]),
+        ("pg_rn2", ("0.49999999999999994", "5.5"), lambda t: F.round(t["v"]) == 0, [1]),
+        (
+            "pg_rn3",
+            ("1234567890123456", "5.5"),
+            lambda t: F.round(t["v"]) == 1234567890123456,
+            [1],
+        ),
+        (
+            "pg_rn4",
+            ("1234567890123456", "5.5"),
+            lambda t: F.round(t["v"], 0) == 1234567890123456,
+            [1],
+        ),
+        ("pg_fn1", ("'NaN'", "5.5"), lambda t: F.floor(t["v"]) > 2, [2]),
+        ("pg_fn2", ("'NaN'", "5.5"), lambda t: F.floor(t["v"]) == 0, [1]),
+        ("pg_fn3", ("'NaN'", "5.5"), lambda t: F.ceil(t["v"]) >= 3, [2]),
+    ]:
+        postgres_session._execute(
+            f"CREATE TABLE {tbl} (id INT, x INT, a INT[], j JSONB, v FLOAT8); "
+            f"INSERT INTO {tbl} VALUES "
+            f"(1, 0, ARRAY[30, 10], '[\"one\"]'::JSONB, {col_vals[0]}), "
+            f"(2, 0, ARRAY[30, 10], '[\"one\"]'::JSONB, {col_vals[1]}), "
+            f"(3, 0, ARRAY[7, 10], '[\"two\"]'::JSONB, {col_vals[0]})"
+        )
+        df = postgres_session.table(tbl)
+        df.delete(changed_lookups(df) & cond(df)).execute()
+        remaining = [r[0] for r in stored(postgres_session, tbl, "id")]
+        assert remaining == [i for i in (1, 2, 3) if i not in expected_deleted], tbl
+
+    # Stored floor(NaN) / round(2.4999999999999996) / round(1234567890123456) into DOUBLE & INT.
+    postgres_session._execute(
+        "CREATE TABLE pg_rn_val (id INT, out_n INT, out_d FLOAT8, a INT[], j JSONB, v FLOAT8); "
+        "INSERT INTO pg_rn_val VALUES "
+        "(1, 0, 0.0, ARRAY[30, 10], '[\"one\"]'::JSONB, 'NaN'), "
+        "(2, 0, 0.0, ARRAY[30, 10], '[\"one\"]'::JSONB, 2.4999999999999996), "
+        "(3, 0, 0.0, ARRAY[7, 10], '[\"two\"]'::JSONB, 'NaN')"
+    )
+    df = postgres_session.table("pg_rn_val")
+    df.update(
+        {"out_n": F.floor(df["v"]) + 0, "out_d": F.ceil(df["v"]) + 0},
+        where=changed_lookups(df),
+    ).execute()
+    assert stored(postgres_session, "pg_rn_val", "id, out_n, out_d") == [
+        (1, 0, 0.0),
+        (2, 2, 3.0),
+        (3, 0, 0.0),
+    ]
+
+    # Non-zero scale round(double, 1) and scaled floor/ceil must be refused before DML.
+    postgres_session._execute(
+        "CREATE TABLE pg_rn_ref (id INT, x INT, a INT[], j JSONB, v FLOAT8); "
+        "INSERT INTO pg_rn_ref VALUES (1, 0, ARRAY[30], '[\"one\"]'::JSONB, 1234567890123456)"
+    )
+    for cond, reason in [
+        (lambda t: F.round(t["v"], 1) == 1234567890123456, "`round`"),
+        (lambda t: F.expr("floor(v, 1) > 0"), "scale"),
+        (lambda t: F.expr("ceil(v, 1) > 0"), "scale"),
+    ]:
+        check_refused(
+            postgres_session,
+            sent,
+            "pg_rn_ref",
+            lambda t, c=cond: changed_lookups(t) & c(t),
+            reason,
+        )
+
+
+def test_review_pg_stored_values_fractional_seconds_and_domains_refused(
+    postgres_session, monkeypatch
+):
+    sent = record_sql(postgres_session, monkeypatch)
+    postgres_session._execute("DROP DOMAIN IF EXISTS pg_pos_int2 CASCADE")
+    postgres_session._execute("DROP DOMAIN IF EXISTS pg_pos_int CASCADE")
+    postgres_session._execute("CREATE DOMAIN pg_pos_int AS INT CHECK (VALUE >= 0)")
+    postgres_session._execute("CREATE DOMAIN pg_pos_int2 AS pg_pos_int")
+    postgres_session._execute(
+        "CREATE TABLE pg_sv ("
+        "id INT, out_n INT, out_d FLOAT8, out_s TEXT, dom pg_pos_int, dom2 pg_pos_int2, "
+        "a INT[], j JSONB, d DATE, e DATE, ts TIMESTAMP, s TEXT)"
+    )
+    postgres_session._cur.executemany(
+        "INSERT INTO pg_sv VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        [
+            (
+                1,
+                0,
+                0.0,
+                "",
+                0,
+                0,
+                [30, 10],
+                '["one"]',
+                "2024-01-07",
+                "2024-02-15",
+                "2024-01-01 10:00:59.9",
+                "a_b",
+            ),
+            (
+                2,
+                0,
+                0.0,
+                "",
+                0,
+                0,
+                [30, 10],
+                '["one"]',
+                "2024-01-08",
+                "2024-03-05",
+                "2024-01-01 10:00:10.0",
+                "c_d",
+            ),
+            (
+                3,
+                0,
+                0.0,
+                "",
+                0,
+                0,
+                [7, 10],
+                '["two"]',
+                "2024-01-07",
+                "2024-02-15",
+                "2024-01-01 10:00:59.9",
+                "a_b",
+            ),
+        ],
+    )
+    before = stored(postgres_session, "pg_sv", "*")
+    # Hand-register the table containing custom Postgres DOMAIN columns (even with a stale/wrong
+    # type for `dom` and `dom2`); prepare_statement must resolve live base types via pg_type.
+    postgres_session.catalog.add_table(
+        "pg_sv",
+        {
+            "id": "int",
+            "out_n": "int",
+            "out_d": "double",
+            "out_s": "string",
+            "dom": "double",
+            "dom2": "double",
+            "a": "array<int>",
+            "j": "jsonb",
+            "d": "date",
+            "e": "date",
+            "ts": "timestamp",
+            "s": "string",
+        },
+    )
+    df = postgres_session.table("pg_sv")
+
+    # Confirmed Spark-differing stored values, fractional seconds in sums, and domain destinations.
+    refused_updates = [
+        ({"out_n": F.dayofweek(df["d"]) + 0}, "`dayofweek`"),
+        ({"out_d": F.months_between(df["e"], df["d"]) + 0}, "`months_between`"),
+        ({"out_n": F.second(df["ts"]) + 0}, "`second`"),
+        ({"out_n": F.minute(df["ts"]) * 60 + F.second(df["ts"])}, "`second`"),
+        ({"out_s": F.upper(df["s"])}, "`upper`"),
+        ({"out_s": F.initcap(df["s"])}, "`initcap`"),
+        ({"out_s": F.date_format(df["ts"], "SSS")}, "`date_format`"),
+        ({"out_s": F.date_format(df["ts"], "h a")}, "`date_format`"),
+        ({"out_s": F.typeof(df["id"])}, "`typeof`"),
+        ({"out_s": F.base64(df["s"])}, "`base64`"),
+        ({"out_s": F.format_number(df["out_d"], 0)}, "`format_number`"),
+        ({"dom": df["a"][0] / 4}, "rounds a fraction"),
+        ({"dom2": df["a"][0] / 4}, "rounds a fraction"),
+    ]
+    for assign, reason in refused_updates:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            df.update(assign, where=changed_lookups(df)).execute()
+        assert reason in str(error.value), (assign, str(error.value))
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(postgres_session, "pg_sv", "*") == before
+
+    # MERGE matched updates and inserts must also refuse dayofweek, fractional seconds, and domains
+    # without leaking internal `t<digits>.` source aliases.
+    postgres_session._execute("CREATE TABLE pg_sv_tgt AS SELECT * FROM pg_sv")
+    postgres_session.catalog.add_table(
+        "pg_sv_tgt",
+        {
+            "id": "int",
+            "out_n": "int",
+            "out_d": "double",
+            "out_s": "string",
+            "dom": "double",
+            "dom2": "double",
+            "a": "array<int>",
+            "j": "jsonb",
+            "d": "date",
+            "e": "date",
+            "ts": "timestamp",
+            "s": "string",
+        },
+    )
+    target = postgres_session.table("pg_sv_tgt")
+    before_tgt = stored(postgres_session, "pg_sv_tgt", "*")
+    for clauses, reason in [
+        ([WhenMatched(changed_lookups(df)).update({"out_n": F.dayofweek(df["d"])})], "`dayofweek`"),
+        (
+            [WhenMatched(changed_lookups(df)).update({"out_n": F.second(df["ts"]) + 0})],
+            "`second`",
+        ),
+        ([WhenMatched(changed_lookups(df)).update({"dom": df["a"][0] / 4})], "rounds a fraction"),
+        (
+            [
+                WhenNotMatched(changed_lookups(df)).insert(
+                    {"id": df["id"] + 100, "out_n": F.dayofweek(df["d"])}
+                )
+            ],
+            "`dayofweek`",
+        ),
+        (
+            [
+                WhenNotMatched(changed_lookups(df)).insert(
+                    {"id": df["id"] + 100, "dom": df["a"][0] / 4}
+                )
+            ],
+            "rounds a fraction",
+        ),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            target.merge(df, target["id"] == df["id"], clauses).execute()
+        assert reason in str(error.value)
+        assert not re.search(r"\bt\d{6,}\.", str(error.value))
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(postgres_session, "pg_sv_tgt", "*") == before_tgt
+
+    # Safe controls: floor(second(ts)) into INT and floor(a[0]/4) into DOMAIN both run and match Spark.
+    df.update(
+        {"out_n": F.floor(F.second(df["ts"])) + 0, "dom": F.floor(df["a"][0] / 4) + 0},
+        where=changed_lookups(df),
+    ).execute()
+    assert stored(postgres_session, "pg_sv", "id, out_n, dom") == [
+        (1, 59, 7),
+        (2, 10, 7),
+        (3, 0, 0),
+    ]
+
+
+def test_review_pg_multidim_select_explode_exists_filter_and_no_element_at_advice(
+    postgres_session,
+):
+    # 1. MERGE with SELECT-list explode() on a CTAS 2D array must abort (0 rows inserted, not 4!).
+    postgres_session._execute(
+        "CREATE TABLE pg_ex_src AS "
+        "SELECT 1 AS id, ARRAY[30, 10] AS a, '[\"one\"]'::JSONB AS j, "
+        "ARRAY[[1, 2], [3, 4]] AS v "
+        "UNION ALL SELECT 2, ARRAY[30, 10], '[\"one\"]'::JSONB, ARRAY[[5, 6], [7, 8]] "
+        "UNION ALL SELECT 3, ARRAY[7, 10], '[\"two\"]'::JSONB, ARRAY[[1, 2], [3, 4]]"
+    )
+    postgres_session._execute("CREATE TABLE pg_ex_tgt (id INT)")
+    src_df = postgres_session.table("pg_ex_src")
+    tgt = postgres_session.table("pg_ex_tgt")
+    exploded = (
+        src_df.where(changed_lookups(src_df))
+        .select(src_df["id"], F.explode(src_df["v"]).alias("e"))
+        .select("id")
+    )
+    postgres_session._execute("SAVEPOINT before_explode")
+    with pytest.raises(
+        psycopg2.errors.InvalidTextRepresentation,
+        match="SQLFrame Postgres runtime guard.*v.*roll back",
+    ) as err:
+        tgt.merge(
+            exploded, tgt["id"] == exploded["id"], [WhenNotMatched().insert({"id": exploded["id"]})]
+        ).execute()
+    assert "F.element_at" not in str(err.value)
+    postgres_session._execute("ROLLBACK TO before_explode")
+    assert stored(postgres_session, "pg_ex_tgt", "id") == []
+
+    # 1D safe control for SELECT-list explode() runs cleanly and matches Spark.
+    postgres_session._execute(
+        "CREATE TABLE pg_ex_1d AS "
+        "SELECT 1 AS id, ARRAY[30, 10] AS a, '[\"one\"]'::JSONB AS j, ARRAY[1, 2] AS v "
+        "UNION ALL SELECT 2, ARRAY[30, 10], '[\"one\"]'::JSONB, '{}'::INT[] "
+        "UNION ALL SELECT 3, ARRAY[7, 10], '[\"two\"]'::JSONB, ARRAY[9]"
+    )
+    src1 = postgres_session.table("pg_ex_1d")
+    exp1 = (
+        src1.where(changed_lookups(src1))
+        .select(src1["id"], F.explode(src1["v"]).alias("e"))
+        .select("id")
+    )
+    tgt.merge(
+        exp1, tgt["id"] == exp1["id"], [WhenNotMatched().insert({"id": exp1["id"]})]
+    ).execute()
+    assert stored(postgres_session, "pg_ex_tgt", "id") == [(1,), (1,)]
+
+    # 2. SQL exists(v, x -> x IS NULL) and filter(v, x -> x IS NOT NULL) on CTAS 2D array must abort.
+    if tuple(map(int, version("sqlglot").split(".")[:2])) >= (30, 32):
+        postgres_session._execute(
+            "CREATE TABLE pg_ef_2d AS "
+            "SELECT 1 AS id, 0 AS x, ARRAY[30, 10] AS a, '[\"one\"]'::JSONB AS j, "
+            "ARRAY[[NULL::INT, NULL::INT], [3, 4]] AS v "
+            "UNION ALL SELECT 2, 0, ARRAY[30, 10], '[\"one\"]'::JSONB, ARRAY[[1, 2], [3, 4]] "
+            "UNION ALL SELECT 3, 0, ARRAY[7, 10], '[\"two\"]'::JSONB, ARRAY[[NULL::INT, NULL::INT], [3, 4]]"
+        )
+        before_ef = stored(postgres_session, "pg_ef_2d", "*")
+        for cond in [
+            lambda t: F.expr("exists(v, x -> x IS NULL)"),
+            lambda t: F.expr("size(filter(v, x -> x IS NOT NULL)) = 2"),
+        ]:
+            df_ef = postgres_session.table("pg_ef_2d")
+            postgres_session._execute("SAVEPOINT before_ef")
+            with pytest.raises(
+                psycopg2.errors.InvalidTextRepresentation,
+                match="SQLFrame Postgres runtime guard.*v.*roll back",
+            ) as err:
+                df_ef.delete(changed_lookups(df_ef) & cond(df_ef)).execute()
+            assert "F.element_at" not in str(err.value)
+            postgres_session._execute("ROLLBACK TO before_ef")
+            assert stored(postgres_session, "pg_ef_2d", "*") == before_ef
+
+        # 1D safe control for exists/filter runs and matches Spark.
+        postgres_session._execute(
+            "CREATE TABLE pg_ef_1d AS "
+            "SELECT 1 AS id, 0 AS x, ARRAY[30, 10] AS a, '[\"one\"]'::JSONB AS j, ARRAY[NULL::INT, 2] AS v "
+            "UNION ALL SELECT 2, 0, ARRAY[30, 10], '[\"one\"]'::JSONB, ARRAY[1, 2] "
+            "UNION ALL SELECT 3, 0, ARRAY[7, 10], '[\"two\"]'::JSONB, ARRAY[NULL::INT, 2]"
+        )
+        check(
+            postgres_session,
+            "pg_ef_1d",
+            lambda t: changed_lookups(t) & F.expr("size(filter(v, x -> x IS NOT NULL)) = 2"),
+            [2],
+        )
+
+
+def test_review_pg_non_one_array_lower_bounds_in_cmp_pos_distinct_groupby(
+    postgres_session, monkeypatch
+):
+    sent = record_sql(postgres_session, monkeypatch)
+
+    def make_lb_ops(tbl):
+        postgres_session._execute(
+            f"CREATE TABLE {tbl} (id INT, x INT, a INT[], j JSONB, v INT[], v2 INT[])"
+        )
+        postgres_session._cur.executemany(
+            f"INSERT INTO {tbl} VALUES (%s, %s, %s::INT[], %s::JSONB, %s::INT[], %s::INT[])",
+            [
+                (1, 0, "{30,10}", '["one"]', "[0:1]={30,10}", "{30,10}"),
+                (2, 0, "{30,10}", '["one"]', "{30,10}", "{10,30}"),
+                (3, 0, "{30,10}", '["one"]', "{}", "{}"),
+                (4, 0, "{30,10}", '["one"]', None, None),
+                (9, 0, "{7,10}", '["two"]', "[0:1]={30,10}", "{30,10}"),
+            ],
+        )
+
+    for idx, (cond, ids) in enumerate(
+        [
+            # Equality & inequality rebase non-one lower bounds to match Spark
+            (lambda t: t["v"] == F.array(F.lit(30), F.lit(10)), [1, 2]),
+            (lambda t: t["v"] != F.array(F.lit(30), F.lit(10)), [3]),
+            (lambda t: t["v"] == t["v2"], [1, 3]),
+            (lambda t: t["v"].eqNullSafe(F.array(F.lit(30), F.lit(10))), [1, 2]),
+            (lambda t: t["v"].isin(F.array(F.lit(30), F.lit(10))), [1, 2]),
+            # array_position rebases [0:1]={30,10} so 30 is at position 1 (not 0)
+            (lambda t: F.array_position(t["v"], F.lit(30)) == 1, [1, 2]),
+        ]
+    ):
+        tbl = f"pg_lb_op_{idx}"
+        make_lb_ops(tbl)
+        check(postgres_session, tbl, lambda t, c=cond: changed_lookups(t) & c(t), ids)
+
+    # DISTINCT and GROUP BY in MERGE source collapse [0:1]={30,10} and {30,10} into one group.
+    make_lb_ops("pg_lb_dg")
+    src_df = postgres_session.table("pg_lb_dg")
+    postgres_session._execute("CREATE TABLE pg_lb_dist_tgt (v INT[])")
+    dist_tgt = postgres_session.table("pg_lb_dist_tgt")
+    dist_src = (
+        src_df.where(changed_lookups(src_df) & src_df["v"].isNotNull()).select("v").distinct()
+    )
+    dist_tgt.merge(
+        dist_src,
+        dist_tgt["v"] == dist_src["v"],
+        [WhenNotMatched().insert({"v": dist_src["v"]})],
+    ).execute()
+    postgres_session._cur.execute("SELECT v FROM pg_lb_dist_tgt ORDER BY cardinality(v)")
+    assert [r[0] for r in postgres_session._cur.fetchall()] == [[], [30, 10]]
+
+    postgres_session._execute("CREATE TABLE pg_lb_grp_tgt (v INT[], cnt BIGINT)")
+    grp_tgt = postgres_session.table("pg_lb_grp_tgt")
+    grp_src = (
+        src_df.where(changed_lookups(src_df) & src_df["v"].isNotNull())
+        .groupBy("v")
+        .agg(F.count("*").alias("cnt"))
+    )
+    grp_tgt.merge(
+        grp_src,
+        grp_tgt["v"] == grp_src["v"],
+        [WhenNotMatched().insert({"v": grp_src["v"], "cnt": grp_src["cnt"]})],
+    ).execute()
+    postgres_session._cur.execute("SELECT v, cnt FROM pg_lb_grp_tgt ORDER BY cardinality(v)")
+    assert [(r[0], r[1]) for r in postgres_session._cur.fetchall()] == [([], 1), ([30, 10], 2)]
+
+    # Fail-closed refusal on unexpanded SELECT DISTINCT * subquery over a table with array columns.
+    check_refused(
+        postgres_session,
+        sent,
+        "pg_lb_dg",
+        lambda t: (
+            changed_lookups(t)
+            & F.expr("(SELECT COUNT(*) FROM (SELECT DISTINCT * FROM pg_lb_dg) AS _q) > 0")
+        ),
+        "lower bound",
+    )
+
+
+def test_review_pg_operators_dates_and_varchar_char_destinations(postgres_session, monkeypatch):
+    sent = record_sql(postgres_session, monkeypatch)
+
+    # Python float literals match Spark (DOUBLE), SQL decimal vs REAL refused, ILIKE & CHAR(n) refused.
+    postgres_session._execute(
+        "CREATE TABLE pg_ops ("
+        "id INT, x INT, a INT[], j JSONB, n INT, f REAL, dec DECIMAL(10, 2), "
+        "s TEXT, s2 TEXT, c5 CHAR(5), d DATE, e DATE)"
+    )
+    postgres_session._cur.executemany(
+        "INSERT INTO pg_ops VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        [
+            (1, 0, [30, 10], '["one"]', 3, 0.1, 0.1, "É", "ab", "new", "2024-01-03", "2024-01-09"),
+            (2, 0, [30, 10], '["one"]', 4, 0.5, 0.5, "ab", "cd", "old", "2024-01-03", "2024-01-10"),
+            (3, 0, [7, 10], '["two"]', 3, 0.1, 0.1, "É", "ab", "new", "2024-01-03", "2024-01-09"),
+        ],
+    )
+    df = postgres_session.table("pg_ops")
+    for cond in [
+        lambda t: t["n"] * 0.1 == 0.3,
+        lambda t: t["f"].isin(0.1, 0.2),
+        lambda t: t["f"] == 0.1,
+    ]:
+        check(postgres_session, "pg_ops", lambda t, c=cond: changed_lookups(t) & c(t), [])
+
+    for cond, reason in [
+        (lambda t: F.expr("f IN (0.1, 0.2)"), "`real`"),
+        (lambda t: t["f"] == t["dec"], "`real`"),
+        (lambda t: t["s"].ilike("é"), "`ILIKE`"),
+        (lambda t: t["s"].ilike("k"), "`ILIKE`"),
+        (lambda t: t["s"].ilike(t["s2"]), "`ILIKE`"),
+        (lambda t: F.length(t["c5"]) == 5, "`char(n)`"),
+        (lambda t: F.concat(t["c5"], F.lit("!")) == "new  !", "`char(n)`"),
+        (lambda t: F.expr("datediff(week, d, e) > 0"), "datediff"),
+        (lambda t: F.expr("datediff(quarter, d, e) > 0"), "datediff"),
+    ]:
+        check_refused(
+            postgres_session,
+            sent,
+            "pg_ops",
+            lambda t, c=cond: changed_lookups(t) & c(t),
+            reason,
+        )
+
+    # Verified-safe Python datetime.date literals, SQL date_add, safe ILIKE, and month/year datediff run.
+    for tbl, cond, expected_deleted in [
+        ("pg_ok_d1", lambda t: t["d"] == F.lit(datetime.date(2024, 1, 3)), [1, 2]),
+        ("pg_ok_d2", lambda t: t["d"].isin(datetime.date(2024, 1, 3)), [1, 2]),
+        ("pg_ok_d3", lambda t: F.expr("date_add(d, 7) <= e"), [2]),
+        ("pg_ok_d4", lambda t: t["s"].ilike("ab"), [2]),
+    ]:
+        postgres_session._execute(f"CREATE TABLE {tbl} AS SELECT * FROM pg_ops")
+        t = postgres_session.table(tbl)
+        t.delete(changed_lookups(t) & cond(t)).execute()
+        remaining = [r[0] for r in stored(postgres_session, tbl, "id")]
+        assert remaining == [i for i in (1, 2, 3) if i not in expected_deleted], tbl
+
+    # VARCHAR(5) and CHAR(3) destination assignments (fitting & self-assignment) stay allowed;
+    # oversize raises StringDataRightTruncation (0 rows changed); explicit CAST(... AS VARCHAR(5)) refused.
+    for idx, dtype in enumerate(["VARCHAR(5)", "CHAR(3)"]):
+        tbl = f"pg_txt_lim_{idx}"
+        postgres_session._execute(
+            f"CREATE TABLE {tbl} (id INT, a INT[], j JSONB, s TEXT[], x {dtype}); "
+            f"INSERT INTO {tbl} VALUES "
+            "(1, ARRAY[30, 10], '[\"one\"]'::JSONB, ARRAY['abc'], NULL), "
+            "(2, ARRAY[30, 10], '[\"one\"]'::JSONB, ARRAY['def'], NULL), "
+            "(3, ARRAY[7, 10], '[\"two\"]'::JSONB, ARRAY['xyz'], NULL)"
+        )
+        t = postgres_session.table(tbl)
+        t.update({"x": F.lit("new")}, where=changed_lookups(t)).execute()
+        assert stored(postgres_session, tbl, "id, x") == [(1, "new"), (2, "new"), (3, None)]
+        # Self-assignment and fitting lookup work cleanly
+        t.update({"x": t["x"]}, where=changed_lookups(t)).execute()
+        t.update({"x": t["s"][0]}, where=changed_lookups(t)).execute()
+        assert stored(postgres_session, tbl, "id, x") == [(1, "abc"), (2, "def"), (3, None)]
+        # Oversize raises Postgres truncation error (matching Spark INSERT), leaving rows unchanged
+        before_lim = stored(postgres_session, tbl, "id, x")
+        postgres_session._execute("SAVEPOINT before_over")
+        with pytest.raises(psycopg2.errors.StringDataRightTruncation):
+            t.update({"x": F.lit("abcdef")}, where=changed_lookups(t)).execute()
+        postgres_session._execute("ROLLBACK TO before_over")
+        assert stored(postgres_session, tbl, "id, x") == before_lim
+        # Explicit CAST(... AS VARCHAR(2)) still silently truncates on Postgres and must be refused
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed.*cuts off"):
+            t.update({"x": t["s"][0].cast("varchar(2)")}, where=changed_lookups(t)).execute()
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(postgres_session, tbl, "id, x") == before_lim

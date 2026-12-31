@@ -35,6 +35,7 @@ from sqlframe.base.differences import (
     OTHER_FLAGS,
     PATTERN_PART,
     SQLGLOT_VERSION,
+    _is_double,
     get_difference,
     get_unverified_function_difference,
     has_digit_class,
@@ -61,6 +62,17 @@ JSONS = (exp.DataType.Type.JSON, exp.DataType.Type.JSONB)
 UNKNOWN = exp.DataType.Type.UNKNOWN
 _SPARK_WHITESPACE = r" \t\n\x0b\f\r"
 _SPARK_DIGITS = "0-9"
+_INTERNAL_TABLE_ALIAS = re.compile(r"t\d{6,9}|r[0-9a-f]{32}")
+
+
+def _clean_display_sql(expr: exp.Expr, dialect: t.Any) -> str:
+    """Render an expression for error messages without internal generated table aliases."""
+    copy = expr.copy()
+    for col in copy.find_all(exp.Column):
+        if col.table and _INTERNAL_TABLE_ALIAS.fullmatch(col.table):
+            col.set("table", None)
+    return copy.sql(dialect)
+
 
 WAY_OUT = (
     " To run it anyway, use `F.element_at(array, position + 1)` or `F.element_at(map, key)` instead of "
@@ -313,6 +325,8 @@ def _name_tables_of_columns(query: exp.Expr, schema: MappingSchema) -> None:
         known: t.Dict[str, str] = {}
         unread = []
         for table, source in scope.references:
+            if not table:
+                continue
             columns = resolver.get_source_columns(table)
             if not columns or "*" in columns:
                 unread.append((table, source))
@@ -591,14 +605,14 @@ def _multidim_runtime_error(
     array: exp.Expr, detail: str, ndims_expr: exp.Expr, session: _BaseSession
 ) -> exp.Expr:
     """Build a Postgres runtime error message for multidimensional arrays with unreliable attndims."""
-    col = array.sql(session.input_dialect)
+    col = _clean_display_sql(array, session.input_dialect)
     prefix = (
         f"SQLFrame Postgres runtime guard stopped this statement because `{col}` {detail} (ndims="
     )
     suffix = (
         "). Rows from this statement were rolled back; if inside an open transaction, roll back "
-        "the transaction. Declare array dimensions on the table or use F.element_at() / explicit "
-        "Postgres indexing to avoid runtime aborts."
+        "the transaction. Declare array dimensions explicitly (for example, `INT[][]`), index all "
+        "dimensions (for example, `v[0][0]`), or normalize to 1D arrays before running the write."
     )
     return exp.DPipe(
         this=exp.DPipe(this=exp.Literal.string(prefix), expression=ndims_expr.copy()),
@@ -693,18 +707,124 @@ def _guard_multidim_subscript(
     lookup.set("expressions", [guarded])
 
 
+_EXPLODE_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
+    c
+    for c in (
+        exp.Explode,
+        getattr(exp, "ExplodeOuter", None),
+        getattr(exp, "Posexplode", None),
+        getattr(exp, "PosexplodeOuter", None),
+    )
+    if c is not None
+)
+_ARRAY_LAMBDA_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
+    c
+    for c in (
+        exp.Exists,
+        exp.ArrayFilter,
+        exp.Transform,
+        getattr(exp, "ArrayAny", None),
+    )
+    if c is not None
+)
+_ARRAY_CMP_OPS: t.Tuple[t.Type[exp.Expr], ...] = (
+    exp.EQ,
+    exp.NEQ,
+    exp.NullSafeEQ,
+    exp.NullSafeNEQ,
+    exp.LT,
+    exp.LTE,
+    exp.GT,
+    exp.GTE,
+    exp.Between,
+    exp.In,
+    exp.Nullif,
+    exp.Greatest,
+    exp.Least,
+)
+_ONE_BASED_ARRAY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = (
+    exp.Array,
+    exp.RegexpSplit,
+    exp.JSONKeys,
+    exp.MapKeys,
+    exp.GenerateSeries,
+    exp.ArrayFilter,
+    exp.Transform,
+    exp.ArrayRemove,
+    exp.ArrayConcat,
+    exp.ArrayDistinct,
+    exp.ArrayAppend,
+    exp.ArrayPrepend,
+)
+
+
+def _is_one_based_array(expr: exp.Expr) -> bool:
+    """Whether a Postgres array expression is guaranteed to have 1-based lower bounds."""
+    expr = _unwrap_parens(expr)
+    if isinstance(expr, _ONE_BASED_ARRAY_FUNCS):
+        return True
+    if isinstance(expr, exp.Bracket) and any(isinstance(e, exp.Slice) for e in expr.expressions):
+        return True
+    return isinstance(expr, exp.Anonymous) and expr.name.upper() == "REGEXP_SPLIT_TO_ARRAY"
+
+
+def _rebase_pg_array(expr: exp.Expr) -> exp.Expr:
+    """Normalize a Postgres array's lower bounds to 1 via `(expr)[:]`."""
+    return exp.Bracket(this=exp.paren(expr.copy(), copy=False), expressions=[exp.Slice()])
+
+
+def _rebase_select_projection(proj: exp.Expr) -> None:
+    """Rebase a `SELECT` projection containing a Postgres array while keeping its column name."""
+    if isinstance(proj, exp.Alias):
+        proj.set("this", _rebase_pg_array(proj.this))
+    elif isinstance(proj, exp.Column):
+        proj.replace(exp.alias_(_rebase_pg_array(proj), proj.name, copy=False))
+    else:
+        proj.replace(_rebase_pg_array(proj))
+
+
+def _guard_multidim_array_arg(arr: exp.Expr, detail: str, session: _BaseSession) -> exp.Expr:
+    """Type-preserving runtime guard: aborts if `ARRAY_NDIMS(arr) > 1`, else returns `arr`."""
+    ndims = exp.Anonymous(this="ARRAY_NDIMS", expressions=[arr.copy()])
+    err = _multidim_runtime_error(arr, detail, ndims, session)
+    return exp.paren(
+        exp.Case(
+            ifs=[
+                exp.If(
+                    this=exp.GT(this=ndims, expression=exp.Literal.number(1)),
+                    true=exp.Case(ifs=[exp.If(this=exp.cast(err, "boolean"), true=arr.copy())]),
+                )
+            ],
+            default=arr.copy(),
+        ),
+        copy=False,
+    )
+
+
+def _is_star_projection(expr: exp.Expr) -> bool:
+    return isinstance(expr, exp.Star) or (
+        isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star)
+    )
+
+
 def _get_unnest_arrays(select: exp.Select) -> t.List[exp.Expr]:
-    """Return array expressions passed to `UNNEST(...)` in a `SELECT`'s `FROM` or `JOIN` clauses."""
+    """Return array expressions passed to `UNNEST`/`explode` in `FROM`, `JOIN`, or `SELECT`."""
     arrays: t.List[exp.Expr] = []
-    sources: t.List[exp.Expr] = []
+    sources: t.List[exp.Expr] = list(select.expressions)
     if select.args.get("from_"):
         sources.append(select.args["from_"])
     sources.extend(select.args.get("joins") or [])
     for source in sources:
         for node in source.walk(prune=lambda n: isinstance(n, exp.Select)):
-            if isinstance(node, exp.Explode) and node.this is not None:
+            if isinstance(node, _EXPLODE_FUNCS) and node.this is not None:
                 arrays.append(node.this)
             elif isinstance(node, exp.Unnest) and node.expressions:
+                arrays.extend(node.expressions)
+            elif (
+                isinstance(node, exp.Anonymous)
+                and node.name.upper() == "UNNEST"
+                and node.expressions
+            ):
                 arrays.extend(node.expressions)
     return arrays
 
@@ -728,16 +848,45 @@ def _protect_postgres_multidimensional(
     size_nodes: t.List[exp.Expr] = []
     overlap_nodes: t.List[t.Tuple[exp.Expr, t.List[exp.Expr]]] = []
     unnest_selects: t.List[t.Tuple[exp.Select, t.List[exp.Expr]]] = []
+    lambda_array_nodes: t.List[t.Tuple[exp.Expr, str]] = []
     contains_nodes: t.List[t.Tuple[exp.Expr, exp.Expr]] = []
     join_nodes: t.List[t.Tuple[exp.Expr, exp.Expr]] = []
     bracket_entries: t.List[
         t.Tuple[str, t.Any]
     ] = []  # ("json", ...) or ("array", (prepared_chain, typed_chain))
+    rebase_exprs: t.List[exp.Expr] = []
+    seen_rebase: t.Set[int] = set()
+    rebase_projs: t.List[exp.Expr] = []
+    seen_rebase_projs: t.Set[int] = set()
     seen_brackets: t.Set[int] = set()
     seen_selects: t.Set[int] = set()
 
+    def _add_rebase(typed_op: t.Optional[exp.Expr]) -> None:
+        if typed_op is None or not typed_op.is_type(ARRAY) or _is_one_based_array(typed_op):
+            return
+        prep = node_map.get(id(typed_op))
+        if prep is not None and id(prep) not in seen_rebase:
+            seen_rebase.add(id(prep))
+            rebase_exprs.append(prep)
+
+    def _add_rebase_proj(prep_proj: exp.Expr) -> None:
+        if id(prep_proj) not in seen_rebase_projs:
+            seen_rebase_projs.add(id(prep_proj))
+            rebase_projs.append(prep_proj)
+
     for part, _ in checks:
         for node in part.walk():
+            if (
+                isinstance(node, _ARRAY_LAMBDA_FUNCS)
+                and node.this is not None
+                and node.this.is_type(ARRAY)
+                and not _is_known_1d_array(node.this)
+                and (not isinstance(node, exp.Exists) or isinstance(node.expression, exp.Lambda))
+            ):
+                prepared_node = node_map.get(id(node))
+                if prepared_node is not None and prepared_node.this is not None:
+                    fn_name = node.sql_name().lower() if isinstance(node, exp.Func) else node.key
+                    lambda_array_nodes.append((prepared_node, fn_name))
             size_arr = _get_size_array(node)
             if (
                 size_arr is not None
@@ -761,18 +910,57 @@ def _protect_postgres_multidimensional(
                     if ops:
                         overlap_nodes.append((prepared_node, ops))
             elif isinstance(node, exp.Select) and id(node) not in seen_selects:
-                typed_arrs = [
-                    arr
-                    for arr in _get_unnest_arrays(node)
-                    if arr.is_type(ARRAY) and not _is_known_1d_array(arr)
-                ]
-                if typed_arrs:
-                    prepared_select = node_map.get(id(node))
-                    if isinstance(prepared_select, exp.Select):
-                        prep_arrs = _get_unnest_arrays(prepared_select)
+                seen_selects.add(id(node))
+                prepared_select = node_map.get(id(node))
+                if isinstance(prepared_select, exp.Select):
+                    typed_arrs = [
+                        arr
+                        for arr in _get_unnest_arrays(node)
+                        if arr.is_type(ARRAY) and not _is_known_1d_array(arr)
+                    ]
+                    if typed_arrs:
+                        prep_arrs = [
+                            p for arr in typed_arrs if (p := node_map.get(id(arr))) is not None
+                        ]
                         if prep_arrs:
-                            seen_selects.add(id(node))
                             unnest_selects.append((prepared_select, prep_arrs))
+                    distinct = node.args.get("distinct")
+                    if distinct is not None:
+                        for typed_proj in node.expressions:
+                            inner = typed_proj.unalias()
+                            if inner.is_type(ARRAY) and not _is_one_based_array(inner):
+                                prep_proj = node_map.get(id(typed_proj)) or node_map.get(id(inner))
+                                if prep_proj is not None:
+                                    if isinstance(prep_proj.parent, exp.Alias):
+                                        prep_proj = prep_proj.parent
+                                    _add_rebase_proj(prep_proj)
+                        on_expr = distinct.args.get("on")
+                        if on_expr is not None:
+                            for on_item in on_expr.expressions:
+                                _add_rebase(on_item)
+                    group = node.args.get("group")
+                    if group is not None:
+                        for g in group.expressions:
+                            if g.is_int:
+                                idx = g.to_py() - 1
+                                if 0 <= idx < len(node.expressions):
+                                    typed_proj = node.expressions[idx]
+                                    inner = typed_proj.unalias()
+                                    if inner.is_type(ARRAY) and not _is_one_based_array(inner):
+                                        prep_proj = node_map.get(id(typed_proj)) or node_map.get(
+                                            id(inner)
+                                        )
+                                        if prep_proj is not None:
+                                            if isinstance(prep_proj.parent, exp.Alias):
+                                                prep_proj = prep_proj.parent
+                                            _add_rebase_proj(prep_proj)
+                            elif g.is_type(ARRAY) and not _is_one_based_array(g):
+                                _add_rebase(g)
+                                prep_g = node_map.get(id(g))
+                                if prep_g is not None:
+                                    for prep_proj in prepared_select.expressions:
+                                        if prep_proj.unalias() == prep_g:
+                                            _add_rebase_proj(prep_proj)
             elif (
                 isinstance(node, exp.ArrayContains)
                 and node.this.is_type(ARRAY)
@@ -821,7 +1009,41 @@ def _protect_postgres_multidimensional(
                             ("array", (t.cast(t.List[exp.Bracket], prepared_chain), typed_chain))
                         )
 
-    # Rewrite size/cardinality, overlaps, unnest, contains, and join first (innermost first).
+            # Collect Postgres array operands needing `(arr)[:]` rebasing for non-1 lower bounds.
+            if isinstance(node, _ARRAY_CMP_OPS) and not isinstance(node.parent, exp.Update):
+                if isinstance(node, exp.Between):
+                    for op in (node.this, node.args.get("low"), node.args.get("high")):
+                        _add_rebase(op)
+                elif isinstance(node, (exp.In, exp.Greatest, exp.Least)):
+                    _add_rebase(node.this)
+                    for op in node.expressions:
+                        _add_rebase(op)
+                else:
+                    _add_rebase(node.this)
+                    _add_rebase(node.expression)
+            elif isinstance(node, exp.ArrayPosition):
+                _add_rebase(node.this)
+            elif (
+                isinstance(node, exp.Anonymous)
+                and node.name.upper() == "ARRAY_POSITION"
+                and node.expressions
+            ):
+                _add_rebase(node.expressions[0])
+
+    # Guard array-lambda functions (`exists`, `filter`, `transform`, `array_any`) first so outer
+    # `size(...)` / `cardinality(...)` rewrites copy the already-guarded expression.
+    for prepared_lambda, fn_name in reversed(lambda_array_nodes):
+        if prepared_lambda.this is not None:
+            prepared_lambda.set(
+                "this",
+                _guard_multidim_array_arg(
+                    prepared_lambda.this,
+                    f"has more than 1 dimension(s) in `{fn_name}`",
+                    session,
+                ),
+            )
+
+    # Rewrite size/cardinality, overlaps, unnest, contains, and join (innermost first).
     for prepared_size in reversed(size_nodes):
         arr = _get_size_array(prepared_size)
         if arr is None:
@@ -873,9 +1095,13 @@ def _protect_postgres_multidimensional(
         )
         existing_where = prepared_select.args.get("where")
         if existing_where is not None and existing_where.this is not None:
-            existing_where.set(
-                "this", exp.And(this=existing_where.this.copy(), expression=guard_pred)
+            # Gate the guard behind a CASE boundary so Postgres does not reorder it ahead of
+            # filters that exclude unrelated rows.
+            gated = exp.Case(
+                ifs=[exp.If(this=existing_where.this.copy(), true=guard_pred)],
+                default=exp.Boolean(this=False),
             )
+            existing_where.set("this", gated)
         else:
             prepared_select.set("where", exp.Where(this=guard_pred))
 
@@ -953,6 +1179,13 @@ def _protect_postgres_multidimensional(
                 _wrap_multidim_null_check(check_node, is_null, array, positions)
             else:
                 _guard_multidim_subscript(prepared_chain[-1], array, len(prepared_chain), session)
+
+    # Rebase Postgres array expressions to 1-based lower bounds in comparisons, array_position,
+    # DISTINCT, and GROUP BY (innermost first so nested array expressions stay valid).
+    for prep_proj in reversed(rebase_projs):
+        _rebase_select_projection(prep_proj)
+    for prep_expr in reversed(rebase_exprs):
+        prep_expr.replace(_rebase_pg_array(prep_expr))
 
 
 def _rewrite_char_class(
@@ -1057,15 +1290,58 @@ def _check_destination_type(
     if has_unknown_lookup and (not typed_val.type or typed_val.is_type(UNKNOWN)):
         return
     engine = session.execution_dialect
-    stored = exp.Cast(this=typed_val.copy(), to=target_type.copy())
+    # Postgres raises an error for text exceeding `varchar(n)`/`char(n)` (matching Spark INSERT),
+    # rather than silently cutting it off like an explicit `CAST(... AS VARCHAR(n))`.
+    check_type = (
+        exp.DataType(this=target_type.this)
+        if target_type.is_type(*exp.DataType.TEXT_TYPES) and target_type.expressions
+        else target_type.copy()
+    )
+    stored = exp.Cast(this=typed_val.copy(), to=check_type)
     difference = get_difference(stored, session)
     if difference:
+        rendered = _clean_display_sql(display_val, session.input_dialect)
         raise _refuse(
-            f"storing `{display_val.sql(session.input_dialect)}` into column `{col_name}` of type "
+            f"Storing `{rendered}` into column `{col_name}` of type "
             f"`{target_type.sql(engine)}` can have another result on {type(engine).__name__} than "
             f"in Spark: {difference}. The statement could then write other rows or values."
             + ("" if is_new else WAY_OUT)
         )
+
+
+def _rewrite_postgres_round_double(node: exp.Round) -> exp.Expr:
+    """Round a Postgres float/double half-away-from-zero without 15-digit NUMERIC truncation."""
+    inner = node.this.this if isinstance(node.this, exp.Cast) else node.this
+    val = exp.cast(exp.paren(inner.copy(), copy=False), "double")
+    trunc = exp.Anonymous(this="TRUNC", expressions=[val.copy()])
+    frac = exp.Abs(this=exp.Sub(this=val.copy(), expression=trunc.copy()))
+    half_step = exp.Case(
+        ifs=[
+            exp.If(
+                this=exp.GTE(this=frac, expression=exp.Literal.number(0.5)),
+                true=exp.Sign(this=val.copy()),
+            )
+        ],
+        default=exp.Literal.number(0),
+    )
+    return exp.paren(exp.Add(this=trunc, expression=half_step), copy=False)
+
+
+def _rewrite_floor_ceil_nan(node: exp.Expr) -> exp.Expr:
+    """Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on)."""
+    arg = node.this.copy()
+    return exp.Case(
+        ifs=[
+            exp.If(
+                this=exp.EQ(
+                    this=exp.paren(arg, copy=False),
+                    expression=exp.cast(exp.Literal.string("NaN"), "double"),
+                ),
+                true=exp.Literal.number(0),
+            )
+        ],
+        default=node.copy(),
+    )
 
 
 def _is_regex_list_function(node: exp.Expr) -> bool:
@@ -1172,6 +1448,11 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
+    float_rewrites: t.Dict[int, exp.Expr] = {}
+    pg_round_rewrites: t.List[exp.Round] = []
+    seen_pg_round: t.Set[int] = set()
+    floor_ceil_rewrites: t.List[exp.Expr] = []
+    seen_floor_ceil: t.Set[int] = set()
     for part, condition in checks:
         for node in part.walk():
             if _is_regex_list_function(node):
@@ -1183,13 +1464,83 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                         if prepared_pattern is not None:
                             pattern_rewrites.append((prepared_pattern, normalized))
                             pattern.meta[IS_RIGHT] = True
+            if node.meta.get("is_double"):
+                prepared_node = node_map.get(id(node))
+                if prepared_node is not None and not isinstance(prepared_node.parent, exp.Cast):
+                    float_rewrites[id(prepared_node)] = prepared_node
+            if session._is_postgres and isinstance(node, exp.Round):
+                decimals = node.args.get("decimals")
+                is_scale_zero = decimals is None or (decimals.is_int and decimals.to_py() == 0)
+                if (
+                    is_scale_zero
+                    and type(node.this) is exp.Cast
+                    and node.this.to == exp.DataType.build("decimal")
+                    and _is_double(node.this.this)
+                    and not node.this.this.is_type(
+                        *exp.DataType.INTEGER_TYPES,
+                        exp.DataType.Type.DECIMAL,
+                        *exp.DataType.TEXT_TYPES,
+                    )
+                ):
+                    prepared_node = node_map.get(id(node))
+                    if (
+                        isinstance(prepared_node, exp.Round)
+                        and id(prepared_node) not in seen_pg_round
+                    ):
+                        seen_pg_round.add(id(prepared_node))
+                        pg_round_rewrites.append(prepared_node)
+            if (
+                isinstance(node, (exp.Floor, exp.Ceil))
+                and not node.args.get("decimals")
+                and node.this is not None
+                and _is_double(node.this)
+                and not node.this.is_type(
+                    *exp.DataType.INTEGER_TYPES,
+                    exp.DataType.Type.DECIMAL,
+                    *exp.DataType.TEXT_TYPES,
+                )
+            ):
+                prepared_node = node_map.get(id(node))
+                if prepared_node is not None and id(prepared_node) not in seen_floor_ceil:
+                    seen_floor_ceil.add(id(prepared_node))
+                    floor_ceil_rewrites.append(prepared_node)
+            if session._is_postgres and isinstance(node, exp.Select):
+                prepared_sel = node_map.get(id(node))
+                if isinstance(prepared_sel, exp.Select):
+                    if node.args.get("distinct") and any(
+                        _is_star_projection(e) for e in prepared_sel.expressions
+                    ):
+                        has_array_or_unknown = any(
+                            not e.unalias().type or e.unalias().is_type(ARRAY, UNKNOWN)
+                            for e in node.expressions
+                        )
+                        if has_array_or_unknown:
+                            raise _refuse(
+                                "`SELECT DISTINCT *` on Postgres can distinguish arrays with "
+                                "different lower bounds that Spark treats as equal. List the "
+                                "columns explicitly instead of `*`." + ("" if is_new else WAY_OUT)
+                            )
+                    group = node.args.get("group")
+                    if group is not None:
+                        for g in group.expressions:
+                            if g.is_int:
+                                idx = g.to_py() - 1
+                                if not (0 <= idx < len(prepared_sel.expressions)) or (
+                                    _is_star_projection(prepared_sel.expressions[idx])
+                                ):
+                                    raise _refuse(
+                                        "Ordinal `GROUP BY` with `*` on Postgres can distinguish "
+                                        "arrays with different lower bounds that Spark treats as "
+                                        "equal. Group by explicit column names instead."
+                                        + ("" if is_new else WAY_OUT)
+                                    )
             difference = get_difference(node, session, condition)
             if difference:
-                node = node_map.get(id(node), node)
+                display = node_map.get(id(node), node)
                 raise _refuse(
-                    f"`{node.sql(session.input_dialect)}` can have another result on "
-                    f"{type(engine).__name__} than in Spark: {difference}. The statement could "
-                    "then write other rows or values." + ("" if is_new else WAY_OUT)
+                    f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
+                    f"result on {type(engine).__name__} than in Spark: {difference}. The "
+                    "statement could then write other rows or values." + ("" if is_new else WAY_OUT)
                 )
 
     problem = next(filter(None, problems), None)
@@ -1257,14 +1608,20 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             if unverified:
                 display = node_map.get(id(node), node)
                 raise _refuse(
-                    f"`{display.sql(session.input_dialect)}` can have another result on "
-                    f"{type(engine).__name__} than in Spark: {unverified}. The statement could "
-                    "then write other rows or values." + ("" if is_new else WAY_OUT)
+                    f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
+                    f"result on {type(engine).__name__} than in Spark: {unverified}. The "
+                    "statement could then write other rows or values." + ("" if is_new else WAY_OUT)
                 )
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
+    for prepared_float in float_rewrites.values():
+        prepared_float.replace(exp.cast(prepared_float.copy(), "double"))
     if session._is_postgres and checks:
         _protect_postgres_multidimensional(checks, json_chains, node_map, session)
+    for prepared_round in reversed(pg_round_rewrites):
+        prepared_round.replace(_rewrite_postgres_round_double(prepared_round))
+    for prepared_fc in reversed(floor_ceil_rewrites):
+        prepared_fc.replace(_rewrite_floor_ceil_nan(prepared_fc))
     return prepared
 
 

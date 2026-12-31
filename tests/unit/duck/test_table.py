@@ -3,6 +3,8 @@ Which rows and values UPDATE, DELETE and MERGE write if they look something up i
 JSON. The expected rows are written by hand.
 """
 
+import datetime
+import re
 from importlib.metadata import version
 
 import duckdb
@@ -204,7 +206,9 @@ def test_merge_with_lookups_of_several_types(session, first, second):
 def test_update_stores_lookups_of_several_types(session, is_swapped):
     session._conn.execute(f"CREATE TABLE nested AS {NESTED}")
     df = session.table("nested")
-    number, letter = F.concat(df["aa"][1], df["b"])[0], F.ascii(F.lower(df["ms"][1]))
+    # `F.lower(df["ms"][1])` is refused as a confirmed non-ASCII case-folding difference; use
+    # `F.ascii(df["ms"][1])` to keep testing mixed nested array/map lookup pairing in stored values.
+    number, letter = F.concat(df["aa"][1], df["b"])[0], F.ascii(df["ms"][1])
 
     value = letter + number if is_swapped else number + letter
     df.update({"x": value}, where=df["id"] == 1).execute()
@@ -2252,7 +2256,7 @@ UNVERIFIED_DUCK_CONDITIONS = {
     "log(2, k)": (lambda t: F.log(2.0, t["k"]).isNotNull(), "log"),
     "log2(0)": (lambda t: F.log2(t["k"]).isNotNull(), "log"),
     "log10(0)": (lambda t: F.log10(t["k"]).isNotNull(), "log"),
-    "dayofweek": (lambda t: F.dayofweek(t["dt"]) > 1, "day_of_week"),
+    "dayofweek": (lambda t: F.dayofweek(t["dt"]) > 1, "dayofweek"),
     "months_between": (lambda t: F.months_between(t["d2"], t["d1"]) < 1, "months_between"),
     "rint(2.5)": (lambda t: F.rint(t["v"]) == 3, "`rint`"),
     "round(1.005, 2)": (lambda t: F.round(t["v2"], 2) == 1.0, "`round`"),
@@ -2265,19 +2269,19 @@ UNVERIFIED_DUCK_CONDITIONS = {
     "signum(NaN)": (lambda t: F.signum(t["v"]) == 0, "sign"),
     "overlay": (lambda t: F.overlay(t["s"], F.lit("XY"), F.lit(2), F.lit(-1)) == "aXY", "overlay"),
     "format_string": (lambda t: F.format_string("%s!", t["s"]) == "ab!", "format_string"),
-    "locate(pos=0)": (lambda t: F.locate("a", t["s"], 0) == 1, "str_position"),
-    "date_format(SSS)": (lambda t: F.date_format(t["dt"], "SSS") == "000", "time_to_str"),
-    "to_date(fmt)": (lambda t: F.to_date(t["s"], "dd-MM-yyyy").isNotNull(), "ts_or_ds_to_date"),
+    "locate(pos=0)": (lambda t: F.locate("a", t["s"], 0) == 1, "locate"),
+    "date_format(SSS)": (lambda t: F.date_format(t["dt"], "SSS") == "000", "date_format"),
+    "to_date(fmt)": (lambda t: F.to_date(t["s"], "dd-MM-yyyy").isNotNull(), "to_date"),
     "to_timestamp(fmt)": (
         lambda t: F.to_timestamp(t["s"], "yyyy-MM-dd").isNotNull(),
-        "str_to_time",
+        "to_timestamp",
     ),
     "unix_timestamp": (
         lambda t: F.unix_timestamp(F.lit("5.1.2024"), "d.M.yyyy") > t["id"],
-        "str_to_unix",
+        "unix_timestamp",
     ),
-    "date_trunc": (lambda t: F.date_trunc("week", t["dt"]) == t["dt"], "timestamp_trunc"),
-    "get_json_object": (lambda t: F.get_json_object(t["s"], "$.a").isNull(), "json_extract"),
+    "date_trunc": (lambda t: F.date_trunc("week", t["dt"]) == t["dt"], "date_trunc"),
+    "get_json_object": (lambda t: F.get_json_object(t["s"], "$.a").isNull(), "get_json_object"),
     "trim(nbsp)": (lambda t: F.trim(t["s"]) == "ab", "trim"),
     "upper(eszett)": (lambda t: F.upper(t["s"]) == "SS", "upper"),
     "upper(non-ascii)": (lambda t: F.upper(t["s"]) == "É", "upper"),
@@ -2287,7 +2291,7 @@ UNVERIFIED_DUCK_CONDITIONS = {
         "extract(second)",
     ),
     "year(string)": (lambda t: F.expr("year(s) = 2024"), "is a date there"),
-    "date_add(string)": (lambda t: F.expr("date_add(s, 1) > dt"), "ts_or_ds_add"),
+    "date_add(string)": (lambda t: F.expr("date_add(s, 1) > dt"), "date_add"),
 }
 
 
@@ -2370,3 +2374,284 @@ def test_stored_lambda_with_unverified_condition_is_refused(session, sent):
         )
     assert all(sql.startswith(READS_TYPES) for sql in sent)
     assert stored(session, "fn_t", "*") == before
+
+
+def _create_review_duck_table(session):
+    session._execute(
+        "CREATE OR REPLACE TABLE rev_t ("
+        "id INT, x INT, out_n INT, out_d DOUBLE, out_s VARCHAR, "
+        "a INT[], m MAP(INT, INT), v DOUBLE, f FLOAT, dec DECIMAL(10, 2), "
+        "n INT, s VARCHAR, s2 VARCHAR, d1 DATE, d2 DATE)"
+    )
+    session._cur.executemany(
+        "INSERT INTO rev_t VALUES (?, ?, ?, ?, ?, ?, MAP([1], [?]), ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                1,
+                0,
+                0,
+                0.0,
+                "",
+                [30, 10],
+                1,
+                float("nan"),
+                0.1,
+                0.1,
+                3,
+                "a_b",
+                "a_b",
+                "2024-01-31",
+                "2024-02-01",
+            ),
+            (
+                2,
+                0,
+                0,
+                0.0,
+                "",
+                [30, 10],
+                1,
+                5.5,
+                0.5,
+                0.5,
+                4,
+                "axb",
+                "a%b",
+                "2024-01-05",
+                "2024-03-09",
+            ),
+            (
+                3,
+                0,
+                0,
+                0.0,
+                "",
+                [7, 10],
+                2,
+                float("nan"),
+                0.1,
+                0.1,
+                3,
+                "a_b",
+                "a_b",
+                "2024-01-31",
+                "2024-02-01",
+            ),
+        ],
+    )
+
+
+def test_review_duckdb_floor_ceil_nan_matches_spark(session):
+    """Spark returns 0 for floor(NaN) and ceil(NaN) with ANSI off and on."""
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
+
+    for cond, expected_deleted in [
+        (lambda t: F.floor(t["v"]) > 2, [2]),
+        (lambda t: F.floor(t["v"]) == 0, [1]),
+        (lambda t: F.ceil(t["v"]) >= 3, [2]),
+        (lambda t: F.ceil(t["v"]) == 0, [1]),
+    ]:
+        _create_review_duck_table(session)
+        df = session.table("rev_t")
+        df.delete(changing(df) & cond(df)).execute()
+        remaining = [row[0] for row in stored(session, "rev_t", "id")]
+        assert remaining == [i for i in (1, 2, 3) if i not in expected_deleted]
+
+    # Stored floor(NaN) / ceil(NaN) into both DOUBLE and INT must store 0 (and keep row 3 untouched).
+    _create_review_duck_table(session)
+    df = session.table("rev_t")
+    df.update(
+        {"out_n": F.floor(df["v"]) + 0, "out_d": F.ceil(df["v"]) + 0},
+        where=changing(df),
+    ).execute()
+    assert stored(session, "rev_t", "id, out_n, out_d") == [
+        (1, 0, 0.0),
+        (2, 5, 6.0),
+        (3, 0, 0.0),
+    ]
+
+
+def test_review_duckdb_python_float_literals_match_spark(session, sent):
+    """Python float literals are DOUBLE in Spark, not SQL DECIMAL."""
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
+
+    for cond in [
+        lambda t: t["n"] * 0.1 == 0.3,
+        lambda t: t["f"] == 0.1,
+        lambda t: t["f"].isin(0.1, 0.2),
+        lambda t: t["f"] == -0.1,
+    ]:
+        _create_review_duck_table(session)
+        df = session.table("rev_t")
+        df.delete(changing(df) & cond(df)).execute()
+        assert stored(session, "rev_t", "id") == [(1,), (2,), (3,)]
+
+    # SQL decimal literals or DECIMAL columns compared against FLOAT must still be refused before DML.
+    for cond in [
+        lambda t: F.expr("f = 0.1"),
+        lambda t: F.expr("f IN (0.1, 0.2)"),
+        lambda t: t["f"] == t["dec"],
+    ]:
+        _create_review_duck_table(session)
+        df = session.table("rev_t")
+        before = stored(session, "rev_t", "id, out_n, out_d, out_s")
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed.*`float`"):
+            df.delete(changing(df) & cond(df)).execute()
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "rev_t", "id, out_n, out_d, out_s") == before
+
+
+def test_review_duckdb_confirmed_stored_values_refused_before_dml(session, sent):
+    """Confirmed Spark-differing functions in stored values must refuse before any write."""
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
+    cases = [
+        ({"out_d": lambda t: F.ln(t["v"]) + 0}, "`ln`"),
+        ({"out_d": lambda t: F.months_between(t["d2"], t["d1"]) + 0}, "`months_between`"),
+        ({"out_s": lambda t: F.call_function("dayname", t["d1"])}, "`dayname`"),
+        ({"out_s": lambda t: F.upper(t["s"])}, "`upper`"),
+        ({"out_s": lambda t: F.lower(t["s"])}, "`lower`"),
+        ({"out_s": lambda t: F.trim(t["s"])}, "`trim`"),
+        ({"out_n": lambda t: F.bit_count(t["n"])}, "`bit_count`"),
+        ({"out_s": lambda t: F.typeof(t["n"])}, "`typeof`"),
+        ({"out_s": lambda t: F.date_format(t["d1"], "SSS")}, "`date_format`"),
+    ]
+    for assign_spec, expected_reason in cases:
+        _create_review_duck_table(session)
+        df = session.table("rev_t")
+        before = stored(session, "rev_t", "id, out_n, out_d, out_s")
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            df.update({k: fn(df) for k, fn in assign_spec.items()}, where=changing(df)).execute()
+        assert expected_reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "rev_t", "id, out_n, out_d, out_s") == before
+
+    if HAS_MERGE:
+        _create_review_duck_table(session)
+        session._execute("CREATE TABLE rev_src AS SELECT * FROM rev_t")
+        target, src = session.table("rev_t"), session.table("rev_src")
+        before = stored(session, "rev_t", "id, out_d")
+        for clauses in [
+            [WhenMatched(changing(src)).update({"out_d": F.ln(src["v"]) + 0})],
+            [
+                WhenNotMatched(changing(src)).insert(
+                    {"id": src["id"] + 100, "out_d": F.ln(src["v"]) + 0}
+                )
+            ],
+        ]:
+            sent.clear()
+            with pytest.raises(ValueError, match="no rows were changed.*`ln`"):
+                target.merge(src, target["id"] == src["id"], clauses).execute()
+            assert all(sql.startswith(READS_TYPES) for sql in sent)
+            assert stored(session, "rev_t", "id, out_d") == before
+
+
+def test_review_duckdb_like_datediff_dates_and_error_formatting(session, sent):
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
+
+    # Escaped LIKE/ILIKE, column LIKE, scaled floor/ceil, and boundary-counting datediff units refused.
+    for cond, reason in [
+        (lambda t: ~t["s"].like("a\\_b"), "escape"),
+        (lambda t: ~t["s"].like("a\\%b"), "escape"),
+        (lambda t: t["s"].ilike("a\\_b"), "escape"),
+        (lambda t: t["s"].like(t["s2"]), "escape"),
+        (lambda t: F.expr("datediff(month, d1, d2) > 0"), "datediff"),
+        (lambda t: F.expr("datediff(quarter, d1, d2) > 0"), "datediff"),
+        (lambda t: F.expr("datediff(year, d1, d2) > 0"), "datediff"),
+        (lambda t: F.expr("floor(v, 1) > 2"), "scale"),
+        (lambda t: F.expr("ceil(v, 1) > 2"), "scale"),
+    ]:
+        _create_review_duck_table(session)
+        df = session.table("rev_t")
+        before = stored(session, "rev_t", "id, out_n, out_d, out_s")
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            df.delete(changing(df) & cond(df)).execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "rev_t", "id, out_n, out_d, out_s") == before
+
+    # Safe LIKE, Python datetime.date literals, SQL date_add(d, 3), and verified datediff units run.
+    for cond, expected_deleted in [
+        (lambda t: t["s"].like("a%"), [1, 2]),
+        (lambda t: t["d1"] == F.lit(datetime.date(2024, 1, 31)), [1]),
+        (lambda t: t["d1"] >= F.lit(datetime.date(2024, 1, 31)), [1]),
+        (lambda t: t["d1"].isin(datetime.date(2024, 1, 31)), [1]),
+        (lambda t: F.expr("date_add(d1, 3) > d2"), [1]),
+        (lambda t: F.expr("datediff(day, d1, d2) > 10"), [2]),
+        (lambda t: F.expr("datediff(week, d1, d2) > 1"), [2]),
+    ]:
+        _create_review_duck_table(session)
+        df = session.table("rev_t")
+        df.delete(changing(df) & cond(df)).execute()
+        remaining = [row[0] for row in stored(session, "rev_t", "id")]
+        assert remaining == [i for i in (1, 2, 3) if i not in expected_deleted]
+
+    # Capitalized "Storing ..." and no internal generated `t<digits>.` MERGE source alias in errors.
+    _create_review_duck_table(session)
+    df = session.table("rev_t")
+    with pytest.raises(ValueError) as error:
+        df.update({"out_n": F.lit(2.7)}, where=changing(df)).execute()
+    assert "no rows were changed. Storing " in str(error.value)
+    assert not re.search(r"\bt\d{6,}\.", str(error.value))
+
+    if HAS_MERGE:
+        session._execute("CREATE TABLE rev_src_err AS SELECT * FROM rev_t")
+        target, src = session.table("rev_t"), session.table("rev_src_err")
+        filtered = src.select("id", "a", "m", "d1", "v")
+        with pytest.raises(ValueError) as error:
+            target.merge(
+                filtered,
+                target["id"] == filtered["id"],
+                [WhenMatched(changing(filtered)).update({"out_d": F.ln(filtered["v"])})],
+            ).execute()
+        assert not re.search(r"\bt\d{6,}\.", str(error.value))
+        assert not re.search(r"\br[0-9a-f]{32}\.", str(error.value))
+
+
+def test_stored_lambda_confirmed_unsafe_functions_refused_before_dml(session, sent):
+    """Confirmed Spark-differing functions inside stored lambdas must refuse before DML."""
+    session._execute(
+        "CREATE OR REPLACE TABLE lam_val ("
+        "id INT, out_d DOUBLE, out_s VARCHAR, a INT[], v DOUBLE[], s_arr VARCHAR[], m MAP(INT, INT))"
+    )
+    session._cur.executemany(
+        "INSERT INTO lam_val VALUES (?, ?, ?, ?, ?, ?, MAP([1], [?]))",
+        [
+            (1, 0.0, "", [30, 10], [0.0, 1.0], ["ß", "a"], 1),
+            (2, 0.0, "", [30, 10], [1.0, 2.0], ["ab", "cd"], 1),
+            (3, 0.0, "", [7, 10], [0.0, 1.0], ["ß", "a"], 2),
+        ],
+    )
+    df = session.table("lam_val")
+    changing = (df["a"][0] == 30) & (df["m"][1] == 1)
+    before = stored(session, "lam_val", "id, out_d, out_s")
+
+    for vals, reason in [
+        ({"out_d": F.transform(df["v"], lambda x: F.ln(x))[0]}, "`ln`"),
+        ({"out_d": F.transform(df["a"], lambda y: F.ln(y - 30))[0]}, "`ln`"),
+        ({"out_s": F.transform(df["s_arr"], lambda y: F.upper(y))[0]}, "`upper`"),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            df.update(vals, where=changing).execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "lam_val", "id, out_d, out_s") == before
+
+    # Safe stored lambda with floor(NaN) matches Spark (returns 0 for NaN, keeps row 3 untouched).
+    session._execute(
+        "CREATE OR REPLACE TABLE lam_nan ("
+        "id INT, out_d DOUBLE, a INT[], v DOUBLE[], m MAP(INT, INT)); "
+        "INSERT INTO lam_nan VALUES "
+        "(1, 0.0, [30, 10], [CAST('NaN' AS DOUBLE), 1.5], MAP([1], [1])), "
+        "(2, 0.0, [30, 10], [5.5, 1.5], MAP([1], [1])), "
+        "(3, 0.0, [7, 10], [CAST('NaN' AS DOUBLE), 1.5], MAP([1], [2]))"
+    )
+    df_nan = session.table("lam_nan")
+    df_nan.update(
+        {"out_d": F.transform(df_nan["v"], lambda x: F.floor(x))[0]},
+        where=(df_nan["a"][0] == 30) & (df_nan["m"][1] == 1),
+    ).execute()
+    assert stored(session, "lam_nan", "id, out_d") == [(1, 0.0), (2, 5.0), (3, 0.0)]
