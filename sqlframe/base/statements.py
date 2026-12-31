@@ -545,13 +545,10 @@ def _check_destination_type(
     display_val: exp.Expr,
     session: _BaseSession,
     is_new: bool,
-    has_unknown_lookup: bool = False,
 ) -> None:
     if not target_type or target_type.is_type(UNKNOWN):
         return
     typed_val = typed_val.unalias()
-    if has_unknown_lookup and (not typed_val.type or typed_val.is_type(UNKNOWN)):
-        return
     engine = session.execution_dialect
     # Postgres raises an error for text exceeding `varchar(n)`/`char(n)` (matching Spark INSERT),
     # rather than silently cutting it off like an explicit `CAST(... AS VARCHAR(n))`.
@@ -563,7 +560,7 @@ def _check_destination_type(
     stored = exp.Cast(this=typed_val.copy(), to=check_type)
     difference = get_difference(stored, session)
     if difference:
-        rendered = _clean_display_sql(display_val, session.input_dialect)
+        rendered = _clean_display_sql(display_val.unalias(), session.input_dialect)
         raise _refuse(
             f"Storing `{rendered}` into column `{col_name}` of type "
             f"`{target_type.sql(engine)}` can have another result on {type(engine).__name__} than "
@@ -573,7 +570,13 @@ def _check_destination_type(
 
 
 def _rewrite_floor_ceil_nan(node: exp.Expr) -> exp.Expr:
-    """Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on)."""
+    """
+    Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on).
+
+    Infinite inputs and values outside signed 64-bit integer range intentionally keep native
+    DuckDB/Postgres behavior (including native integer-target overflow errors), rather than being
+    clamped or refused.
+    """
     arg = node.this.copy()
     return exp.Case(
         ifs=[
@@ -708,8 +711,23 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 )
 
     problem = next(filter(None, problems), None)
+    if problem and is_new:
+        raise _refuse(problem)
+    if problem:
+        return statement
+    for part, condition in checks:
+        for node in part.walk():
+            unverified = get_unverified_function_difference(
+                node, session, is_condition=condition is not None
+            )
+            if unverified:
+                display = node_map.get(id(node), node)
+                raise _refuse(
+                    f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
+                    f"result on {type(engine).__name__} than in Spark: {unverified}. The "
+                    "statement could then write other rows or values." + ("" if is_new else WAY_OUT)
+                )
     if target_types:
-        has_unknown_lookup = bool(problem)
         for col_name, (_, prepared_val, typed_val) in checked_value_entries:
             if col_name is not None:
                 _check_destination_type(
@@ -719,7 +737,6 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     prepared_val,
                     session,
                     is_new,
-                    has_unknown_lookup,
                 )
         has_update_all, has_insert_all = _get_star_assignments(statement)
         if selects_new_rows and (has_update_all or has_insert_all):
@@ -733,7 +750,6 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                         node_map.get(id(src_expr), src_expr),
                         session,
                         is_new,
-                        has_unknown_lookup,
                     )
             if has_insert_all:
                 target_items = list(target_types.items())
@@ -757,25 +773,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                         node_map.get(id(src_expr), src_expr),
                         session,
                         is_new,
-                        has_unknown_lookup,
                     )
-
-    if problem and is_new:
-        raise _refuse(problem)
-    if problem:
-        return statement
-    for part, condition in checks:
-        if condition is None:
-            continue
-        for node in part.walk():
-            unverified = get_unverified_function_difference(node, session)
-            if unverified:
-                display = node_map.get(id(node), node)
-                raise _refuse(
-                    f"`{_clean_display_sql(display, session.input_dialect)}` can have another "
-                    f"result on {type(engine).__name__} than in Spark: {unverified}. The "
-                    "statement could then write other rows or values." + ("" if is_new else WAY_OUT)
-                )
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
     for prepared_float in float_rewrites.values():
