@@ -1344,6 +1344,20 @@ UNSAFE = {
         lambda t: F.size(F.filter(F.array(t["id"]), lambda p: p / t["x"] > 1)) + 0,
         "instead of NULL",
     ),
+    "implicit div into int": (
+        lambda t: F.transform(F.array(t["id"] * 30), lambda v: v / 4)[0],
+        "rounds a fraction",
+    ),
+    "implicit shadowed div into int": (
+        lambda t: F.transform(F.array(t["id"] * 30), lambda id: id / 4)[0],
+        "rounds a fraction",
+    ),
+    "implicit float into int from filter": (
+        lambda t: F.when(F.size(F.filter(t["a"], lambda p: p == "one")) > 0, F.lit(2.7)).otherwise(
+            F.lit(0.0)
+        ),
+        "rounds a fraction",
+    ),
 }
 
 
@@ -2183,3 +2197,32 @@ def test_merge_safe_aliased_floor_destination_still_runs(session):
         [WhenMatched(changing).update({"n": F.floor(source["a"][0] / 4)})],
     ).execute()
     assert stored(session, "dt", "id, n") == [(1, 7), (2, 7), (9, 0)]
+
+
+def test_stored_lambda_implicit_destination_conversions(session, sent):
+    _create_dest_type_table(session)
+    df = session.table("dt")
+    before = stored(session, "dt", "*")
+
+    for vals, reason in [
+        ({"n": F.transform(df["a"], lambda v: v / 4)[0]}, "rounds a fraction"),
+        ({"a": F.transform(df["a"], lambda v: v / 4)}, "rounds a fraction"),
+        ({"txt": F.transform(df["d"], lambda d: d * 1e10)[0]}, "look different as text"),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            df.update(vals, where=df["id"] == 1).execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "dt", "*") == before
+
+    # Safe whole-number stored lambdas into INT still run and match Spark.
+    df.update(
+        {"n": F.transform(df["a"], lambda a: F.floor(a / 4).cast("int"))[0]},
+        where=df["id"] == 1,
+    ).execute()
+    df.update(
+        {"n": F.transform(df["a"], lambda v: v * 2)[0]},
+        where=df["id"] == 2,
+    ).execute()
+    assert stored(session, "dt", "id, n") == [(1, 7), (2, 60), (9, 0)]
