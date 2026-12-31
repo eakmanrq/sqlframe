@@ -2297,6 +2297,31 @@ def test_arrays_overlap(get_session_and_func, get_func):
     ).collect() == [Row(value=True, value2=False)]
 
 
+def test_substring_evaluates_a_volatile_length_once(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the clamp that repeats the length is the DuckDB one")
+    expr = get_func("expr", session)
+    session._conn.execute("CREATE SEQUENCE substring_length_seq START 1")
+    df = session.createDataFrame([("abcdef",)], ("s",))
+    # Spark returns an empty string for a negative length, so the length is clamped. Clamping it
+    # twice would evaluate the sequence a second time and change the length from 1 to -1.
+    row = df.select(substring("s", 2, expr("3 - 2 * nextval('substring_length_seq')"))).first()
+    assert row[0] == "b"
+    assert session._conn.execute("SELECT currval('substring_length_seq')").fetchone()[0] == 1
+
+
+def test_substring_names_unnamed_columns_from_the_length(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("names the DuckDB rewrite changes")
+    upper = get_func("upper", session)
+    df = session.createDataFrame([("abcdef", 1, 3)], ("s", "n", "m"))
+    out = df.select(substring(upper("s"), 2, df.n), substring(upper("s"), 2, df.m))
+    assert out.columns == ["substring__n__", "substring__m__"]
+    assert out.select(*out.columns).first() == Row(substring__n__="B", substring__m__="BCD")
+
+
 def test_slice(get_session_and_func, get_func):
     session, slice = get_session_and_func("slice")
     lit = get_func("lit", session)
