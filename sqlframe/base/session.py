@@ -607,7 +607,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             }
             if isinstance(dialect, sqlglot.dialects.Hive):
                 name_pivots(expression, views, self.catalog.get_columns, qualify)
-                mark_spark_pivots(expression)
+                mark_spark_pivots(expression, truncate_int_casts=bool(truncates))
             if not isinstance(dialect, sqlglot.dialects.DuckDB):
                 rename_lambda_parameters(expression, itertools.chain(*views.values()))
             mark_stars_next_to_pivots(expression)

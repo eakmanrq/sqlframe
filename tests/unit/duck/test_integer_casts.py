@@ -222,11 +222,45 @@ def test_pivot_integer_cast_with_adjacent_count_evaluates_aggregate_once(session
 def test_pivot_integer_cast_declined_expression_never_emits_multiple_aggregates(session):
     from sqlframe.base.exceptions import UnsupportedOperationError
 
-    # Exotic unaliased computed buckets cannot be lifted safely; must raise rather than
-    # falling through and emitting 5 aggregates inside exp.Pivot.
+    # Genuine non-constant / volatile unaliased buckets cannot be lifted safely; must raise rather
+    # than falling through and emitting 5 aggregates inside exp.Pivot.
     for query in (
-        "SELECT * FROM physical_t PIVOT (CAST(MAX(x) AS INT) FOR y IN (1 + 2))",
-        "SELECT * FROM physical_t PIVOT (TRY_CAST(SUM(x) AS INT) FOR y IN (1 + 2))",
+        "SELECT * FROM physical_t PIVOT (CAST(MAX(x) AS INT) FOR y IN (my_opaque_fn(1)))",
+        "SELECT * FROM physical_t PIVOT (TRY_CAST(SUM(x) AS INT) FOR y IN (NEXTVAL('sq')))",
     ):
         with pytest.raises(UnsupportedOperationError):
             session._to_sql(parse_one(query, read="spark"), quote_identifiers=False)
+
+
+def test_pivot_integer_cast_keeps_filter_within_group_and_folds_bucket_cast(session):
+    sql_flt = session._to_sql(
+        parse_one(
+            "SELECT * FROM physical_t PIVOT (CAST(MAX(x) FILTER (WHERE x < 4) AS INT) FOR y IN (9 AS b))",
+            read="spark",
+        ),
+        quote_identifiers=False,
+    )
+    assert sql_flt.upper().count("MAX(") == 1, sql_flt
+    assert "FILTER (WHERE" not in sql_flt.upper().split("PIVOT(")[0], sql_flt
+
+    sql_wg = session._to_sql(
+        parse_one(
+            "SELECT * FROM physical_t PIVOT (CAST(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) AS INT) FOR y IN (9 AS b))",
+            read="spark",
+        ),
+        quote_identifiers=False,
+    )
+    assert "PIVOT(" in sql_wg.upper(), sql_wg
+    outer_before_pivot = sql_wg.upper().split("PIVOT(")[0]
+    assert "WITHIN GROUP" not in outer_before_pivot, sql_wg
+    assert "QUANTILE_CONT" in sql_wg.upper() or "APPROX_QUANTILE" in sql_wg.upper(), sql_wg
+
+    sql_bin = session._to_sql(
+        parse_one(
+            "SELECT * FROM physical_t PIVOT (SUM(x) FOR y IN (CAST(9.8 AS INT) AS b))",
+            read="spark",
+        ),
+        quote_identifiers=False,
+    )
+    assert "TRUNC(" not in sql_bin.upper(), sql_bin
+    assert "CAST(9 AS INT)" in sql_bin.upper(), sql_bin

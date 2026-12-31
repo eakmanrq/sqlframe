@@ -16,7 +16,11 @@ from itertools import chain
 from sqlglot import exp
 
 from sqlframe.base.exceptions import UnsupportedOperationError
-from sqlframe.base.transforms import _top_level_aggregates, wrap_pivot_preserving_native
+from sqlframe.base.transforms import (
+    _top_level_aggregates,
+    fold_pivot_in_constants,
+    wrap_pivot_preserving_native,
+)
 
 
 class _Kind(IntEnum):
@@ -97,17 +101,23 @@ _SAME_KIND = (
 _RUN_PER_MENTION = (exp.Window, exp.UDTF, exp.Query, exp.Anonymous)
 
 
-def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp.Expr:
-    """
-    Make the casts to whole numbers in a query for DuckDB cut off the fraction, as Spark does.
+_AGGREGATE_MODIFIERS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
+    cls
+    for cls in (
+        exp.Filter,
+        exp.WithinGroup,
+        exp.IgnoreNulls,
+        getattr(exp, "RespectNulls", None),
+    )
+    if cls is not None
+)
 
-    Args:
-        expression: The query. It is copied if it has to change.
-        by_default: Whether to change the casts that have no `truncates` argument.
-    """
-    types = _Types()
-    changes = []
-    for position, cast in enumerate(expression.find_all(exp.Cast)):
+
+def _collect_cast_changes(
+    casts: t.Sequence[exp.Cast], types: _Types, by_default: bool
+) -> t.List[t.Tuple[int, _Type]]:
+    changes: t.List[t.Tuple[int, _Type]] = []
+    for position, cast in enumerate(casts):
         if type(cast) not in (exp.Cast, exp.TryCast) or not cast.args.get("truncates", by_default):
             continue
         target, depth = _unwrap(cast.to)
@@ -118,28 +128,56 @@ def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp
             continue
         if source is None or source[0] in (_Kind.DECIMAL, _Kind.DOUBLE) or source[1] != depth:
             changes.append((position, source))
+    return changes
+
+
+def _liftable_aggregate_units(node: exp.Expr) -> t.List[exp.Expr]:
+    """Return top-level aggregate expressions including enclosing FILTER / WITHIN GROUP / NULLS modifiers."""
+    units: t.List[exp.Expr] = []
+    seen: t.Set[int] = set()
+    for agg in _top_level_aggregates(node):
+        unit: exp.Expr = agg
+        while (
+            unit is not node
+            and isinstance(unit.parent, _AGGREGATE_MODIFIERS)
+            and unit.parent.this is unit
+        ):
+            unit = unit.parent
+        if id(unit) not in seen:
+            seen.add(id(unit))
+            units.append(unit)
+    return units
+
+
+def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp.Expr:
+    """
+    Make the casts to whole numbers in a query for DuckDB cut off the fraction, as Spark does.
+
+    Args:
+        expression: The query. It is copied if it has to change.
+        by_default: Whether to change the casts that have no `truncates` argument.
+    """
+    types = _Types()
+    changes = _collect_cast_changes(list(expression.find_all(exp.Cast)), types, by_default)
     if not changes:
         return expression
 
     expression = expression.copy()
-    casts = list(expression.find_all(exp.Cast))
+    if expression.find(exp.Pivot):
+        fold_pivot_in_constants(
+            expression, truncate_int_casts=by_default, only_truncating_int_casts=True
+        )
+        types = _Types()
+        casts = list(expression.find_all(exp.Cast))
+        changes = _collect_cast_changes(casts, types, by_default)
+        if not changes:
+            return expression
+    else:
+        casts = list(expression.find_all(exp.Cast))
     if _lift_unknown_pivot_casts(expression, casts, changes):
         types = _Types()
         casts = list(expression.find_all(exp.Cast))
-        changes = []
-        for position, cast in enumerate(casts):
-            if type(cast) not in (exp.Cast, exp.TryCast) or not cast.args.get(
-                "truncates", by_default
-            ):
-                continue
-            target, depth = _unwrap(cast.to)
-            if target.this not in _WHOLE_NUMBERS:
-                continue
-            source = types.get(cast.this)
-            if source == (_Kind.NULL, 0):
-                continue
-            if source is None or source[0] in (_Kind.DECIMAL, _Kind.DOUBLE) or source[1] != depth:
-                changes.append((position, source))
+        changes = _collect_cast_changes(casts, types, by_default)
     for position, source in changes:
         if source is not None:
             continue
@@ -230,7 +268,7 @@ def _lift_unknown_pivot_casts(
                 continue
 
             template = agg.unalias().copy()
-            top_aggs = _top_level_aggregates(template)
+            top_aggs = _liftable_aggregate_units(template)
             if not top_aggs:
                 idx = len(inner_agg_exprs)
                 inner_agg_exprs.append(agg.unalias().copy())
