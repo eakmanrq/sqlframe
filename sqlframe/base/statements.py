@@ -28,11 +28,15 @@ from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.schema import MappingSchema
 
 from sqlframe.base.differences import (
+    CASE_INSENSITIVE,
     DIFFERENCE,
     IS_RIGHT,
+    LONG_HEX,
+    OTHER_FLAGS,
     PATTERN_PART,
     SQLGLOT_VERSION,
     get_difference,
+    has_digit_class,
     has_whitespace_class,
     mark_positions_of_lambdas,
 )
@@ -50,7 +54,7 @@ if t.TYPE_CHECKING:
 ARRAY = exp.DataType.Type.ARRAY
 UNKNOWN = exp.DataType.Type.UNKNOWN
 _SPARK_WHITESPACE = r" \t\n\x0b\f\r"
-_UNSAFE_WHITESPACE_FLAGS = re.compile(r"\(\?[a-zA-Z]*[xU]")
+_SPARK_DIGITS = "0-9"
 
 WAY_OUT = (
     " To run it anyway, use `F.element_at(array, position + 1)` or `F.element_at(map, key)` instead of "
@@ -140,12 +144,46 @@ def _array_of(element: t.Optional[exp.Expr]) -> exp.DataType:
     return exp.DataType(this=ARRAY, expressions=[element.copy()] if element else [], nested=True)
 
 
+def _get_value_assignments(statement: exp.Expr) -> t.List[t.Tuple[t.Optional[str], exp.Expr]]:
+    """Get `(target_column_name, value_expr)` pairs for every explicit UPDATE or MERGE assignment."""
+    assignments: t.List[t.Tuple[t.Optional[str], exp.Expr]] = []
+    for update in statement.find_all(exp.Update):
+        for expr in update.expressions:
+            if isinstance(expr, exp.EQ) and expr.expression is not None:
+                name = expr.this.name if isinstance(expr.this, exp.Expr) else str(expr.this)
+                assignments.append((name, expr.expression))
+    for insert in statement.find_all(exp.Insert):
+        if isinstance(insert.expression, exp.Star) or not insert.expression:
+            continue
+        cols = insert.this.expressions if isinstance(insert.this, exp.Tuple) else []
+        for idx, value in enumerate(insert.expression.expressions):
+            if value is not None:
+                col_expr = cols[idx] if idx < len(cols) else None
+                name = (
+                    (col_expr.name if isinstance(col_expr, exp.Expr) else str(col_expr))
+                    if col_expr is not None
+                    else None
+                )
+                assignments.append((name, value))
+    return assignments
+
+
 def _get_values(statement: exp.Expr) -> t.List[exp.Expr]:
     """Get the values that an UPDATE or MERGE stores."""
-    values = [x.expression for update in statement.find_all(exp.Update) for x in update.expressions]
-    for insert in statement.find_all(exp.Insert):
-        values += insert.expression.expressions
-    return [value for value in values if value]
+    return [value for _, value in _get_value_assignments(statement)]
+
+
+def _get_star_assignments(statement: exp.Expr) -> t.Tuple[bool, bool]:
+    """Return `(has_update_all, has_insert_all)` for MERGE star clauses."""
+    has_update_all = any(
+        isinstance(expr, exp.Star)
+        for update in statement.find_all(exp.Update)
+        for expr in update.expressions
+    )
+    has_insert_all = any(
+        isinstance(insert.expression, exp.Star) for insert in statement.find_all(exp.Insert)
+    )
+    return has_update_all, has_insert_all
 
 
 def _get_conditions(statement: exp.Expr) -> t.List[exp.Expr]:
@@ -160,12 +198,15 @@ def _get_conditions(statement: exp.Expr) -> t.List[exp.Expr]:
 _KEEP_NAMES = ", normalization_strategy=case_sensitive"
 
 
-def _read_schema(query: exp.Expr, session: _BaseSession) -> MappingSchema:
+def _read_schema(
+    query: exp.Expr, session: _BaseSession
+) -> t.Tuple[MappingSchema, t.Dict[str, exp.DataType]]:
     """
     Read the types of the columns that a query uses, for exactly the tables that it reads.
 
     Each of these tables gets a name of its own in the query, because tables in several schemas can
     share a name. Its columns don't change, because they refer to the table's alias.
+    Also returns the ordered parsed column types for the target table in `FROM`.
     """
     tables = {
         id(source): source
@@ -180,6 +221,17 @@ def _read_schema(query: exp.Expr, session: _BaseSession) -> MappingSchema:
     types = {name: session.catalog._get_column_types(name) for name in dict.fromkeys(names)}
 
     engine = session.execution_dialect
+    from_table = query.args.get("from_")
+    target_source = from_table.this if from_table else None
+    target_types: t.Dict[str, exp.DataType] = {}
+    for table, name in zip(tables.values(), names):
+        if table is target_source:
+            target_types = {
+                _normalize(column, engine): _parse_type(type_, engine)
+                for column, type_ in types[name].items()
+            }
+            break
+
     for dialect in (session.input_dialect, engine):  # like session._to_sql()
         normalize_identifiers(query, dialect=dialect)
 
@@ -201,7 +253,7 @@ def _read_schema(query: exp.Expr, session: _BaseSession) -> MappingSchema:
                     for x, y in columns.items()
                 },
             )
-    return schema
+    return schema, target_types
 
 
 def _normalize(name: str, engine: Dialect) -> str:
@@ -259,7 +311,9 @@ def _name_tables_of_columns(query: exp.Expr, schema: MappingSchema) -> None:
                 column.set("table", exp.to_identifier(table))
 
 
-def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
+def _annotate(
+    statement: exp.Expr, session: _BaseSession
+) -> t.Tuple[MappingSchema, t.Dict[str, exp.DataType]]:
     """
     Find the types in a copy of a statement.
 
@@ -275,9 +329,10 @@ def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
         where=statement.args.get("where"),
     )
     schema = MappingSchema(dialect=_KEEP_NAMES)
+    target_types: t.Dict[str, exp.DataType] = {}
     try:
         qualify_tables(query, dialect=session.input_dialect)
-        schema = _read_schema(query, session)
+        schema, target_types = _read_schema(query, session)
         _name_tables_of_columns(query, schema)
         qualify(
             query,
@@ -293,6 +348,7 @@ def _annotate(statement: exp.Expr, session: _BaseSession) -> None:
     except (OptimizeError, SchemaError):
         pass  # The types that depend on the rest stay unknown.
     StatementTypeAnnotator(schema, session).annotate(query)
+    return schema, target_types
 
 
 def _depends_on_type(
@@ -382,19 +438,44 @@ def _count_from_one(lookup: exp.Bracket, session: _BaseSession) -> None:
     lookup.set("offset", offset)
 
 
-def _normalize_whitespace_pattern(pattern: str) -> t.Optional[str]:
+def _rewrite_char_class(
+    inner: t.List[str], escape: str, neg_escape: str, chars: str
+) -> t.Optional[t.List[str]]:
+    if neg_escape in inner:
+        if inner == [neg_escape]:
+            return ["^", chars]
+        if inner == ["^", neg_escape]:
+            return [chars]
+        return None
+    if escape not in inner:
+        return inner
+    for idx, token in enumerate(inner):
+        if token != escape:
+            continue
+        is_range_end = idx >= 2 and inner[idx - 1] == "-" and not (idx == 2 and inner[0] == "^")
+        is_range_start = idx + 2 < len(inner) and inner[idx + 1] == "-"
+        if is_range_end or is_range_start:
+            return None
+    return [chars if tok == escape else tok for tok in inner]
+
+
+def _normalize_regex_pattern(pattern: str, is_duckdb: bool) -> t.Optional[str]:
     """
-    Rewrite `\\s` and `\\S` to Spark's exact ASCII whitespace class `[ \\t\\n\\x0b\\f\\r]`, so
-    DuckDB (which omits `\\x0b`) and Postgres (whose `\\s` is locale-dependent) match Spark.
-    Returns None if the pattern uses constructs that can't be safely rewritten.
+    Rewrite `\\s`/`\\S` (both engines) and `\\d`/`\\D` (Postgres) to Spark's exact ASCII classes
+    `[ \\t\\n\\x0b\\f\\r]` and `[0-9]` so DuckDB and Postgres match Spark across locales.
+    Returns None if the pattern needs no rewrite or uses constructs that can't be safely rewritten.
     """
     parts = PATTERN_PART.findall(pattern)
-    if not has_whitespace_class(parts):
+    needs_ws = has_whitespace_class(parts)
+    needs_digit = not is_duckdb and has_digit_class(parts)
+    if not (needs_ws or needs_digit):
         return None
     if any(part in ("\\Q", "[]", "[^]") for part in parts):
         return None
     unclassed = "".join(part for part in parts if not part.startswith(("[", "\\")))
-    if _UNSAFE_WHITESPACE_FLAGS.search(unclassed):
+    if CASE_INSENSITIVE.search(unclassed) or OTHER_FLAGS.search(unclassed):
+        return None
+    if not is_duckdb and LONG_HEX.search(pattern):
         return None
 
     rewritten: t.List[str] = []
@@ -403,33 +484,70 @@ def _normalize_whitespace_pattern(pattern: str) -> t.Optional[str]:
             rewritten.append(f"[{_SPARK_WHITESPACE}]")
         elif part == "\\S":
             rewritten.append(f"[^{_SPARK_WHITESPACE}]")
+        elif not is_duckdb and part == "\\d":
+            rewritten.append(f"[{_SPARK_DIGITS}]")
+        elif not is_duckdb and part == "\\D":
+            rewritten.append(f"[^{_SPARK_DIGITS}]")
         elif part.startswith("["):
-            inner = re.findall(r"\\.|.", part[1:-1], re.DOTALL)
-            if "\\S" in inner:
-                if inner == ["\\S"]:
-                    rewritten.append(f"[^{_SPARK_WHITESPACE}]")
-                elif inner == ["^", "\\S"]:
-                    rewritten.append(f"[{_SPARK_WHITESPACE}]")
-                else:
-                    return None
-            elif "\\s" in inner:
-                for idx, token in enumerate(inner):
-                    if token != "\\s":
-                        continue
-                    is_range_end = (
-                        idx >= 2 and inner[idx - 1] == "-" and not (idx == 2 and inner[0] == "^")
-                    )
-                    is_range_start = idx + 2 < len(inner) and inner[idx + 1] == "-"
-                    if is_range_end or is_range_start:
-                        return None
-                rewritten.append(
-                    "[" + "".join(_SPARK_WHITESPACE if tok == "\\s" else tok for tok in inner) + "]"
-                )
-            else:
-                rewritten.append(part)
+            inner: t.Optional[t.List[str]] = re.findall(r"\\.|.", part[1:-1], re.DOTALL)
+            if inner is not None and needs_ws:
+                inner = _rewrite_char_class(inner, "\\s", "\\S", _SPARK_WHITESPACE)
+            if inner is not None and needs_digit:
+                inner = _rewrite_char_class(inner, "\\d", "\\D", _SPARK_DIGITS)
+            if inner is None:
+                return None
+            rewritten.append("[" + "".join(inner) + "]")
         else:
             rewritten.append(part)
     return "".join(rewritten)
+
+
+def _get_source_columns(
+    using: t.Optional[exp.Expr], schema: MappingSchema, engine: Dialect
+) -> t.List[t.Tuple[str, exp.Expr]]:
+    """Extract `(normalized_col_name, annotated_expr)` pairs from a MERGE USING source."""
+    if using is None:
+        return []
+    inner = using.this if isinstance(using, exp.Subquery) else using
+    if isinstance(inner, exp.Query):
+        return [
+            (_normalize(sel.alias_or_name, engine), sel.unalias())
+            for sel in inner.selects
+            if sel.alias_or_name
+        ]
+    if isinstance(inner, exp.Table):
+        cols = []
+        for col_name in schema.column_names(inner):
+            col_expr = exp.column(col_name)
+            col_expr.type = schema.get_column_type(inner, col_name)
+            cols.append((_normalize(col_name, engine), col_expr))
+        return cols
+    return []
+
+
+def _check_destination_type(
+    col_name: str,
+    target_type: t.Optional[exp.DataType],
+    typed_val: exp.Expr,
+    display_val: exp.Expr,
+    session: _BaseSession,
+    is_new: bool,
+    has_unknown_lookup: bool = False,
+) -> None:
+    if not target_type or target_type.is_type(UNKNOWN):
+        return
+    if has_unknown_lookup and (not typed_val.type or typed_val.is_type(UNKNOWN)):
+        return
+    engine = session.execution_dialect
+    stored = exp.Cast(this=typed_val.copy(), to=target_type.copy())
+    difference = get_difference(stored, session)
+    if difference:
+        raise _refuse(
+            f"storing `{display_val.sql(session.input_dialect)}` into column `{col_name}` of type "
+            f"`{target_type.sql(engine)}` can have another result on {type(engine).__name__} than "
+            f"in Spark: {difference}. The statement could then write other rows or values."
+            + ("" if is_new else WAY_OUT)
+        )
 
 
 def _is_regex_list_function(node: exp.Expr) -> bool:
@@ -474,11 +592,11 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         for typed_lookup, lookup in typed_nodes
         if isinstance(lookup, exp.Bracket)
     ]
-    conditions, values = (
-        list(zip(*map(get_parts, (statement, prepared, typed))))
-        for get_parts in (_get_conditions, _get_values)
-    )
-    _annotate(typed, session)
+    conditions = list(zip(*map(_get_conditions, (statement, prepared, typed))))
+    value_targets = [col_name for col_name, _ in _get_value_assignments(statement)]
+    values = list(zip(*map(_get_values, (statement, prepared, typed))))
+    typed_using = typed.args.get("using")
+    schema, target_types = _annotate(typed, session)
 
     problems = [_set_type(lookup, typed_lookup, session) for lookup, typed_lookup in typed_lookups]
     if session._is_duckdb:
@@ -498,7 +616,12 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
 
     # Values that are the same as before can still be wrong for the rows that a statement selects now.
     selects_new_rows = is_new or any(map(is_changed, conditions))
-    checked_values = [part for part in values if selects_new_rows or is_changed(part)]
+    checked_value_entries = [
+        (col_name, part)
+        for col_name, part in zip(value_targets, values)
+        if selects_new_rows or is_changed(part)
+    ]
+    checked_values = [part for _, part in checked_value_entries]
     checks = [(part, part) for *_, part in conditions if selects_new_rows or checked_values]
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
@@ -508,7 +631,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             if _is_regex_list_function(node):
                 pattern = node.expression or node.expressions[1]
                 if pattern.is_string:
-                    normalized = _normalize_whitespace_pattern(pattern.name)
+                    normalized = _normalize_regex_pattern(pattern.name, session._is_duckdb)
                     if normalized is not None:
                         prepared_pattern = node_map.get(id(pattern))
                         if prepared_pattern is not None:
@@ -524,6 +647,58 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 )
 
     problem = next(filter(None, problems), None)
+    if target_types:
+        has_unknown_lookup = bool(problem)
+        for col_name, (_, prepared_val, typed_val) in checked_value_entries:
+            if col_name is not None:
+                _check_destination_type(
+                    col_name,
+                    target_types.get(_normalize(col_name, engine)),
+                    typed_val,
+                    prepared_val,
+                    session,
+                    is_new,
+                    has_unknown_lookup,
+                )
+        has_update_all, has_insert_all = _get_star_assignments(statement)
+        if selects_new_rows and (has_update_all or has_insert_all):
+            src_cols = _get_source_columns(typed_using, schema, engine)
+            if has_update_all:
+                for src_name, src_expr in src_cols:
+                    _check_destination_type(
+                        src_name,
+                        target_types.get(src_name),
+                        src_expr,
+                        node_map.get(id(src_expr), src_expr),
+                        session,
+                        is_new,
+                        has_unknown_lookup,
+                    )
+            if has_insert_all:
+                target_items = list(target_types.items())
+                by_name = all(src_name in target_types for src_name, _ in src_cols)
+                pairs = (
+                    [
+                        (src_name, target_types[src_name], src_expr)
+                        for src_name, src_expr in src_cols
+                    ]
+                    if by_name
+                    else [
+                        (t_name, t_type, src_expr)
+                        for (t_name, t_type), (_, src_expr) in zip(target_items, src_cols)
+                    ]
+                )
+                for col_name, target_type, src_expr in pairs:
+                    _check_destination_type(
+                        col_name,
+                        target_type,
+                        src_expr,
+                        node_map.get(id(src_expr), src_expr),
+                        session,
+                        is_new,
+                        has_unknown_lookup,
+                    )
+
     if problem and is_new:
         raise _refuse(problem)
     if problem:

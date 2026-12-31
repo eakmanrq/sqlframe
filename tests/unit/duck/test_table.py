@@ -1645,7 +1645,7 @@ def test_whitespace_patterns_match_spark(session, condition, ids):
     check(session, "ws", lambda t: ((t["a"][0] == 30) & (t["m"][1] == 5)) & condition(t), ids)
 
 
-@pytest.mark.parametrize("pattern", [r"[\S,]+", r"(?x)\s+"])
+@pytest.mark.parametrize("pattern", [r"[\S,]+", r"[a\S]+"])
 def test_unrewritable_whitespace_pattern_is_refused(session, sent, pattern):
     session._execute("CREATE TABLE ws (id INT, x INT, a INT[], m MAP(INT, INT), txt VARCHAR)")
     session._cur.execute(
@@ -1662,3 +1662,309 @@ def test_unrewritable_whitespace_pattern_is_refused(session, sent, pattern):
     # Without a changed lookup, the statement stays unchanged and still runs.
     unchanged = lambda t: (F.element_at(t["a"], 1) == 30) & (F.size(F.split(t["txt"], r"\s+")) == 2)
     check(session, "ws", unchanged, [])
+
+
+@pytest.mark.parametrize(
+    "condition, reason",
+    [
+        (lambda t: F.size(F.split(t["txt"], "(?m)^b")) == 2, "flags"),
+        (lambda t: F.size(F.split(t["txt"], "(?m:^b)")) == 2, "flags"),
+        (lambda t: F.size(F.split(t["txt"], r"(?x)\s+")) == 2, "flags"),
+        (lambda t: F.size(F.split(t["txt"], "(?x)[ ,]")) == 2, "flags"),
+        (lambda t: F.size(F.split(t["txt"], r"(?U)\w+")) == 2, "flags"),
+        (lambda t: F.size(F.split(t["txt"], "(?d)^b")) == 2, "flags"),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit("(?m)^b"), 0)) == 1, "flags"),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit(r"(?U)\w+"), 0)) == 2, "flags"),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit(r"\s*"), 0)) == 4, "empty text"),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit("a*"), 0)) == 4, "empty text"),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit("a?"), 0)) == 4, "empty text"),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit("(?:)"), 0)) == 4, "empty text"),
+        (lambda t: F.size(F.regexp_extract_all(t["txt"], F.lit(""), 0)) == 4, "empty text"),
+    ],
+    ids=[
+        "split (?m)^b",
+        "split (?m:^b)",
+        "split (?x)\\s+",
+        "split (?x)[ ,]",
+        "split (?U)\\w+",
+        "split (?d)^b",
+        "extract (?m)^b",
+        "extract (?U)\\w+",
+        "extract \\s* emoji",
+        "extract a* emoji",
+        "extract a? emoji",
+        "extract (?:) emoji",
+        "extract empty emoji",
+    ],
+)
+def test_expanded_regex_patterns_are_refused(session, sent, condition, reason):
+    session._execute("CREATE TABLE rx (id INT, x INT, a INT[], m MAP(INT, INT), txt VARCHAR)")
+    session._cur.execute(
+        "INSERT INTO rx VALUES (?, ?, ?, MAP([1], [?]), ?)", (1, 0, [30], 5, "a\U0001f600b")
+    )
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 5)
+    check_refused(session, sent, "rx", lambda t: changing(t) & condition(t), reason)
+
+
+def test_expanded_regex_safe_controls_still_run(session):
+    session._execute("CREATE TABLE rx (id INT, x INT, a INT[], m MAP(INT, INT), txt VARCHAR)")
+    for row in [
+        (1, 0, [30], 5, "a\U0001f600b"),
+        (2, 0, [30], 5, "123"),
+        (9, 0, [7], 9, "a\U0001f600b"),
+    ]:
+        session._cur.execute("INSERT INTO rx VALUES (?, ?, ?, MAP([1], [?]), ?)", row)
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 5)
+    check(
+        session,
+        "rx",
+        lambda t: changing(t) & (F.size(F.regexp_extract_all(t["txt"], F.lit("[a-z]+"), 0)) == 2),
+        [1],
+    )
+    check(
+        session,
+        "rx",
+        lambda t: changing(t) & (F.size(F.regexp_extract_all(F.lit("abc"), F.lit("a*"), 0)) == 4),
+        [1, 2],
+    )
+    check(
+        session,
+        "rx",
+        lambda t: changing(t) & (F.size(F.regexp_extract_all(t["txt"], F.lit("(?-m:^b)"), 0)) == 0),
+        [1, 2],
+    )
+
+
+def _create_dest_type_table(session):
+    session._execute(
+        "CREATE TABLE dt ("
+        "id INT, x INT, n INT, sm SMALLINT, bg BIGINT, out_dbl DOUBLE, txt VARCHAR, "
+        "a INT[], d DOUBLE[], s_num VARCHAR[], v DOUBLE, m MAP(INT, INT))"
+    )
+    for row in [
+        (1, 0, 0, 0, 0, -1.0, "init", [30, 10], [2.7, -2.7], ["1_000", "0x10"], 2.7, 1),
+        (2, 0, 0, 0, 0, -1.0, "init", [30, 20], [-2.7, 3.0], ["0x10", "42"], 3.0, 1),
+        (9, 0, 0, 0, 0, -1.0, "init", [7, 1], [700.2, 1.0], ["42", "7"], 700.2, 2),
+    ]:
+        session._cur.execute(
+            "INSERT INTO dt VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, MAP([1], [?]))", row
+        )
+
+
+RISKY_IMPLICIT_DESTINATIONS = {
+    "div into INT": (
+        lambda t: {"n": t["a"][0] / 4 + t["m"][1] - 1},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "negative div into INT": (
+        lambda t: {"n": (-t["a"][0]) / 4 + t["m"][1] - 1},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "double lookup into INT": (
+        lambda t: {"n": t["d"][0] + t["m"][1] - 1},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "negative double lookup into INT": (
+        lambda t: {"n": t["d"][1] + t["m"][1] - 1},
+        lambda t: t["id"] == 1,
+        "rounds a fraction",
+    ),
+    "literal 2.7 into INT with changed predicate": (
+        lambda t: {"n": F.lit(2.7)},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+    "literal -2.7 into INT with changed predicate": (
+        lambda t: {"n": F.lit(-2.7)},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+    "div into SMALLINT": (
+        lambda t: {"sm": t["a"][0] / 4},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+    "div into BIGINT": (
+        lambda t: {"bg": t["a"][0] / 4},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+    "double lookup into VARCHAR": (
+        lambda t: {"txt": t["d"][0]},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "look different as text",
+    ),
+    "literal 1e10 into VARCHAR with changed predicate": (
+        lambda t: {"txt": F.lit(1e10)},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "look different as text",
+    ),
+    "text 1_000 into INT": (
+        lambda t: {"n": t["s_num"][0]},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+    "text 1_000 into DOUBLE": (
+        lambda t: {"out_dbl": t["s_num"][0]},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "1_000",
+    ),
+    "explicit cast text 1_000 to DOUBLE": (
+        lambda t: {"out_dbl": t["s_num"][0].cast("double") + 0},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "1_000",
+    ),
+    "multiple assignments with one risky destination": (
+        lambda t: {"x": t["a"][0] + t["m"][1], "n": t["v"]},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+    "unknown UDF return into INT": (
+        lambda t: {"n": SAME(t["d"][0])},
+        lambda t: (t["a"][0] == 30) & (t["m"][1] == 1),
+        "rounds a fraction",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "values, condition, reason",
+    RISKY_IMPLICIT_DESTINATIONS.values(),
+    ids=RISKY_IMPLICIT_DESTINATIONS,
+)
+def test_update_implicit_destination_conversion_is_refused(
+    session, sent, values, condition, reason
+):
+    _create_dest_type_table(session)
+    df = session.table("dt")
+    before = stored(session, "dt", "*")
+    sent.clear()
+
+    with pytest.raises(ValueError, match="no rows were changed") as error:
+        df.update(values(df), where=condition(df)).execute()
+
+    assert reason in str(error.value)
+    assert "F.element_at" in str(error.value)
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "dt", "*") == before
+
+
+def test_update_implicit_destination_with_stale_table_type_is_refused(session, sent):
+    session._execute("CREATE TABLE stale_dt (id INT, n DOUBLE, a INT[], m MAP(INT, INT))")
+    session._cur.execute("INSERT INTO stale_dt VALUES (1, 0.0, [30], MAP([1], [1]))")
+    df = session.table("stale_dt")  # sees n as DOUBLE
+    # Recreate table with n as INT before running UPDATE.
+    session._execute("CREATE OR REPLACE TABLE stale_dt (id INT, n INT, a INT[], m MAP(INT, INT))")
+    session._cur.execute("INSERT INTO stale_dt VALUES (1, 0, [30], MAP([1], [1]))")
+    before = stored(session, "stale_dt", "*")
+    sent.clear()
+
+    with pytest.raises(ValueError, match="no rows were changed.*rounds a fraction"):
+        df.update({"n": df["a"][0] / 4}, where=(df["a"][0] == 30) & (df["m"][1] == 1)).execute()
+
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "stale_dt", "*") == before
+
+
+def test_merge_implicit_destination_conversion_is_refused(session, sent):
+    skip_without_merge()
+    _create_dest_type_table(session)
+    session._execute("CREATE TABLE dt_src AS SELECT * FROM dt")
+    target, source = session.table("dt"), session.table("dt_src")
+    before = stored(session, "dt", "*")
+    changing = (target["a"][0] == 30) & (target["m"][1] == 1)
+
+    for clauses, src_df, reason in [
+        (
+            [
+                WhenMatched(target["id"] == 2).update({"x": F.lit(5)}),
+                WhenMatched(changing).update({"n": source["a"][0] / 4}),
+            ],
+            source,
+            "rounds a fraction",
+        ),
+        (
+            [WhenMatched().update({"n": F.col("val")})],
+            source.select("id", (source["a"][0] / 4 + source["m"][1] - 1).alias("val")),
+            "rounds a fraction",
+        ),
+        (
+            [
+                WhenMatched(target["id"] == 1).update({"x": F.lit(5)}),
+                WhenNotMatched((source["a"][0] == 30) & (source["m"][1] == 1)).insert(
+                    {"id": source["id"] + 100, "n": source["a"][0] / 4}
+                ),
+            ],
+            source,
+            "rounds a fraction",
+        ),
+        (
+            [WhenMatched(changing).update_all()],
+            source.select(
+                "id",
+                "x",
+                (source["a"][0] / 4).alias("n"),
+                "sm",
+                "bg",
+                "out_dbl",
+                "txt",
+                "a",
+                "d",
+                "s_num",
+                "v",
+                "m",
+            ),
+            "rounds a fraction",
+        ),
+        (
+            [WhenNotMatched((source["a"][0] == 30) & (source["m"][1] == 1)).insert_all()],
+            source.select(
+                (source["id"] + 100).alias("id"),
+                "x",
+                (source["a"][0] / 4).alias("n"),
+                "sm",
+                "bg",
+                "out_dbl",
+                "txt",
+                "a",
+                "d",
+                "s_num",
+                "v",
+                "m",
+            ),
+            "rounds a fraction",
+        ),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            target.merge(src_df, target["id"] == src_df["id"], clauses).execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "dt", "*") == before
+
+
+def test_update_safe_destination_conversions_still_run(session):
+    _create_dest_type_table(session)
+    df = session.table("dt")
+    changing = (df["a"][0] == 30) & (df["m"][1] == 1)
+
+    # Provably whole floor(a[0] / 4) + 0 into INT stores 7 (matching Spark).
+    df.update({"n": F.floor(df["a"][0] / 4) + 0}, where=changing).execute()
+    assert stored(session, "dt", "id, n") == [(1, 7), (2, 7), (9, 0)]
+
+    # Widening INT -> BIGINT and INT literal -> INT stay allowed.
+    df.update({"bg": df["a"][0], "n": F.lit(2)}, where=changing).execute()
+    assert stored(session, "dt", "id, bg, n") == [(1, 30, 2), (2, 30, 2), (9, 0, 0)]
+
+    # Independent unchanged assignment into INT alongside a safe changed assignment stays allowed.
+    df.update({"x": df["a"][0] + df["m"][1], "n": df["v"]}, where=df["id"] == 1).execute()
+    assert stored(session, "dt", "id, x, n") == [(1, 31, 3), (2, 0, 2), (9, 0, 0)]
+
+    # Narrowing overflow raises a database conversion error (0 rows changed), matching Spark INSERT.
+    before = stored(session, "dt", "*")
+    with pytest.raises(duckdb.ConversionException):
+        df.update({"sm": F.lit(100000)}, where=changing).execute()
+    assert stored(session, "dt", "*") == before
