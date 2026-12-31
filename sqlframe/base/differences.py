@@ -943,9 +943,21 @@ def _get_operands(number: exp.Expr) -> t.Iterator[exp.Expr]:
     """Get a number and all numbers that it's calculated from."""
     number = number.unnest()
     yield number
-    types = (TYPE.DATE, TYPE.DECIMAL, *INTEGERS, *exp.DataType.FLOAT_TYPES)
-    if isinstance(number, RETURNS_OPERAND) and number.is_type(*types):
-        for operand in number.iter_expressions():
+    types = (TYPE.DATE, TYPE.DECIMAL, *INTEGERS, *exp.DataType.FLOAT_TYPES, TYPE.UNKNOWN)
+    if isinstance(number, RETURNS_OPERAND) and (not number.type or number.is_type(*types)):
+        if isinstance(number, exp.If):
+            operands = [x for k in ("true", "false") if (x := number.args.get(k)) is not None]
+        elif isinstance(number, exp.Case):
+            operands = [
+                if_.args["true"]
+                for if_ in number.args.get("ifs", ())
+                if if_.args.get("true") is not None
+            ]
+            if (default := number.args.get("default")) is not None:
+                operands.append(default)
+        else:
+            operands = list(number.iter_expressions())
+        for operand in operands:
             yield from _get_operands(operand)
 
 
