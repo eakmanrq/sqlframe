@@ -36,6 +36,7 @@ from sqlframe.base.differences import (
     PATTERN_PART,
     SQLGLOT_VERSION,
     get_difference,
+    get_unverified_function_difference,
     has_digit_class,
     has_whitespace_class,
     mark_positions_of_lambdas,
@@ -1248,6 +1249,18 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         raise _refuse(problem)
     if problem:
         return statement
+    for part, condition in checks:
+        if condition is None:
+            continue
+        for node in part.walk():
+            unverified = get_unverified_function_difference(node, session)
+            if unverified:
+                display = node_map.get(id(node), node)
+                raise _refuse(
+                    f"`{display.sql(session.input_dialect)}` can have another result on "
+                    f"{type(engine).__name__} than in Spark: {unverified}. The statement could "
+                    "then write other rows or values." + ("" if is_new else WAY_OUT)
+                )
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
     if session._is_postgres and checks:

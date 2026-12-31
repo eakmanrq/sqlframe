@@ -129,9 +129,9 @@ KNOWN = {
     "split": ("orders2", lambda t: F.split(t["m"][1], "n")[1] == "e", [1]),
     "sequence": ("orders2", lambda t: F.sequence(F.lit(1), F.lit(3))[1] == t["id"], [2]),
     "map_keys": ("lists", lambda t: F.map_keys(t["m"])[1] == 2, [1]),
-    "cast function": (
+    "cast json": (
         "orders2",
-        lambda t: F.expr("CAST(same(m) AS map<int,string>)[1] = 'one'"),
+        lambda t: F.expr("CAST(j AS string[])[0] = 'one'"),
         [1],
     ),
 }
@@ -1128,13 +1128,16 @@ DUCKDB_SQL = {
 
 
 @pytest.mark.parametrize("condition, ids", DUCKDB_SQL.values(), ids=DUCKDB_SQL)
-def test_condition_in_sql_of_duckdb(session, condition, ids):
+def test_condition_in_sql_of_duckdb(session, sent, condition, ids):
     session.input_dialect = Dialect.get_or_raise("duckdb")
     assert native(session, condition, "orders2") == ids
     check(session, "orders2", lambda t: F.expr(condition), ids)
     # Next to lookups in Python, which are the same as in Spark for every dialect
     lookups = lambda t: (t["a"][0] != "three") & (t["m"][1] != "three") & (t["j"][0] != '"three"')
-    check(session, "unread", lambda t: lookups(t) & F.expr(condition), ids)
+    if "same(" in condition:
+        check_refused(session, sent, "unread", lambda t: lookups(t) & F.expr(condition), "same")
+    else:
+        check(session, "unread", lambda t: lookups(t) & F.expr(condition), ids)
 
 
 def test_merge_with_source_in_sql_of_duckdb(session):
@@ -2226,3 +2229,118 @@ def test_stored_lambda_implicit_destination_conversions(session, sent):
         where=df["id"] == 2,
     ).execute()
     assert stored(session, "dt", "id, n") == [(1, 7), (2, 60), (9, 0)]
+
+
+def _create_fn_policy_table(session):
+    session._execute("CREATE OR REPLACE MACRO my_udf(v) AS v + 1")
+    session._execute(
+        "CREATE OR REPLACE TABLE fn_t ("
+        "id INT, x INT, a INT[], m MAP(INT, INT), k DOUBLE, v DOUBLE, v2 DOUBLE, "
+        "dec DECIMAL(10, 2), s VARCHAR, dt DATE, d1 DATE, d2 DATE)"
+    )
+    session._cur.executemany(
+        "INSERT INTO fn_t VALUES (?, ?, ?, MAP([1], [?]), ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, 0, [30], 1, 0.0, 2.5, 1.005, 5.75, "ab", "2024-01-07", "2024-01-15", "2024-02-10"),
+            (2, 0, [30], 1, 2.0, 3.0, 2.0, 6.25, "cd", "2024-01-08", "2024-01-01", "2024-03-01"),
+            (9, 0, [7], 2, 0.0, 2.5, 1.005, 1.00, "zz", "2024-01-07", "2024-01-15", "2024-02-10"),
+        ],
+    )
+
+
+UNVERIFIED_DUCK_CONDITIONS = {
+    "ln(0)": (lambda t: F.ln(t["k"]).isNotNull(), "ln"),
+    "log(0)": (lambda t: F.log(t["k"]).isNotNull(), "ln"),
+    "log(2, k)": (lambda t: F.log(2.0, t["k"]).isNotNull(), "log"),
+    "log2(0)": (lambda t: F.log2(t["k"]).isNotNull(), "log"),
+    "log10(0)": (lambda t: F.log10(t["k"]).isNotNull(), "log"),
+    "dayofweek": (lambda t: F.dayofweek(t["dt"]) > 1, "day_of_week"),
+    "months_between": (lambda t: F.months_between(t["d2"], t["d1"]) < 1, "months_between"),
+    "rint(2.5)": (lambda t: F.rint(t["v"]) == 3, "`rint`"),
+    "round(1.005, 2)": (lambda t: F.round(t["v2"], 2) == 1.0, "`round`"),
+    "typeof": (lambda t: F.typeof(t["id"]) != "int", "typeof"),
+    "hash": (lambda t: F.hash(t["id"]) != 0, "hash"),
+    "custom UDF SQL": (lambda t: F.expr("my_udf(id) > 0"), "my_udf"),
+    "custom UDF cast": (lambda t: F.expr("CAST(same(m) AS map<int,int>)[1] = 1"), "same"),
+    "nested unverified": (lambda t: F.abs(F.ln(t["k"])).isNotNull(), "ln"),
+    "SQL text ln": (lambda t: F.expr("ln(k) + 1 IS NOT NULL"), "ln"),
+}
+
+
+@pytest.mark.parametrize(
+    "condition, reason",
+    UNVERIFIED_DUCK_CONDITIONS.values(),
+    ids=UNVERIFIED_DUCK_CONDITIONS,
+)
+def test_unverified_function_in_affected_write_condition_is_refused(
+    session, sent, condition, reason
+):
+    _create_fn_policy_table(session)
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
+    check_refused(session, sent, "fn_t", lambda t: changing(t) & condition(t), reason)
+
+
+def test_unverified_function_in_merge_source_is_refused(session, sent):
+    skip_without_merge()
+    _create_fn_policy_table(session)
+    session._execute("CREATE TABLE fn_src AS SELECT * FROM fn_t")
+    target, src = session.table("fn_t"), session.table("fn_src")
+    before = stored(session, "fn_t", "*")
+    filtered_src = src.where((src["a"][0] == 30) & (src["m"][1] == 1) & F.ln(src["k"]).isNotNull())
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*ln"):
+        target.merge(
+            filtered_src,
+            target["id"] == filtered_src["id"],
+            [WhenMatched().update({"x": F.lit(5)})],
+        ).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "fn_t", "*") == before
+
+
+def test_verified_controls_and_unaffected_writes_still_run(session):
+    _create_fn_policy_table(session)
+    changing = lambda t: (t["a"][0] == 30) & (t["m"][1] == 1)
+
+    # Known-safe verified controls in affected writes still run and match Spark.
+    for cond, expected in [
+        (lambda t: F.abs(t["v"]) > 2.6, [2]),
+        (lambda t: F.floor(t["v"]) == 2, [1]),
+        (lambda t: F.round(t["v"]) == 3, [1, 2]),
+        (lambda t: F.round(t["dec"], 1) == 5.8, [1]),
+        (lambda t: F.upper(F.trim(t["s"])) == "AB", [1]),
+        (lambda t: F.ascii(t["s"]) == ord("a"), [1]),
+        (lambda t: F.year(t["dt"]) == 2024, [1, 2]),
+    ]:
+        _create_fn_policy_table(session)
+        check(session, "fn_t", lambda t, c=cond: changing(t) & c(t), expected)
+
+    # Reads (SELECT) and unaffected writes (no lookup / element_at) still allow unverified functions.
+    _create_fn_policy_table(session)
+    df = session.table("fn_t")
+    assert df.where((df["k"] > 0) & F.ln(df["k"]).isNotNull()).select("id").collect() == [(2,)]
+    assert df.where(F.typeof(df["id"]).isNotNull()).select("id").orderBy("id").collect() == [
+        (1,),
+        (2,),
+        (9,),
+    ]
+    df.update({"x": F.lit(5)}, where=(df["id"] == 1) & (F.rint(df["v"]) == 3)).execute()
+    df.update(
+        {"x": F.lit(7)},
+        where=(F.element_at(df["a"], 1) == 30) & (F.round(df["v2"], 2) == 1.0),
+    ).execute()
+    assert stored(session, "fn_t") == [(1, 7), (2, 0), (9, 0)]
+
+
+def test_stored_lambda_with_unverified_condition_is_refused(session, sent):
+    _create_fn_policy_table(session)
+    df = session.table("fn_t")
+    before = stored(session, "fn_t", "*")
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*ln"):
+        df.update(
+            {"x": F.size(F.filter(df["a"], lambda v: v > 10)) + 0},
+            where=F.ln(df["k"]).isNotNull(),
+        )
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "fn_t", "*") == before

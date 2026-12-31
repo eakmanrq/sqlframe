@@ -46,7 +46,11 @@ def rint_from_round(col: ColumnOrName) -> Column:
     from sqlframe.base.session import _BaseSession
 
     round = get_func_from_session("round", _BaseSession())
-    return round(col, 0)
+    column = round(col, 0)
+    column.column_expression.meta[DIFFERENCE] = (
+        "`rint` rounds halves away from zero instead of to the even number"
+    )
+    return column
 
 
 def kurtosis_from_kurtosis_pop(col: ColumnOrName) -> Column:
