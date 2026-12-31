@@ -745,7 +745,12 @@ def _get_postgres_difference(node: exp.Expr, condition: t.Optional[exp.Expr]) ->
 
     # Without a class in SQLGlot, SQLFrame writes array_contains() as `value = ANY(array)`.
     if isinstance(node, exp.EQ) and _get_name(node.expression) == "ANY":
-        if _can_be_null(node.this) and not _has_element(node.expression.expressions[0]):
+        array = node.expression.expressions[0]
+        if (array.type and any(t.is_type(TYPE.CHAR) for t in array.type.expressions)) or (
+            isinstance(array, exp.Array) and any(x.is_type(TYPE.CHAR) for x in array.expressions)
+        ):
+            return "`array_contains` can discard `char(n)` padding when comparing elements"
+        if _can_be_null(node.this) and not _has_element(array):
             if _can_change(node, condition, False, None):
                 return "`array_contains` returns false for an empty array if the value is NULL"
     if isinstance(node, exp.ArrayFilter):
