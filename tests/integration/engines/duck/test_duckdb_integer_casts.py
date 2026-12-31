@@ -1961,6 +1961,7 @@ def test_pivot_integer_cast_legacy_duckdb_first_stddev_median_filters(
 
 @pytest.mark.parametrize("qualify", [False, True])
 @pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
 @pytest.mark.parametrize(
     "rows_sql, bucket_sql, expected_row",
     [
@@ -1985,7 +1986,7 @@ def test_pivot_integer_cast_legacy_duckdb_first_stddev_median_filters(
     ],
 )
 def test_pivot_integer_cast_with_decimal_pivot_keys(
-    duckdb_session: DuckDBSession, qualify, registered, rows_sql, bucket_sql, expected_row
+    duckdb_session: DuckDBSession, qualify, registered, cast_kw, rows_sql, bucket_sql, expected_row
 ):
     if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
         pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
@@ -1995,7 +1996,7 @@ def test_pivot_integer_cast_with_decimal_pivot_keys(
     if registered:
         duckdb_session.catalog.add_table("t_cdec", duckdb_session.catalog.get_columns("t_cdec"))
 
-    query = f"SELECT * FROM t_cdec PIVOT (CAST(MAX(x) AS INT) FOR y IN ({bucket_sql} AS b))"
+    query = f"SELECT * FROM t_cdec PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN ({bucket_sql} AS b))"
     df = duckdb_session.sql(query, qualify=qualify)
     assert bucket_sql in df.sql(dialect="spark", optimize=False)
     assert [tuple(r) for r in df.collect()] == expected_row
