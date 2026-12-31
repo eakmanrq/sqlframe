@@ -3017,6 +3017,7 @@ def test_char_padding(session, sent):
         )
     for cond in (
         t.c == t.u,
+        F.array_contains(F.array(t.c), t.u),
         F.length(t.c) == 5,
         F.length(t.c.cast("string")) == 5,
         F.upper(t.c) == "AB",
@@ -3031,7 +3032,9 @@ def test_char_padding(session, sent):
         check_stopped(
             session, sent, "copy_pad", lambda: dst.merge(t, t.id == dst.id, [clause]), "char"
         )
-    t.update({"x": t.u, "c": t.c}, where=_array_json_condition(t)).execute()
+    t.update(
+        {"x": t.u, "c": t.c}, where=_array_json_condition(t) & F.array_contains(F.array(t.u), t.u)
+    ).execute()
     assert stored(session, "padded", "id,c,x") == [
         (1, "ab   ", "ab"),
         (2, "     ", ""),
