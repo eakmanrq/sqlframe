@@ -2010,3 +2010,365 @@ def test_pivot_unaliased_standard_constant_buckets_for_mixed_counts(
         p_sqls.extend([df_p.sql(), df_p.sql(dialect="duckdb", optimize=True)])
     for sql in p_sqls:
         assert conn.execute(sql).fetchall() == [(expected_rows[0][exp_idx],)]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("mode", ["unregistered", "registered", "late_bound"])
+@pytest.mark.parametrize(
+    "setup_sql, query, expected_rows, expected_cols",
+    [
+        # Grouping column k collides with aggregate argument __g_k
+        (
+            "SELECT 57 AS k, 3 AS __g_k, 9 AS y",
+            "SELECT * FROM t_p1 PIVOT (COUNT(__g_k) AS n, MAX(__g_k) AS m FOR y IN (9 AS b))",
+            [(57, 1, 3)],
+            ["k", "b_n", "b_m"],
+        ),
+        # Reversed column order and explicit/filtered projection
+        (
+            "SELECT 3 AS __g_k, 9 AS y, 57 AS k",
+            "SELECT b_m FROM t_p1 PIVOT (COUNT(__g_k) AS n, MAX(__g_k) AS m FOR y IN (9 AS b)) WHERE b_m = 3",
+            [(3,)],
+            ["b_m"],
+        ),
+        # Case-insensitive collision with uppercase "__G_K"
+        (
+            'SELECT 57 AS k, 3 AS "__G_K", 9 AS y',
+            "SELECT * FROM t_p1 PIVOT (COUNT(`__G_K`) AS n, MAX(`__G_K`) AS m FOR y IN (9 AS b))",
+            [(57, 1, 3)],
+            ["k", "b_n", "b_m"],
+        ),
+        # Multirow grouping must not split into 3 rows
+        (
+            "SELECT * FROM (VALUES (7, 1, 9), (7, 2, 9), (8, 3, 9)) AS v(k, __g_k, y)",
+            "SELECT * FROM t_p1 PIVOT (COUNT(__g_k) AS n, MAX(__g_k) AS m FOR y IN (9 AS b)) ORDER BY k",
+            [(7, 2, 2), (8, 1, 3)],
+            ["k", "b_n", "b_m"],
+        ),
+        # Collision with the pivot key column itself
+        (
+            "SELECT 57 AS k, 3 AS x, 9 AS __g_k",
+            "SELECT * FROM t_p1 PIVOT (COUNT(x) AS n, MAX(x) AS m FOR __g_k IN (9 AS b))",
+            [(57, 1, 3)],
+            ["k", "b_n", "b_m"],
+        ),
+        # Forced second prefix (__g_ blocked by output __g_b, __g0_ blocked by input __g0_k)
+        (
+            "SELECT 57 AS k, 3 AS __g0_k, 9 AS y",
+            "SELECT * FROM t_p1 PIVOT (COUNT(__g0_k) AS n, MAX(__g0_k) AS m FOR y IN (9 AS __g_b))",
+            [(57, 1, 3)],
+            ["k", "__g_b_n", "__g_b_m"],
+        ),
+        # Forced third prefix (__g_ by output, __g0_ by agg arg, __g1_ by pivot key)
+        (
+            "SELECT 57 AS k, 3 AS __g0_k, 9 AS __g1_y",
+            "SELECT * FROM t_p1 PIVOT (COUNT(__g0_k) AS n, MAX(__g0_k) AS m FOR __g1_y IN (9 AS __g_b))",
+            [(57, 1, 3)],
+            ["k", "__g_b_n", "__g_b_m"],
+        ),
+    ],
+)
+def test_pivot_grouping_prefix_reserves_referenced_inputs(
+    duckdb_output_session, qualify, mode, setup_sql, query, expected_rows, expected_cols
+):
+    if qualify and mode != "registered" and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+    has_outer_clause = "WHERE " in query or "ORDER BY " in query
+
+    session = duckdb_output_session
+    conn = session._conn
+    if mode != "late_bound":
+        conn.execute(f"CREATE OR REPLACE TABLE t_p1 AS {setup_sql}")
+        if mode == "registered":
+            session.catalog.add_table("t_p1", session.catalog.get_columns("t_p1"))
+
+    df = session.sql(query, qualify=qualify)
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if (
+        SQLGLOT_VERSION < Version("30.24")
+        and not (mode != "registered" and qualify and has_outer_clause)
+    ) or (mode == "registered" and not qualify):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+
+    if mode == "late_bound":
+        conn.execute(f"CREATE OR REPLACE TABLE t_p1 AS {setup_sql}")
+
+    got = df.collect()
+    assert [tuple(r) for r in got] == expected_rows
+    assert [c.lower() for c in got[0].__fields__] == [c.lower() for c in expected_cols]
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_rows
+        assert [c[0].lower() for c in res.description] == [c.lower() for c in expected_cols]
+
+
+def test_pivot_grouping_prefix_adversarial_derived_prefix_and_subquery_cte(duckdb_output_session):
+    import re
+
+    session = duckdb_output_session
+    conn = session._conn
+    # Inspect the actual prefix chosen for a normal pivot, then create an adversarial paired input
+    probe_df = session.sql(
+        "SELECT * FROM t_adv PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN (9 AS b))",
+        qualify=False,
+    )
+    probe_sql = probe_df.sql(dialect="duckdb", optimize=False)
+    m = re.search(r'AS "([^"]+)\\0"', probe_sql)
+    assert m is not None, probe_sql
+    chosen_prefix = m.group(1)
+    adv_col = f"{chosen_prefix}k"
+
+    # Both k and <chosen_prefix>k in the same table, CTE, and subquery
+    conn.execute(f'CREATE OR REPLACE TABLE t_adv AS SELECT 57 AS k, 3 AS "{adv_col}", 9 AS y')
+    for query in (
+        f"SELECT * FROM t_adv PIVOT (COUNT(`{adv_col}`) AS n, MAX(`{adv_col}`) AS m FOR y IN (9 AS b))",
+        f"WITH c AS (SELECT 57 AS k, 3 AS `{adv_col}`, 9 AS y) "
+        f"SELECT * FROM c PIVOT (COUNT(`{adv_col}`) AS n, MAX(`{adv_col}`) AS m FOR y IN (9 AS b))",
+        f"SELECT * FROM (SELECT 57 AS k, 3 AS `{adv_col}`, 9 AS y) AS sub "
+        f"PIVOT (COUNT(`{adv_col}`) AS n, MAX(`{adv_col}`) AS m FOR y IN (9 AS b))",
+    ):
+        df = session.sql(query, qualify=False)
+        got = df.collect()
+        assert [tuple(r) for r in got] == [(57, 1, 3)]
+        assert list(got[0].__fields__) == ["k", "b_n", "b_m"]
+        res = conn.execute(df.sql(dialect="duckdb", optimize=False))
+        assert res.fetchall() == [(57, 1, 3)]
+        assert [c[0] for c in res.description] == ["k", "b_n", "b_m"]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    "setup_sql, in_clause, expected_rows, expected_cols, explicit_col, expected_val",
+    [
+        (
+            "SELECT 3 AS x, 9 AS y",
+            "CAST('09' AS INT)",
+            [(1, 3)],
+            ["9_n", "9_m"],
+            "`9_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, -9 AS y",
+            "CAST(' -09 ' AS INT)",
+            [(1, 3)],
+            ["-9_n", "-9_m"],
+            "`-9_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, 9::BIGINT AS y",
+            "CAST('+09' AS BIGINT)",
+            [(1, 3)],
+            ["9_n", "9_m"],
+            "`9_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, 9.0::DECIMAL(4, 1) AS y",
+            "CAST(9 AS DECIMAL(4, 1))",
+            [(1, 3)],
+            ["9.0_n", "9.0_m"],
+            "`9.0_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, (-9.80)::DECIMAL(4, 2) AS y",
+            "CAST(-9.8 AS DECIMAL(4, 2))",
+            [(1, 3)],
+            ["-9.80_n", "-9.80_m"],
+            "`-9.80_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, 9 AS y",
+            "TRY_CAST('09' AS INT)",
+            [(1, 3)],
+            ["9_n", "9_m"],
+            "`9_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, NULL::INT AS y",
+            "TRY_CAST('abc' AS INT)",
+            [(1, 3)],
+            ["null_n", "null_m"],
+            "`null_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, 9 AS y",
+            "CAST('09' AS INT) AS custom",
+            [(1, 3)],
+            ["custom_n", "custom_m"],
+            "custom_m",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, 3 AS y",
+            "1 + 2",
+            [(1, 3)],
+            ["3_n", "3_m"],
+            "`3_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, 3 AS y",
+            "1 + 2 AS b",
+            [(1, 3)],
+            ["b_n", "b_m"],
+            "b_m",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, -3 AS y",
+            "-(1 + 2)",
+            [(1, 3)],
+            ["-3_n", "-3_m"],
+            "`-3_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, 4 AS y",
+            "10 - 3 * 2",
+            [(1, 3)],
+            ["4_n", "4_m"],
+            "`4_m`",
+            3,
+        ),
+        (
+            "SELECT 3 AS x, 4.0::DECIMAL(3, 1) AS y",
+            "1.5 + 2.5",
+            [(1, 3)],
+            ["4.0_n", "4.0_m"],
+            "`4.0_m`",
+            3,
+        ),
+    ],
+)
+def test_pivot_unaliased_cast_and_constant_arithmetic_bucket_names(
+    duckdb_output_session,
+    qualify,
+    registered,
+    setup_sql,
+    in_clause,
+    expected_rows,
+    expected_cols,
+    explicit_col,
+    expected_val,
+):
+    if qualify and not registered and SQLGLOT_VERSION >= Version("30.24"):
+        pytest.skip("SQLGlot 30.24+ rejects unregistered PIVOT during qualification")
+
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(f"CREATE OR REPLACE TABLE t_cn AS {setup_sql}")
+    if registered:
+        session.catalog.add_table("t_cn", session.catalog.get_columns("t_cn"))
+
+    q_star = f"SELECT * FROM t_cn PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({in_clause}))"
+    df = session.sql(q_star, qualify=qualify)
+    got = df.collect()
+    assert [tuple(r) for r in got] == expected_rows
+    assert list(got[0].__fields__) == expected_cols
+
+    sqls = [df.sql(dialect="duckdb", optimize=False)]
+    if SQLGLOT_VERSION < Version("30.24") or (registered and not qualify):
+        sqls.extend([df.sql(), df.sql(dialect="duckdb", optimize=True)])
+    for sql in sqls:
+        res = conn.execute(sql)
+        assert res.fetchall() == expected_rows
+        assert [c[0] for c in res.description] == expected_cols
+
+    q_proj = (
+        f"SELECT {explicit_col} AS picked FROM t_cn "
+        f"PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({in_clause}))"
+    )
+    df_p = session.sql(q_proj, qualify=qualify)
+    assert [tuple(r) for r in df_p.collect()] == [(expected_val,)]
+    p_sqls = [df_p.sql(dialect="duckdb", optimize=False)]
+    if (SQLGLOT_VERSION < Version("30.24") and not qualify) or (registered and not qualify):
+        p_sqls.extend([df_p.sql(), df_p.sql(dialect="duckdb", optimize=True)])
+    for sql in p_sqls:
+        assert conn.execute(sql).fetchall() == [(expected_val,)]
+
+    # Single-aggregate unaliased PIVOT must preserve bare bucket column name (no _max(x) suffix)
+    single_col = expected_cols[0].rsplit("_", 1)[0]
+    if not (registered and qualify and single_col == "null"):
+        q_s = f"SELECT * FROM t_cn PIVOT (MAX(x) FOR y IN ({in_clause}))"
+        df_s = session.sql(q_s, qualify=qualify)
+        got_s = df_s.collect()
+        assert [tuple(r) for r in got_s] == [(expected_val,)]
+        assert list(got_s[0].__fields__) == [single_col]
+        q_sp = f"SELECT `{single_col}` AS picked FROM t_cn PIVOT (MAX(x) FOR y IN ({in_clause}))"
+        df_sp = session.sql(q_sp, qualify=qualify)
+        assert [tuple(r) for r in df_sp.collect()] == [(expected_val,)]
+
+
+def test_pivot_non_constant_unaliased_bucket_raises_accurate_error_without_eval(
+    duckdb_output_session,
+):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE OR REPLACE TABLE t_nc AS SELECT 3 AS x, 1 AS y")
+    conn.execute("DROP SEQUENCE IF EXISTS sq_nc; CREATE SEQUENCE sq_nc START 1")
+
+    for bad_in in ("my_opaque_fn(1)", "NEXTVAL('sq_nc')"):
+        df = session.sql(
+            f"SELECT * FROM t_nc PIVOT (COUNT(x) AS n, MAX(x) AS m FOR y IN ({bad_in}))",
+            qualify=False,
+        )
+        with pytest.raises(UnsupportedOperationError) as exc_info:
+            df.sql(dialect="duckdb", optimize=False)
+        msg = str(exc_info.value).lower()
+        assert "pivot in" in msg
+        assert "alias the sibling" not in msg
+    # Rendering must never advance sequence
+    with pytest.raises(Exception):
+        conn.execute("SELECT CURRVAL('sq_nc')")
+
+
+def test_pivot_filtered_aggregate_preserves_rows_across_duckdb_versions(duckdb_output_session):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_flt AS SELECT * FROM "
+        "(VALUES (1, 8, 10, 'r', 9), (1, 2, 1, 'r', 9), (1, 3, 2, 'r', 9), "
+        "(2, 8, 10, 'b', 9), (3, NULL::INT, 1, 'g', 9)) AS v(g, x, z, s, y)"
+    )
+
+    # Mixed COUNT + filtered MAX with predicate referencing a second column z (must not group by z)
+    q_mix = (
+        "SELECT * FROM t_flt "
+        "PIVOT (COUNT(x) AS n, MAX(x) FILTER (WHERE z < 4) AS m, MAX(s) AS t "
+        "FOR y IN (7 AS a, 9 AS b)) ORDER BY g"
+    )
+    df_mix = session.sql(q_mix, qualify=False)
+    expected_mix = [
+        (1, 0, None, None, 3, 3, "r"),
+        (2, 0, None, None, 1, None, "b"),
+        (3, 0, None, None, 0, None, "g"),
+    ]
+    got = df_mix.collect()
+    assert [tuple(r) for r in got] == expected_mix
+    assert list(got[0].__fields__) == ["g", "a_n", "a_m", "a_t", "b_n", "b_m", "b_t"]
+    assert conn.execute(df_mix.sql(dialect="duckdb", optimize=False)).fetchall() == expected_mix
+
+    # Filtered COUNT + filtered MAX (numeric only -> PivotFirst: missing=NULL, false/null=0)
+    conn.execute("CREATE OR REPLACE TABLE t_flt_num AS SELECT g, x, z, y FROM t_flt")
+    q_num = (
+        "SELECT * FROM t_flt_num "
+        "PIVOT (COUNT(x) FILTER (WHERE z < 4) AS n, MAX(x) FILTER (WHERE z < 4) AS m "
+        "FOR y IN (7 AS a, 9 AS b)) ORDER BY g"
+    )
+    df_num = session.sql(q_num, qualify=False)
+    expected_num = [
+        (1, None, None, 2, 3),
+        (2, None, None, 0, None),
+        (3, None, None, 0, None),
+    ]
+    got_num = df_num.collect()
+    assert [tuple(r) for r in got_num] == expected_num
+    assert list(got_num[0].__fields__) == ["g", "a_n", "a_m", "b_n", "b_m"]
+    assert conn.execute(df_num.sql(dialect="duckdb", optimize=False)).fetchall() == expected_num
