@@ -2124,3 +2124,14 @@ def test_stored_value_allowlist_and_floor_ceil_extremes(session):
     for bad_col in (F.expr("floor(d, 1)"), F.expr("ceil(d, 1)")):
         expr = annotate_expr(bad_col)
         assert [r for node in expr.walk() if (r := get_difference(node, session))]
+
+    # 4. date_add / date_sub on a real DATE column return a DATE (not text), so storing into a DATE
+    # column must not be falsely refused as IS_OTHER_DATE; text inputs remain refused.
+    for expr_sql in ("date_add(dt, 1)", "date_sub(dt, 1)"):
+        expr = annotate_expr(F.expr(expr_sql), extra_types={"dt": ("date", "spark")})
+        assert get_difference(exp.Cast(this=expr, to=exp.DataType.build("date")), session) is None
+    bad_date_add = annotate_expr(F.expr("date_add(s, 1)"), extra_types={"s": ("varchar", "spark")})
+    assert (
+        get_difference(exp.Cast(this=bad_date_add, to=exp.DataType.build("date")), session)
+        is not None
+    )
