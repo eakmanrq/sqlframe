@@ -626,98 +626,269 @@ def _const_as_decimal(const: "_PivotConst") -> t.Optional[t.Tuple[Decimal, int, 
     return None
 
 
-def _format_java_float_parts(neg: bool, digits: str, dec_exp: int) -> str:
+_JAVA17_INSIGNIFICANT_DIGITS_POW2: t.Tuple[int, ...] = (
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    3,
+    3,
+    3,
+    3,
+    4,
+    4,
+    4,
+    5,
+    5,
+    5,
+    6,
+    6,
+    6,
+    6,
+    7,
+    7,
+    7,
+    8,
+    8,
+    8,
+    9,
+    9,
+    9,
+    9,
+    10,
+    10,
+    10,
+    11,
+    11,
+    11,
+    12,
+    12,
+    12,
+    12,
+    13,
+    13,
+    13,
+    14,
+    14,
+    14,
+    15,
+    15,
+    15,
+    15,
+    16,
+    16,
+    16,
+    17,
+    17,
+    17,
+    18,
+    18,
+    18,
+    19,
+)
+
+_JAVA17_N_5_BITS: t.Tuple[int, ...] = (
+    0,
+    3,
+    5,
+    7,
+    10,
+    12,
+    14,
+    17,
+    19,
+    21,
+    24,
+    26,
+    28,
+    31,
+    33,
+    35,
+    38,
+    40,
+    42,
+    45,
+    47,
+    49,
+    52,
+    54,
+    56,
+    59,
+    61,
+)
+
+
+def _s32(x: int) -> int:
+    x &= 0xFFFFFFFF
+    return x - 0x100000000 if x >= 0x80000000 else x
+
+
+def _s64(x: int) -> int:
+    x &= 0xFFFFFFFFFFFFFFFF
+    return x - 0x10000000000000000 if x >= 0x8000000000000000 else x
+
+
+def _format_java17_chars(neg: bool, digits: str, dec_exp: int) -> str:
     sign = "-" if neg else ""
-    if not digits or digits == "0":
-        return f"{sign}0.0"
-    stripped = digits.rstrip("0")
-    dec_exp += len(digits) - len(stripped)
-    digits = stripped
-    p = dec_exp + len(digits) - 1
-    if -3 <= p <= 6:
-        if p < 0:
-            return f"{sign}0.{'0' * (-p - 1)}{digits}"
-        if p + 1 >= len(digits):
-            return f"{sign}{digits}{'0' * (p + 1 - len(digits))}.0"
-        return f"{sign}{digits[: p + 1]}.{digits[p + 1 :]}"
-    mant = f"{digits[0]}.{digits[1:]}" if len(digits) > 1 else f"{digits[0]}.0"
-    return f"{sign}{mant}E{p}"
+    n = len(digits)
+    if 0 < dec_exp < 8:
+        if n < dec_exp:
+            return f"{sign}{digits}{'0' * (dec_exp - n)}.0"
+        if n == dec_exp:
+            return f"{sign}{digits}.0"
+        return f"{sign}{digits[:dec_exp]}.{digits[dec_exp:]}"
+    if -3 < dec_exp <= 0:
+        return f"{sign}0.{'0' * (-dec_exp)}{digits}"
+    mant = f"{digits[0]}.{digits[1:]}" if n > 1 else f"{digits[0]}.0"
+    return f"{sign}{mant}E{dec_exp - 1}"
+
+
+def _java17_dtoa(neg: bool, bin_exp: int, fract_bits: int, n_fract_bits: int) -> str:
+    """
+    Pure-Python implementation of OpenJDK 17 FloatingDecimal.BinaryToASCIIBuffer.dtoa
+    (used by Spark 4.x on Java 17 for Float.toString, Double.toString, and BigDecimal.valueOf).
+    """
+    tail_zeros = (fract_bits & -fract_bits).bit_length() - 1
+    n_sig_bits = 53 - tail_zeros
+    n_tiny_bits = max(0, n_sig_bits - bin_exp - 1)
+    if -21 <= bin_exp <= 62 and n_tiny_bits == 0:
+        insig = 0
+        if bin_exp > n_fract_bits:
+            idx = bin_exp - n_fract_bits - 1
+            if 1 < idx < len(_JAVA17_INSIGNIFICANT_DIGITS_POW2):
+                insig = _JAVA17_INSIGNIFICANT_DIGITS_POW2[idx]
+        val = (fract_bits << (bin_exp - 52)) if bin_exp >= 52 else (fract_bits >> (52 - bin_exp))
+        dec_exp = 0
+        if insig:
+            pow10 = 10**insig
+            val, rem = divmod(val, pow10)
+            dec_exp += insig
+            if rem >= (pow10 >> 1):
+                val += 1
+        while val % 10 == 0:
+            val //= 10
+            dec_exp += 1
+        digits_s = str(val)
+        return _format_java17_chars(neg, digits_s, dec_exp + len(digits_s))
+
+    d2 = struct.unpack(
+        ">d", struct.pack(">Q", 0x3FF0000000000000 | (fract_bits & 0xFFFFFFFFFFFFF))
+    )[0]
+    d = (d2 - 1.5) * 0.289529654 + 0.176091259 + bin_exp * 0.301029995663981
+    dec_exp = math.floor(d)
+
+    b5 = max(0, -dec_exp)
+    b2 = b5 + n_tiny_bits + bin_exp
+    s5 = max(0, dec_exp)
+    s2 = s5 + n_tiny_bits
+    m5 = b5
+    m2 = b2 - n_fract_bits
+
+    fract_bits >>= tail_zeros
+    b2 -= n_sig_bits - 1
+    common2 = min(b2, s2)
+    b2 -= common2
+    s2 -= common2
+    m2 -= common2
+    if n_sig_bits == 1:
+        m2 -= 1
+    if m2 < 0:
+        b2 -= m2
+        s2 -= m2
+        m2 = 0
+
+    b_bits = n_sig_bits + b2 + (_JAVA17_N_5_BITS[b5] if b5 < 27 else b5 * 3)
+    ten_s_bits = s2 + 1 + (_JAVA17_N_5_BITS[s5 + 1] if (s5 + 1) < 27 else (s5 + 1) * 3)
+    use_big = b_bits >= 64 or ten_s_bits >= 64
+    wrap: t.Optional[t.Callable[[int], int]] = (
+        None if use_big else (_s32 if (b_bits < 32 and ten_s_bits < 32) else _s64)
+    )
+
+    b_val = (fract_bits * (5**b5)) << b2
+    s_val = (5**s5) << s2
+    m_val = (5**m5) << m2
+    tens = s_val * 10
+
+    digits: t.List[int] = []
+    q, rem = divmod(b_val, s_val)
+    b_val = rem * 10
+    m_val = m_val * 10 if wrap is None else wrap(m_val * 10)
+    low = b_val < m_val
+    high = (b_val + m_val >= tens) if wrap is None else (wrap(b_val + m_val) > tens)
+    if q == 0 and not high:
+        dec_exp -= 1
+    else:
+        digits.append(q)
+
+    if dec_exp < -3 or dec_exp >= 8:
+        low = False
+        high = False
+
+    while not low and not high:
+        q, rem = divmod(b_val, s_val)
+        b_val = rem * 10
+        m_val = m_val * 10 if wrap is None else wrap(m_val * 10)
+        if wrap is not None and m_val <= 0:
+            low = True
+            high = True
+        else:
+            low = b_val < m_val
+            high = (b_val + m_val >= tens) if wrap is None else (wrap(b_val + m_val) > tens)
+        digits.append(q)
+
+    if wrap is None:
+        diff = ((b_val << 1) - tens) if (high and low) else 0
+    else:
+        diff = wrap(wrap(b_val << 1) - tens)
+    if high:
+        if not low or diff > 0 or (diff == 0 and (digits[-1] & 1)):
+            i = len(digits) - 1
+            while i > 0 and digits[i] == 9:
+                digits[i] = 0
+                i -= 1
+            if digits[i] == 9:
+                dec_exp += 1
+                digits[0] = 1
+            else:
+                digits[i] += 1
+
+    return _format_java17_chars(neg, "".join(str(dig) for dig in digits), dec_exp + 1)
 
 
 def _format_spark_float32(fv: float) -> str:
-    """Format a finite IEEE-754 binary32 value matching Java/Spark Float.toString."""
+    """Format a finite IEEE-754 binary32 value matching OpenJDK 17 / Spark Float.toString."""
     bits = struct.unpack(">I", struct.pack(">f", fv))[0]
     neg = bool(bits >> 31)
     exp_bits = (bits >> 23) & 0xFF
     frac = bits & 0x7FFFFF
-    if (bits & 0x7FFFFFFF) == 0:
+    if exp_bits == 0 and frac == 0:
         return "-0.0" if neg else "0.0"
     if exp_bits == 0:
-        m, e2 = frac, -149
-    else:
-        m, e2 = (1 << 23) | frac, exp_bits - 150
-    even = (m & 1) == 0
-    if frac == 0 and exp_bits > 1:
-        r_num, low_num, high_num, shift2 = 4 * m, 4 * m - 1, 4 * m + 2, e2 - 2
-    else:
-        r_num, low_num, high_num, shift2 = 2 * m, 2 * m - 1, 2 * m + 1, e2 - 1
-    if shift2 >= 0:
-        r, lo, hi, s = r_num << shift2, low_num << shift2, high_num << shift2, 1
-    else:
-        r, lo, hi, s = r_num, low_num, high_num, 1 << (-shift2)
-    k = math.floor(math.log10(abs(fv))) + 2
-    while True:
-        if k >= 0:
-            ten = 10**k
-            lo_k, r_k, hi_k, s_k = lo, r, hi, s * ten
-        else:
-            ten = 10 ** (-k)
-            lo_k, r_k, hi_k, s_k = lo * ten, r * ten, hi * ten, s
-        if even:
-            q_min = (lo_k + s_k - 1) // s_k
-            q_max = hi_k // s_k
-        else:
-            q_min = lo_k // s_k + 1
-            q_max = (hi_k - 1) // s_k
-        if q_min <= q_max:
-            # Java Float.toString requires at least one fractional digit (d.fEp), so when
-            # scientific notation has only a single-digit candidate (e.g. 1.4E-45), step one
-            # digit finer to match Java's two-digit mantissa without adding printed length.
-            if q_max < 10 and (k < -3 or k > 6):
-                k -= 1
-                continue
-            best_q = q_min
-            best_dist = abs(q_min * s_k - r_k)
-            for q in range(q_min + 1, q_max + 1):
-                dist = abs(q * s_k - r_k)
-                if dist < best_dist or (dist == best_dist and (q & 1) == 0):
-                    best_q = q
-                    best_dist = dist
-            return _format_java_float_parts(neg, str(best_q), k)
-        k -= 1
+        lz = 32 - frac.bit_length()
+        shift = lz - 8
+        return _java17_dtoa(neg, 1 - shift - 127, (frac << shift) << 29, 32 - lz)
+    return _java17_dtoa(neg, exp_bits - 127, (frac | 0x800000) << 29, 24)
 
 
 def _format_spark_float64(fv: float) -> str:
-    """Format a finite IEEE-754 binary64 value matching Java/Spark Double.toString."""
-    neg = math.copysign(1.0, fv) < 0
-    if fv == 0.0:
+    """Format a finite IEEE-754 binary64 value matching OpenJDK 17 / Spark Double.toString."""
+    bits = struct.unpack(">Q", struct.pack(">d", fv))[0]
+    neg = bool(bits >> 63)
+    exp_bits = (bits >> 52) & 0x7FF
+    frac = bits & 0xFFFFFFFFFFFFF
+    if exp_bits == 0 and frac == 0:
         return "-0.0" if neg else "0.0"
-    if abs(fv) == 5e-324:
-        return "-4.9E-324" if neg else "4.9E-324"
-    rep = repr(abs(fv))
-    if "e" in rep or "E" in rep:
-        mant, exp_s = rep.lower().split("e")
-        exp_i = int(exp_s)
-    else:
-        mant, exp_i = rep, 0
-    if "." in mant:
-        int_p, frac_p = mant.split(".")
-        digits = (int_p + frac_p).lstrip("0") or "0"
-        dec_exp = exp_i - len(frac_p)
-    else:
-        digits = mant.lstrip("0") or "0"
-        dec_exp = exp_i
-    return _format_java_float_parts(neg, digits, dec_exp)
+    if exp_bits == 0:
+        lz = 64 - frac.bit_length()
+        shift = lz - 11
+        return _java17_dtoa(neg, 1 - shift - 1023, frac << shift, 64 - lz)
+    return _java17_dtoa(neg, exp_bits - 1023, frac | 0x10000000000000, 53)
 
 
 class _PivotConst:
@@ -783,13 +954,23 @@ class _PivotConst:
         elif self.kind == "float32":
             fv = float(self.value)
             is_neg = math.copysign(1.0, fv) < 0
+            dtype = self.dtype.copy() if self.dtype is not None else exp.DataType.build("FLOAT")
+            if fv == 0.0 and is_neg:
+                return exp.cast(exp.Literal.string("-0.0"), dtype)
             text = _format_spark_float32(abs(fv))
             base = exp.Neg(this=exp.Literal.number(text)) if is_neg else exp.Literal.number(text)
+            return exp.cast(base, dtype)
         elif self.kind == "float64":
             fv = float(self.value)
             is_neg = math.copysign(1.0, fv) < 0
+            dtype = self.dtype.copy() if self.dtype is not None else exp.DataType.build("DOUBLE")
+            if fv == 0.0 and is_neg:
+                return exp.cast(exp.Literal.string("-0.0"), dtype)
             text = _format_spark_float64(abs(fv))
             base = exp.Neg(this=exp.Literal.number(text)) if is_neg else exp.Literal.number(text)
+            if self.explicit_dtype or ("e" not in text.lower()):
+                return exp.cast(base, dtype)
+            return base
         elif self.kind == "date":
             return exp.cast(
                 exp.Literal.string(str(self.value)),
@@ -1200,7 +1381,7 @@ def eval_pivot_constant(
                         return (
                             _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
                         )
-                    dec = Decimal(0) if fv == 0.0 else Decimal(repr(fv))
+                    dec = Decimal(0) if fv == 0.0 else Decimal(_format_spark_float64(fv))
                 elif inner.kind == "str":
                     s = inner.value.strip()
                     if not _PIVOT_DEC_STR_RE.match(s):
@@ -1308,16 +1489,22 @@ def _sync_spark_pivot_columns(
         return
     prefixes: t.List[str] = []
     any_updated = False
-    for val in field.expressions:
+    float_consts: t.Dict[int, t.Tuple[str, float]] = {}
+    for idx, val in enumerate(field.expressions):
+        inner = val.this if isinstance(val, exp.PivotAlias) else val
+        const = eval_pivot_constant(inner, truncate_int_casts=truncate_int_casts)
+        if const is not None and const.kind in ("float32", "float64"):
+            float_consts[idx] = (const.kind, float(const.value))
         if isinstance(val, exp.PivotAlias) or _is_canonical_simple_pivot_val(val):
             prefixes.append(val.alias_or_name)
             continue
-        const = eval_pivot_constant(val, truncate_int_casts=truncate_int_casts)
         if const is not None and const.label != val.alias_or_name:
             prefixes.append(const.label)
             any_updated = True
         else:
             prefixes.append(val.alias_or_name)
+    if float_consts:
+        pivot.meta["spark_pivot_float_consts"] = (len(field.expressions), float_consts)
     if not any_updated:
         return
     agg_names = (
@@ -1385,9 +1572,17 @@ def _sanitize_strict_pivot_casts_for_duckdb(
 
 
 def _is_canonical_simple_pivot_val(val: exp.Expr) -> bool:
-    if isinstance(val, (exp.Null, exp.Boolean, exp.Literal)):
+    if isinstance(val, (exp.Null, exp.Boolean)):
+        return True
+    if isinstance(val, exp.Literal):
+        if val.is_number and "e" in val.this.lower():
+            return False
         return True
     if isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal) and val.this.is_number:
+        if "e" in val.this.this.lower():
+            return False
+        if val.this.this.replace("0", "").replace(".", "") == "":
+            return False
         return True
     if isinstance(val, exp.Cast) and type(val) is exp.Cast:
         if isinstance(val.this, (exp.Null, exp.Literal)):
@@ -1414,9 +1609,19 @@ def fold_pivot_in_constants(
         if len(pivot.fields) != 1 or not isinstance(pivot.fields[0], exp.In):
             continue
         field = pivot.fields[0]
+        saved_floats: t.Dict[int, t.Tuple[str, float]] = {}
+        if not only_truncating_int_casts:
+            saved_meta = pivot.meta.get("spark_pivot_float_consts")
+            if (
+                isinstance(saved_meta, tuple)
+                and len(saved_meta) == 2
+                and saved_meta[0] == len(field.expressions)
+                and isinstance(saved_meta[1], dict)
+            ):
+                saved_floats = saved_meta[1]
         new_exprs: t.List[exp.Expr] = []
         changed = False
-        for val in field.expressions:
+        for idx, val in enumerate(field.expressions):
             if isinstance(val, exp.PivotAlias):
                 inner = val.this
                 explicit_alias = val.args.get("alias")
@@ -1435,7 +1640,17 @@ def fold_pivot_in_constants(
                     new_exprs.append(val)
                     continue
 
-            const = eval_pivot_constant(inner, truncate_int_casts=truncate_int_casts)
+            saved_float = saved_floats.get(idx)
+            if saved_float is not None:
+                s_kind, s_fv = saved_float
+                const: t.Optional[_PivotConst] = _PivotConst(
+                    s_kind,
+                    s_fv,
+                    exp.DataType.build("FLOAT" if s_kind == "float32" else "DOUBLE"),
+                    explicit_dtype=True,
+                )
+            else:
+                const = eval_pivot_constant(inner, truncate_int_casts=truncate_int_casts)
             if const is None:
                 strict_val, strict_changed = _sanitize_strict_pivot_casts_for_duckdb(
                     val, truncate_int_casts=truncate_int_casts
@@ -1449,7 +1664,9 @@ def fold_pivot_in_constants(
 
             folded = const.to_duckdb_expr()
             if explicit_alias is not None:
-                if folded != inner and not _is_canonical_simple_pivot_val(inner):
+                if folded != inner and (
+                    saved_float is not None or not _is_canonical_simple_pivot_val(inner)
+                ):
                     new_exprs.append(exp.PivotAlias(this=folded, alias=explicit_alias.copy()))
                     changed = True
                 elif isinstance(inner, exp.Cast) and folded != inner:
@@ -1993,7 +2210,7 @@ def _const_spark_bigdecimal(const: _PivotConst) -> t.Optional[Decimal]:
         fv = float(const.value)
         if not math.isfinite(fv):
             return None
-        return Decimal(0) if fv == 0.0 else Decimal(repr(fv))
+        return Decimal(0) if fv == 0.0 else Decimal(_format_spark_float64(fv))
     if const.kind == "str":
         dec = _parse_spark_numeric_string(const.value)
         if dec is None or not dec.is_finite():
@@ -2360,7 +2577,7 @@ def _typeof_family_pred(
 def _double_lit_expr(fv: float) -> exp.Expr:
     if fv == 0.0:
         return exp.cast(exp.Literal.number("0.0"), exp.DataType.Type.DOUBLE)
-    text = repr(abs(fv))
+    text = _format_spark_float64(abs(fv))
     lit: exp.Expr = exp.Neg(this=exp.Literal.number(text)) if fv < 0 else exp.Literal.number(text)
     return exp.cast(lit, exp.DataType.Type.DOUBLE)
 
