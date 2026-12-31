@@ -11,6 +11,13 @@ from sqlframe.standalone.window import Window, WindowSpec
         (Window.partitionBy(F.col("cola"), F.col("colb")), "OVER (PARTITION BY cola, colb)"),
         (WindowSpec().orderBy("cola", "colb"), "OVER (ORDER BY cola, colb)"),
         (Window.orderBy("cola", "colb"), "OVER (ORDER BY cola, colb)"),
+        (Window.partitionBy(F.size("cola")), "OVER (PARTITION BY SIZE(cola))"),
+        (Window.partitionBy(F.size("cola").alias("n")), "OVER (PARTITION BY SIZE(cola))"),
+        (
+            Window.orderBy(F.size("cola"), F.abs("colb").desc()),
+            "OVER (ORDER BY SIZE(cola), ABS(colb) DESC)",
+        ),
+        (Window.orderBy([F.size("cola").alias("n"), "colb"]), "OVER (ORDER BY SIZE(cola), colb)"),
         (WindowSpec().rowsBetween(3, 5), "OVER (ROWS BETWEEN 3 FOLLOWING AND 5 FOLLOWING)"),
         (Window.rowsBetween(3, 5), "OVER (ROWS BETWEEN 3 FOLLOWING AND 5 FOLLOWING)"),
         (WindowSpec().rangeBetween(3, 5), "OVER (RANGE BETWEEN 3 FOLLOWING AND 5 FOLLOWING)"),

@@ -116,7 +116,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                         f"Column `{col_expr.alias_or_name}` does not exist in the table."
                     )
 
-            update_set[key] = val_column.expression
+            update_set[key] = val_column.column_expression
         return update_set
 
 

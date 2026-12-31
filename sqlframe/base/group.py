@@ -229,7 +229,10 @@ class _BaseGroupedData(t.Generic[DF]):
             # Spark supports having an empty grouping_id which means all of the columns but other dialects
             # like duckdb don't support this so we expand the grouping_id to include all of the columns
             if col.column_expression.this == "GROUPING_ID":
-                col.column_expression.set("expressions", [x.expression for x in group_by_cols])  # type: ignore
+                col.column_expression.set(
+                    "expressions",
+                    [x.column_expression for x in group_by_cols],  # type: ignore
+                )
         expression = expression.select(*[x.expression for x in group_by_cols + cols], append=False)  # type: ignore
         return self._df.copy(expression=expression)
 

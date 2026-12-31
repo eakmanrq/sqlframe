@@ -59,7 +59,8 @@ class WindowSpec:
         from sqlframe.base.column import Column
 
         cols = flatten(cols) if cols and isinstance(cols[0], t.Collection) else cols  # type: ignore
-        expressions = [Column.ensure_col(x).expression for x in cols]  # type: ignore
+        # Use column_expression to avoid an alias in the window
+        expressions = [Column.ensure_col(x).column_expression for x in cols]  # type: ignore
         window_spec = self.copy()
         partition_by_expressions = window_spec.expression.args.get("partition_by", [])
         partition_by_expressions.extend(expressions)
@@ -70,7 +71,8 @@ class WindowSpec:
         from sqlframe.base.column import Column
 
         cols = flatten(cols) if cols and isinstance(cols[0], t.Collection) else cols  # type: ignore
-        expressions = [Column.ensure_col(x).expression for x in cols]  # type: ignore
+        # Use column_expression to avoid an alias in the window
+        expressions = [Column.ensure_col(x).column_expression for x in cols]  # type: ignore
         # Spark sorts nulls first by default. Other engines need that in the SQL, and SQLGlot only
         # writes it for an Ordered expression.
         expressions = [
