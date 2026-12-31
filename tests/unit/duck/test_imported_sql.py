@@ -3572,6 +3572,7 @@ def test_pivot_unaliased_standard_constant_buckets_for_mixed_counts(
         assert conn.execute(sql).fetchall() == [(expected_rows[0][exp_idx],)]
 
 
+@pytest.mark.parametrize("qualify", [False, True])
 @pytest.mark.parametrize(
     "query, expected_sql, expected_collect",
     [
