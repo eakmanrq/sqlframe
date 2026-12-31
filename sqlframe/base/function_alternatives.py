@@ -94,8 +94,8 @@ def substring_with_nonnegative_length(
     # The auto-generated name comes from the first identifier in the expression, and the clamp
     # puts the string ahead of the length. Name the column the way the plain rewrite would, so two
     # unnamed substring calls on the same string do not end up with the same name.
-    original_name = Column.ensure_col(str).substr(pos, length).column_expression.find(
-        expression.Identifier
+    original_name = (
+        Column.ensure_col(str).substr(pos, length).column_expression.find(expression.Identifier)
     )
     if original_name:
         return rewritten.alias(re.sub(r"\W", "_", f"substring__{original_name.name}__"))
