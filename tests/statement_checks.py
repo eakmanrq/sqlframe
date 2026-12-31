@@ -359,6 +359,23 @@ def check_rounding_precision(session, sent, F, fn):
         where=gate(),
     ).execute()
     assert stored(session, "exact_values", columns) == expected
+    # Parsing a Spark SQL string can yield TryCast rather than Cast.
+    name = "floor" if fn is F.floor else "ceil" if fn is F.ceil else "round"
+    sql = f"CAST({name}(v) AS DECIMAL(22,2))"
+    if not duck and fn is F.round:
+        check_stopped(
+            session,
+            sent,
+            "exact_values",
+            lambda: t.update({"cents": F.expr(sql)}, where=gate()),
+            "round",
+        )
+    else:
+        t.update({"cents": F.expr(sql)}, where=gate()).execute()
+        assert stored(session, "exact_values", columns) == expected
+    if duck:
+        t.update({"cents": F.expr(f"TRY_CAST({name}(v) AS DECIMAL(3,0))")}, where=gate()).execute()
+        assert stored(session, "exact_values", "id,cents") == [(r[0], None) for r in expected]
     dst = session.table("exact_dst")
     if isinstance(dst, MergeSupportMixin):
         dst.merge(
