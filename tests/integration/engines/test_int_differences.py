@@ -2145,7 +2145,7 @@ def test_stored_value_allowlist_and_floor_ceil_extremes(session):
 
     # Indexing a transform preserves its result: integral for BIGINT, still a float for text.
     if is_duck:
-        for fn in (F.floor, F.ceil):
+        for fn in (F.floor, F.ceil, F.round):
             element = annotate_expr(F.transform(F.array("d"), lambda x: fn(x))[0])
             assert (
                 get_difference(
@@ -2197,3 +2197,30 @@ def test_composed_write_differences(session, sql, engines, reason):
             assert not reasons
         else:
             assert any(reason in r for r in reasons), reasons
+
+
+@pytest.mark.parametrize("number", [0.1, 0.5])
+def test_array_comparison_precision(session, number):
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("DuckDB array element coercion")
+    F = Functions(session)
+    f = F.col("f")
+    fa = F.col("fa")
+    other = F.array(F.lit(number))
+
+    def check(column, loses_precision):
+        expr = column.expression.unalias()
+        for c in expr.find_all(exp.Column):
+            c.type = exp.DataType.build("float" if c.name == "f" else "array<float>")
+        reason = get_difference(expr, session, expr)
+        if loses_precision:
+            assert reason and "float" in reason, expr
+        else:
+            assert reason is None, expr
+
+    check(F.expr(f"array_contains(fa, {number})"), number == 0.1)
+    for comparison in (fa == other, other == fa, F.array(f) == other, fa.isin(other)):
+        check(comparison, number == 0.1 and DUCKDB_VERSION < (2,))
+    check(f == number, False)
+    check(F.array_contains(fa, number), False)
+    check(F.array(f.cast("double")) == other, False)

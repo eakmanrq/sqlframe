@@ -35,7 +35,10 @@ from sqlframe.base.differences import (
     OTHER_FLAGS,
     PATTERN_PART,
     SQLGLOT_VERSION,
+    _get_cast_values,
+    _get_operands,
     _is_double,
+    _is_whole,
     get_difference,
     get_unverified_function_difference,
     has_digit_class,
@@ -576,6 +579,74 @@ def _check_destination_type(
         )
 
 
+_ROUNDING = (exp.Floor, exp.Ceil, exp.Round)
+
+
+def _rounds_integer(node: exp.Expr) -> bool:
+    """Only discard unscaled rounding if the input is already an exact integer."""
+    while isinstance(node, _ROUNDING):
+        if not _is_whole(node):
+            return False
+        node = node.this.unnest()
+    return node.is_type(*exp.DataType.INTEGER_TYPES) and _is_whole(node) and not _is_double(node)
+
+
+def _rounded_float_result(value: exp.Expr) -> t.Optional[exp.Expr]:
+    # Inspect result operands, not e.g. the test of a CASE with BIGINT branches.
+    for result in _get_cast_values(value.unalias()):
+        if _is_whole(result):
+            for part in _get_operands(result):
+                if isinstance(part, _ROUNDING) and not _rounds_integer(part):
+                    # ROUND preserves the type of its input. ROUND(FLOOR(v)) is a LONG.
+                    while isinstance(part, exp.Round) and isinstance(part.this.unnest(), _ROUNDING):
+                        part = part.this.unnest()
+                    if _is_double(part.this):
+                        return part
+    return None
+
+
+def _as_decimal(value: exp.Expr, target: exp.DataType, rounding: exp.Expr) -> exp.Expr:
+    """Bridge whole floats through BIGINT before scaling or losing significant digits."""
+    amount = exp.paren(value.copy(), copy=False)
+    in_range = exp.and_(
+        exp.GTE(this=amount.copy(), expression=exp.Literal.number(-(2**63))),
+        exp.LT(this=amount.copy(), expression=exp.Literal.number(2**63)),
+    )
+    whole = exp.cast(amount.copy(), "bigint")
+    if isinstance(rounding, exp.Round):
+        # Spark ROUND(double) returns DOUBLE, unlike FLOOR/CEIL's LONG. On
+        # PySpark 4.3.0 / Java 17 the decimal conversion drops insignificant
+        # digits at these binary exponents. Round the exact integer in decimal
+        # arithmetic so this doesn't depend on the engine's float formatting.
+        exact = exp.cast(whole.copy(), "decimal(38,0)")
+        whole = exp.Case(
+            ifs=[
+                exp.If(
+                    this=exp.GTE(
+                        this=exp.Abs(this=amount.copy()), expression=exp.Literal.number(2**power)
+                    ),
+                    true=exp.Round(this=exact.copy(), decimals=exp.Literal.number(-digits)),
+                )
+                for power, digits in ((63, 3), (61, 2), (58, 1))
+            ],
+            default=exact,
+        )
+    # Preserve native conversion (including overflow) outside BIGINT. A rounded NaN
+    # stores as NULL in Spark. FLOOR and CEIL have already turned NaN into zero.
+    return exp.Case(
+        ifs=[
+            exp.If(this=in_range, true=exp.cast(whole, target.copy())),
+            exp.If(
+                this=exp.EQ(
+                    this=amount.copy(), expression=exp.cast(exp.Literal.string("NaN"), "double")
+                ),
+                true=exp.Null(),
+            ),
+        ],
+        default=exp.cast(amount, target.copy()),
+    )
+
+
 def _rewrite_floor_ceil_nan(node: exp.Expr) -> exp.Expr:
     """
     Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on).
@@ -672,8 +743,9 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
     float_rewrites: t.Dict[int, exp.Expr] = {}
-    floor_ceil_rewrites: t.List[exp.Expr] = []
-    seen_floor_ceil: t.Set[int] = set()
+    rounding_rewrites: t.Dict[int, t.Tuple[exp.Expr, bool]] = {}
+    decimal_casts: t.Dict[int, t.Tuple[exp.Cast, exp.Expr]] = {}
+    decimal_targets: t.Dict[int, t.Tuple[exp.DataType, exp.Expr]] = {}
     for part, condition in checks:
         for node in part.walk():
             if _is_regex_list_function(node):
@@ -689,21 +761,28 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 prepared_node = node_map.get(id(node))
                 if prepared_node is not None and not isinstance(prepared_node.parent, exp.Cast):
                     float_rewrites[id(prepared_node)] = prepared_node
-            if (
-                isinstance(node, (exp.Floor, exp.Ceil))
-                and not node.args.get("decimals")
-                and node.this is not None
-                and _is_double(node.this)
-                and not node.this.is_type(
-                    *exp.DataType.INTEGER_TYPES,
-                    exp.DataType.Type.DECIMAL,
-                    *exp.DataType.TEXT_TYPES,
+            if isinstance(node, _ROUNDING) and _is_whole(node):
+                keep_integer = _rounds_integer(node)
+                handle_nan = (
+                    isinstance(node, (exp.Floor, exp.Ceil))
+                    and _is_double(node.this)
+                    and not node.this.is_type(
+                        *exp.DataType.INTEGER_TYPES,
+                        exp.DataType.Type.DECIMAL,
+                        *exp.DataType.TEXT_TYPES,
+                    )
                 )
-            ):
                 prepared_node = node_map.get(id(node))
-                if prepared_node is not None and id(prepared_node) not in seen_floor_ceil:
-                    seen_floor_ceil.add(id(prepared_node))
-                    floor_ceil_rewrites.append(prepared_node)
+                if prepared_node is not None and (keep_integer or handle_nan):
+                    rounding_rewrites[id(prepared_node)] = (prepared_node, keep_integer)
+            if (
+                type(node) is exp.Cast
+                and node.to.is_type(exp.DataType.Type.DECIMAL)
+                and node.to.expressions
+                and (rounded := _rounded_float_result(node.this)) is not None
+                and isinstance(cast := node_map.get(id(node)), exp.Cast)
+            ):
+                decimal_casts[id(cast)] = (cast, rounded)
             difference = get_difference(node, session, condition)
             if difference:
                 display = node_map.get(id(node), node)
@@ -732,16 +811,16 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                     )
     if target_types:
         has_unknown_lookup = bool(problem)
-        for col_name, (_, prepared_val, typed_val) in zip(value_targets, checked_values):
+        for index, (col_name, (_, prepared_val, typed_val)) in enumerate(
+            zip(value_targets, checked_values)
+        ):
             if col_name is not None:
                 target_type = target_types.get(_normalize(col_name, engine))
                 # DuckDB rounds the exact literal 1.005 to 1.01 for DECIMAL. Forcing
                 # it through binary DOUBLE first would store 1.00 instead.
-                if (
-                    session._is_duckdb
-                    and target_type
-                    and target_type.is_type(exp.DataType.Type.DECIMAL)
-                ):
+                if target_type and target_type.is_type(exp.DataType.Type.DECIMAL):
+                    if (rounded := _rounded_float_result(typed_val)) is not None:
+                        decimal_targets[index] = (target_type, rounded)
                     literal = prepared_val.unalias().unnest()
                     if isinstance(literal, exp.Neg):
                         literal = literal.this
@@ -803,12 +882,23 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         prepared_pattern.set("this", normalized)
     for prepared_float in float_rewrites.values():
         prepared_float.replace(exp.cast(prepared_float.copy(), "double"))
-    for prepared_fc in reversed(floor_ceil_rewrites):
-        prepared_fc.replace(_rewrite_floor_ceil_nan(prepared_fc))
+    # Rewrite inside out. A surrounding function or cast copies its input.
+    for rounding, keep_integer in reversed(rounding_rewrites.values()):
+        if keep_integer:
+            rounding.replace(exp.paren(rounding.this.copy(), copy=False))
+        else:
+            rounding.replace(_rewrite_floor_ceil_nan(rounding))
+    for cast, rounded in reversed(decimal_casts.values()):
+        cast.replace(_as_decimal(cast.this, cast.to, rounded))
     # A function's output name belongs in SELECT, never on the RHS of SET or in VALUES.
     for _, value, _ in checked_values:
         if isinstance(value, exp.Alias):
             value.replace(value.unalias())
+    if decimal_targets:
+        assignments = _get_values(prepared)
+        for index, (target, rounded) in decimal_targets.items():
+            value = assignments[index]
+            value.replace(_as_decimal(value, target, rounded))
     return prepared
 
 
