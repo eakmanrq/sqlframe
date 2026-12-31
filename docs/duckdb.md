@@ -261,6 +261,21 @@ df_employee.write.mode("overwrite").saveAsTable("employee")
 table_employee = session.table("employee")  # This object is of Type DuckDBTable
 ```
 
+#### Lookup checks before a write
+
+When SQLFrame corrects an array or map lookup in a write, it checks the affected conditions and stored
+values against PySpark 4.3.0 behavior. For example, a correction in `where` can change which rows
+receive every assignment in an `update`. If SQLFrame knows a function can give a different result
+or has not verified that form of the function for DuckDB, it raises `ValueError` before sending the
+write. The error identifies the expression and explains why the whole statement stopped. These
+checks do not apply to reads or to independent assignments whose inputs and rows are unchanged.
+
+For unscaled `floor` and `ceil`, NaN becomes zero and NULL stays NULL. DuckDB keeps its native result
+for infinities and values outside the signed 64-bit range. Spark clamps these results to the nearest
+limit with ANSI mode off and raises an overflow error with ANSI mode on. A condition such as
+`floor(v) > 1e20` can therefore select different rows. Storing the result in an integer column can
+raise a DuckDB conversion error after SQLFrame submits the statement.
+
 #### Update Statement
 The `update` method of the `Table` class is equivalent to the `UPDATE table_name` statement used in standard `sql`.
 

@@ -217,6 +217,22 @@ df_employee.write.mode("overwrite").saveAsTable("employee")
 table_employee = session.table("employee")  # This object is of Type PostgresTable
 ```
 
+#### Lookup checks before a write
+
+When SQLFrame corrects an array or JSON lookup in a write, it checks affected conditions and stored
+values against PySpark 4.3.0 behavior. A correction in `WHERE`, a merge source, `ON` or `WHEN` can
+change which rows receive an update or insert. A known mismatch or a function form that SQLFrame
+has not verified for PostgreSQL stops the entire statement before SQLFrame sends the write, even
+in a later assignment or merge clause. The `ValueError` identifies the expression and explains the
+risk. Independent assignments with unchanged inputs and rows, and ordinary reads, are unaffected.
+
+Scalar text comparisons follow the PostgreSQL collation. Unscaled `floor` and `ceil` map NaN to
+zero, preserve NULL and keep PostgreSQL results for infinities and values outside the signed
+64-bit range. Spark clamps these results to the nearest limit in non-ANSI mode and raises an
+overflow error in ANSI mode. This can change both selected rows and stored values. Assigning an
+out-of-range result to an integer column can still raise a PostgreSQL error during execution and
+abort an open transaction.
+
 #### Update Statement
 The `update` method of the `Table` class is equivalent to the `UPDATE table_name` statement used in standard `sql`.
 
