@@ -581,10 +581,8 @@ SAFE = {
     "division": lambda t: t["a"][0] / t["n"] == 30,
     "division by nullif": lambda t: t["a"][0] / F.nullif(t["n"], F.lit(0)) == 30,
     "row": lambda t: F.expr("(id, n) = (1, 1)"),
-    "date_trunc": lambda t: F.date_trunc("year", F.current_date()) < F.current_timestamp(),
     "add_months": lambda t: F.add_months(JANUARY_1, 1) > JANUARY_1,
     "date_add of a column": lambda t: F.date_add(JANUARY_1, t["n"]) > JANUARY_1,
-    "unix_timestamp": lambda t: F.unix_timestamp(F.lit("5.1.2024"), "d.M.yyyy") > t["n"],
 }
 
 
@@ -2179,7 +2177,8 @@ UNVERIFIED_PG_CONDITIONS = {
     "log2": (lambda t: F.log2(t["k"]) > 0, "log"),
     "log10": (lambda t: F.log10(t["k"]) > 0, "log"),
     "dayofweek Sunday": (lambda t: F.dayofweek(t["dt"]) > 1, "extract(isodow)"),
-    "months_between": (lambda t: F.months_between(t["d2"], t["d1"]) < 1, "age"),
+    "months_between": (lambda t: F.months_between(t["d2"], t["d1"]) < 1, "extract(month)"),
+    "age SQL": (lambda t: F.expr("age(d2, d1) IS NOT NULL"), "age"),
     "rint(2.5)": (lambda t: F.rint(t["v"]) == 3, "`rint`"),
     "typeof": (lambda t: F.typeof(t["id"]) != "int", "pg_typeof"),
     "hashtext": (lambda t: F.expr("hashtext(s) != 0"), "hashtext"),
@@ -2187,6 +2186,31 @@ UNVERIFIED_PG_CONDITIONS = {
     "custom UDF": (lambda t: F.expr("my_pg_udf(id) > 0"), "my_pg_udf"),
     "nested unverified": (lambda t: F.abs(F.ln(t["k"])) > 0, "ln"),
     "SQL text ln": (lambda t: F.expr("ln(k) + 1 > 0"), "ln"),
+    "signum(NaN)": (lambda t: F.signum(t["v"]) == 0, "sign"),
+    "overlay": (lambda t: F.overlay(t["s"], F.lit("XY"), F.lit(2), F.lit(-1)) == "aXY", "overlay"),
+    "endswith": (lambda t: F.endswith(t["s"], F.lit("%")), "endswith"),
+    "locate(pos=0)": (lambda t: F.locate("a", t["s"], 0) == 1, "str_position"),
+    "date_format(SSS)": (lambda t: F.date_format(t["dt"], "SSS") == "000", "time_to_str"),
+    "to_date(fmt)": (lambda t: F.to_date(t["s"], "dd-MM-yyyy").isNotNull(), "ts_or_ds_to_date"),
+    "to_timestamp(fmt)": (
+        lambda t: F.to_timestamp(t["s"], "yyyy-MM-dd").isNotNull(),
+        "str_to_time",
+    ),
+    "unix_timestamp": (
+        lambda t: F.unix_timestamp(F.lit("5.1.2024"), "d.M.yyyy") > t["id"],
+        "extract(epoch)",
+    ),
+    "date_trunc": (lambda t: F.date_trunc("week", t["dt"]) == t["dt"], "timestamp_trunc"),
+    "get_json_object": (lambda t: F.get_json_object(t["s"], "$.a").isNull(), "json_extract"),
+    "upper(eszett)": (lambda t: F.upper(t["s"]) == "SS", "upper"),
+    "upper(non-ascii)": (lambda t: F.upper(t["s"]) == "É", "upper"),
+    "lower(turkish-I)": (lambda t: F.lower(t["s"]) == "i", "lower"),
+    "extract(epoch)": (
+        lambda t: F.expr("EXTRACT(EPOCH FROM CAST('2024-01-05 14:05:09' AS TIMESTAMP)) > 0"),
+        "extract(epoch)",
+    ),
+    "year(string)": (lambda t: F.expr("year(s) = 2024"), "is a date there"),
+    "date_add(string)": (lambda t: F.expr("date_add(s, 1) > dt"), "ts_or_ds_add"),
 }
 
 

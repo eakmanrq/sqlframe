@@ -786,7 +786,11 @@ def format_string_with_pipes(format: str, *cols: ColumnOrName) -> Column:
                 this=expression.DPipe(this=result, expression=lit(value).column_expression),
                 expression=value_column(i).column_expression,
             )
-    return Column(result)
+    column = Column(result)
+    column.column_expression.meta[DIFFERENCE] = (
+        "`format_string` only supports plain `%s` and `%d` placeholders"
+    )
+    return column
 
 
 def instr_using_strpos(col: ColumnOrName, substr: str) -> Column:
@@ -812,7 +816,7 @@ def overlay_from_substr(
     substring = get_func_from_session("substring")
     length_func = get_func_from_session("length")
     length_value = len if len is not None else length_func(replace)
-    return Column(
+    column = Column(
         expression.Concat(
             expressions=[
                 substring(col_func(src), 1, col_func(pos) - lit(1)).column_expression,
@@ -823,6 +827,10 @@ def overlay_from_substr(
             ]
         )
     )
+    column.column_expression.meta[DIFFERENCE] = (
+        "`overlay` handles negative length and start positions differently"
+    )
+    return column
 
 
 def levenshtein_edit_distance(
@@ -1321,9 +1329,11 @@ def endswith_using_like(str: ColumnOrName, suffix: ColumnOrName) -> Column:
     concat = get_func_from_session("concat")
     lit = get_func_from_session("lit")
 
-    return Column.invoke_expression_over_column(
+    column = Column.invoke_expression_over_column(
         str, expression.Like, expression=concat(lit("%"), suffix)
     )
+    column.column_expression.meta[DIFFERENCE] = "`endswith` treats `%` and `_` as `LIKE` wildcards"
+    return column
 
 
 def try_to_timestamp_strptime(col: ColumnOrName, format: t.Optional[ColumnOrName] = None) -> Column:
