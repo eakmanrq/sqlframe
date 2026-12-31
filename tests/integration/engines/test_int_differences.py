@@ -2158,3 +2158,41 @@ def test_stored_value_allowlist_and_floor_ceil_extremes(session):
             assert reason is not None and "as text" in reason
         fraction = annotate_expr(F.transform(F.array("d"), lambda x: x / 4)[0])
         assert get_difference(exp.Cast(this=fraction, to=exp.DataType.build("bigint")), session)
+
+
+@pytest.mark.parametrize(
+    "sql, engines, reason",
+    [
+        ("s ILIKE '_stanbul'", BOTH, "ILIKE"),
+        ("s ILIKE 'i%'", BOTH, "ILIKE"),
+        ("s ILIKE 'οδοσ'", BOTH, "ILIKE"),
+        ("s ILIKE 'ab%'", BOTH, None),
+        ("'istanbul' ILIKE '_stanbul'", BOTH, None),
+        ("s LIKE 'a!_%' ESCAPE '!'", BOTH, None),
+        ("s LIKE 'a!x' ESCAPE '!'", BOTH, "escape"),
+        ("c = s", ("postgres",), "char"),
+        ("upper(c) = 'AB'", ("postgres",), "char"),
+        ("cast(c as string)", ("postgres",), "char"),
+        ("coalesce(f, 0.1) = 0.1", ("duckdb",), "float"),
+        ("f + 0.1 > 0.2", ("duckdb",), "float"),
+        ("greatest(f, 0.1) = 0.1", ("duckdb",), "float"),
+        ("if(id > 0, f, 0.1) = 0.1", ("duckdb",), "float"),
+        ("array_contains(array(0.1, 0.2), f)", ("duckdb",), "float"),
+        ("coalesce(f, 0.5) = 0.5", ("duckdb",), None),
+        ("if(f = 0.5, 0.1, 0.2)", ("duckdb",), None),
+    ],
+)
+def test_composed_write_differences(session, sql, engines, reason):
+    if isinstance(session, PySparkSession) or session.execution_dialect_name not in engines:
+        pytest.skip("Checks SQLFrame's engine-specific expression rules")
+    expr = sqlglot.parse_one(sql, read="spark")
+    for column in expr.find_all(exp.Column):
+        column.type = exp.DataType.build(
+            {"f": "float", "id": "int", "s": "text", "c": "char(5)"}[column.name]
+        )
+    for condition in (expr, None):
+        reasons = [r for n in expr.walk() if (r := get_difference(n, session, condition))]
+        if reason is None:
+            assert not reasons
+        else:
+            assert any(reason in r for r in reasons), reasons

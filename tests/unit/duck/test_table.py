@@ -6,6 +6,7 @@ JSON. The expected rows are written by hand.
 import datetime
 import math
 import re
+from decimal import Decimal
 from importlib.metadata import version
 
 import duckdb
@@ -22,6 +23,9 @@ from tests.statement_checks import (
     check,
     check_floor_ceil,
     check_refused,
+    check_sibling_functions,
+    check_stopped,
+    check_unicode_like,
     get_statements,
     record_sql,
     stored,
@@ -1863,23 +1867,19 @@ def test_update_unaffected_scalar_controls_still_run(session, sent):
         assert stored(session, "sv", "id, out_dbl") == [(1, 3.0), (2, -1.0), (9, -1.0)]
 
 
-def test_independent_values(session):
+def test_unsafe_sibling_values(session, sent):
     df = session.table("lists")
     values = {"x": df["a"][0] + df["m"][1], "i": F.size(F.slice(df["a"], 1, 1)) + 0}
 
-    df.update(values, where=df["id"] == 1).execute()
+    # Checking only x used to store 2 instead of 1 for the slice in i.
+    check_stopped(session, sent, "lists", lambda: df.update(values, where=df["id"] == 1), "slice")
 
-    # Spark stores 1 as `i`, but this value is the same as before.
-    assert stored(session, "lists", "id, x, i") == [(1, 35, 2), (4, 0, 0), (9, 0, 0)]
-
-    # An independent unchanged scalar assignment alongside a safe changed assignment also runs.
-    session._execute("DROP TABLE IF EXISTS sv")
     _create_scalar_values_table(session)
     sv = session.table("sv")
-    sv.update(
-        {"x": sv["a"][0] + sv["m"][1], "out_dbl": sv["v"].cast("int") + 0}, where=sv["id"] == 1
-    ).execute()
-    assert stored(session, "sv", "id, x, out_dbl") == [(1, 31, 3.0), (2, 0, -1.0), (9, 0, -1.0)]
+    values = {"x": sv["a"][0] + sv["m"][1], "out_dbl": sv["v"].cast("int") + 0}
+    check_stopped(
+        session, sent, "sv", lambda: sv.update(values, where=sv["id"] == 1), "rounds a fraction"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2249,7 +2249,7 @@ def test_merge_implicit_destination_conversion_is_refused(session, sent):
         assert stored(session, "dt", "*") == before
 
 
-def test_update_safe_destination_conversions_still_run(session):
+def test_update_safe_destination_conversions_still_run(session, sent):
     _create_dest_type_table(session)
     df = session.table("dt")
     changing = (df["a"][0] == 30) & (df["m"][1] == 1)
@@ -2262,9 +2262,16 @@ def test_update_safe_destination_conversions_still_run(session):
     df.update({"bg": df["a"][0], "n": F.lit(2)}, where=changing).execute()
     assert stored(session, "dt", "id, bg, n") == [(1, 30, 2), (2, 30, 2), (9, 0, 0)]
 
-    # Independent unchanged assignment into INT alongside a safe changed assignment stays allowed.
-    df.update({"x": df["a"][0] + df["m"][1], "n": df["v"]}, where=df["id"] == 1).execute()
-    assert stored(session, "dt", "id, x, n") == [(1, 31, 3), (2, 0, 2), (9, 0, 0)]
+    # The implicit DOUBLE-to-INT cast in a sibling previously rounded 2.7 up to 3.
+    check_stopped(
+        session,
+        sent,
+        "dt",
+        lambda: df.update({"x": df["a"][0] + df["m"][1], "n": df["v"]}, where=df["id"] == 1),
+        "rounds a fraction",
+    )
+    df.update({"n": df["v"]}, where=df["id"] == 1).execute()
+    assert stored(session, "dt", "id,x,n") == [(1, 0, 3), (2, 0, 2), (9, 0, 0)]
 
     # Narrowing overflow raises a database conversion error (0 rows changed), matching Spark INSERT.
     before = stored(session, "dt", "*")
@@ -2956,7 +2963,7 @@ def test_duckdb_unverified_stored_values_refused_before_dml(session, sent):
             assert all(sql.startswith(READS_TYPES) for sql in sent)
             assert stored(session, "fn_values", "*") == before
 
-    # 4. Safe controls: verified stored values, independent unchanged assignment, reads, unaffected writes.
+    # 4. Safe controls: verified stored values, reads, unaffected writes.
     _create_function_table(session)
     df = session.table("fn_values")
     df.update(
@@ -2994,20 +3001,19 @@ def test_duckdb_unverified_stored_values_refused_before_dml(session, sent):
     )
     assert rows[2] == (9, 0, 0, 0.0, "", datetime.date(2024, 1, 1), [0])
 
-    # Independent unchanged assignment alongside a safe changed assignment when WHERE did not change.
+    # Only x has a corrected lookup. Both assignments must pass verification.
     _create_function_table(session)
     df = session.table("fn_values")
-    df.update(
-        {"x": df["a"][0] + df["m"][1], "out_d": F.sin(df["v"]) + 0},
-        where=df["id"] == 1,
-    ).execute()
-    rows_ind = stored(session, "fn_values", "id, x, out_d")
-    assert (
-        rows_ind[0][0] == 1
-        and rows_ind[0][1] == 31
-        and rows_ind[0][2] == pytest.approx(math.sin(2.5))
+    check_stopped(
+        session,
+        sent,
+        "fn_values",
+        lambda: df.update(
+            {"x": df["a"][0] + df["m"][1], "out_d": F.sin(df["v"]) + 0},
+            where=df["id"] == 1,
+        ),
+        "`sin`",
     )
-    assert rows_ind[1:] == [(2, 0, 0.0), (9, 0, 0.0)]
 
     # Reads and unaffected writes (no lookup / element_at) keep working with unverified functions.
     assert len(df.select(F.md5(df["s"])).collect()) == 3
@@ -3106,3 +3112,80 @@ def test_stored_lambda_floor_ceil_native_results(session, sent, fn, expected):
         t.update({"txt": value()}, where=t.id < 8).execute()
     assert all(sql.startswith(READS_TYPES) for sql in sent)
     assert stored(session, "lambda_fc", "id, out_d, out_i, txt") == before
+
+
+def test_sibling_functions(session, sent):
+    check_sibling_functions(session, sent, F)
+
+
+def test_unicode_like(session, sent):
+    check_unicode_like(session, sent, F)
+
+
+def test_lookup_decimal_literals(session, sent):
+    session._execute("""
+        CREATE TABLE money(id INT, a INT[], m MAP(INT,INT), n DECIMAL(10,2));
+        INSERT INTO money VALUES (1, [30], MAP {1:1}, NULL), (2, [7], MAP {1:1}, NULL)
+    """)
+    t = session.table("money")
+    w = (t.a[0] == 30) & (t.m[1] == 1)
+    for val, want in [
+        (1.005, "1.01"),
+        (-1.005, "-1.01"),
+        (2.675, "2.68"),
+        (Decimal("1.005"), "1.01"),
+    ]:
+        for cond in (w, t.id == 1):
+            sent.clear()
+            t.update({"n": F.lit(val)}, where=cond).execute()
+            assert sum(q.startswith("UPDATE") for q in sent) == 1
+            assert stored(session, "money", "id,n") == [(1, Decimal(want)), (2, None)]
+            session._execute("UPDATE money SET n=NULL")
+
+
+def test_composed_real_decimal(session, sent):
+    session._execute("""
+        CREATE TABLE real_values(id INT, a INT[], m MAP(INT,INT), f REAL, x BOOLEAN);
+        INSERT INTO real_values VALUES (1,[30],MAP {1:1},0.1,NULL),(2,[30],MAP {1:1},0.5,NULL),
+            (3,[7],MAP {1:1},0.1,NULL)
+    """)
+    t = session.table("real_values")
+    w = (t.a[0] == 30) & (t.m[1] == 1)
+    for sql in [
+        "coalesce(f,0.1)=0.1",
+        "f + 0.1 > 0.2",
+        "greatest(f,0.1)=0.1",
+        "if(id>0,f,0.1)=0.1",
+        "array_contains(array(0.1,0.2),f)",
+    ]:
+        check_stopped(session, sent, "real_values", lambda: t.delete(w & F.expr(sql)), "`float`")
+        check_stopped(
+            session, sent, "real_values", lambda: t.update({"x": F.expr(sql)}, where=w), "`float`"
+        )
+    for condition in (F.expr("coalesce(f,0.5)=0.5"), t.f == 0.5):
+        t.update({"x": condition}, where=w).execute()
+        assert stored(session, "real_values") == [(1, False), (2, True), (3, None)]
+
+
+def test_lower_in_mixed_stored_lookup(session, sent):
+    session._execute(f"CREATE TABLE nested AS {NESTED}")
+    df = session.table("nested")
+    value = F.concat(df["aa"][1], df["b"])[0] + F.ascii(F.lower(df["ms"][1]))
+    check_stopped(
+        session, sent, "nested", lambda: df.update({"x": value}, where=df["id"] == 1), "lower"
+    )
+
+
+def test_stored_lambda_unicode_like(session, sent):
+    session._execute("""
+        CREATE TABLE words(id INT, sa TEXT[], x BOOLEAN);
+        INSERT INTO words VALUES (1,['İstanbul'],NULL),(2,['istanbul'],NULL),(3,['ΟΔΟΣ'],NULL)
+    """)
+    t = session.table("words")
+    for pat in ("_stanbul", "οδοσ"):
+        value = F.transform(t.sa, lambda s: s.ilike(pat))[0]
+        check_stopped(
+            session, sent, "words", lambda: t.update({"x": value}, where=t.id <= 2), "ILIKE"
+        )
+    t.update({"x": F.transform(t.sa, lambda s: s.ilike("ab"))[0]}).execute()
+    assert stored(session, "words") == [(1, False), (2, False), (3, False)]

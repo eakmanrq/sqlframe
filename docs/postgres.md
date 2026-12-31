@@ -224,7 +224,8 @@ values against PySpark 4.3.0 behavior. A correction in `WHERE`, a merge source, 
 change which rows receive an update or insert. A known mismatch or a function form that SQLFrame
 has not verified for PostgreSQL stops the entire statement before SQLFrame sends the write, even
 in a later assignment or merge clause. The `ValueError` identifies the expression and explains the
-risk. Independent assignments with unchanged inputs and rows, and ordinary reads, are unaffected.
+risk. A correction in one assignment triggers checks on the other assignments too. Reads and writes
+without a lookup correction keep their existing behavior.
 
 Scalar text comparisons follow the PostgreSQL collation. Unscaled `floor` and `ceil` map NaN to
 zero, preserve NULL and keep PostgreSQL results for infinities and values outside the signed

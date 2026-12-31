@@ -120,14 +120,17 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
     ) -> t.Dict[str, exp.Expression]:
         self_name = self.expression.ctes[0].this.args["from_"].this.alias_or_name
         update_set = {}
-        for key, val in set_.items():
+        values = [(key, self._ensure_and_normalize_col(val)) for key, val in set_.items()]
+        has_lookup = condition.find(exp.Bracket) or any(
+            val.expression.find(exp.Bracket) for _, val in values
+        )
+        for key, val_column in values:
             key_column: Column = self._ensure_and_normalize_col(key)
             key_expr = list(key_column.expression.find_all(exp.Column))
             if len(key_expr) > 1:
                 raise ValueError(f"Can only update one a single column at a time.")
             key = key_expr[0].alias_or_name
 
-            val_column: Column = self._ensure_and_normalize_col(val)
             _check_lambdas(val_column.expression, self.session)
             for col_expr in val_column.expression.find_all(exp.Column):
                 if is_lambda_parameter(col_expr):
@@ -139,7 +142,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                     and (self.session._is_duckdb or self.session._is_postgres)
                     and col_expr.name in self._columns
                     and not col_expr.find_ancestor(exp.Query, exp.Lambda)
-                    and (condition.find(exp.Bracket) or val_column.expression.find(exp.Bracket))
+                    and has_lookup
                 )
                 if (
                     local_input

@@ -265,10 +265,11 @@ table_employee = session.table("employee")  # This object is of Type DuckDBTable
 
 When SQLFrame corrects an array or map lookup in a write, it checks the affected conditions and stored
 values against PySpark 4.3.0 behavior. For example, a correction in `where` can change which rows
-receive every assignment in an `update`. If SQLFrame knows a function can give a different result
+receive every assignment in an `update`. A correction in one assignment also triggers checks on
+the other assignments. If SQLFrame knows a function can give a different result
 or has not verified that form of the function for DuckDB, it raises `ValueError` before sending the
 write. The error identifies the expression and explains why the whole statement stopped. These
-checks do not apply to reads or to independent assignments whose inputs and rows are unchanged.
+checks do not apply to reads or to writes with no lookup or lambda correction.
 
 For unscaled `floor` and `ceil`, NaN becomes zero and NULL stays NULL. DuckDB keeps its native result
 for infinities and values outside the signed 64-bit range. Spark clamps these results to the nearest
