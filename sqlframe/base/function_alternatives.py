@@ -945,6 +945,35 @@ def slice_with_brackets(
     )
 
 
+def get_with_list_extract(col: ColumnOrName, index: ColumnOrName) -> Column:
+    """Spark ``get`` (0-based, NULL when out of bounds) via DuckDB's 1-based ``LIST_EXTRACT``.
+
+    The index is referenced once so non-deterministic expressions are evaluated once. It is
+    widened to DOUBLE before adding one to avoid narrow-integer overflow; TRUNC keeps
+    best-effort truncation for non-integer indices. TRY_CAST maps out-of-range results to NULL,
+    and GREATEST clamps negative indices to 0 because DuckDB would count them from the end.
+    """
+    col_func = get_func_from_session("col")
+    lit = get_func_from_session("lit")
+    greatest = get_func_from_session("greatest")
+
+    index_col = index if isinstance(index, Column) else col_func(index)
+    widened_index = Column(
+        expression.Anonymous(
+            this="TRUNC",
+            expressions=[
+                expression.cast(index_col.column_expression, expression.DataType.build("DOUBLE"))
+            ],
+        )
+    ) + lit(1)
+    one_based_index = Column(
+        expression.TryCast(
+            this=widened_index.column_expression, to=expression.DataType.build("BIGINT")
+        )
+    )
+    return Column.invoke_anonymous_function(col, "LIST_EXTRACT", greatest(one_based_index, lit(0)))
+
+
 def arrays_overlap_as_plural(col1: ColumnOrName, col2: ColumnOrName) -> Column:
     col_func = get_func_from_session("col")
 

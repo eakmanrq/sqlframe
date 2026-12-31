@@ -1,7 +1,9 @@
 import math
 
+import duckdb
 import pytest
 from sqlglot import exp
+from sqlglot.dialects.duckdb import DuckDB
 
 from sqlframe.duckdb import DuckDBSession, Window
 from sqlframe.duckdb import functions as F
@@ -118,3 +120,111 @@ def test_broadcast_is_noop(session):
     # (QUERY_HINTS = False), so DuckDB never receives it.
     assert "BROADCAST" not in df.sql(dialect="duckdb").upper()
     assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        2**31 - 1,
+        2**32 + 1,
+        2**63 - 1,
+        -(2**63),
+    ],
+)
+def test_get_extreme_indices_return_null(session, index):
+    df = session.createDataFrame([(["a", "b", "c"], index)], ["data", "idx"])
+
+    result = df.select(
+        F.get("data", index).alias("literal_index"),
+        F.get("data", "idx").alias("column_index"),
+    ).collect()
+
+    assert [tuple(row) for row in result] == [(None, None)]
+
+
+def test_get_null_and_empty_inputs_return_null(session):
+    df = session.createDataFrame(
+        [(["a"], None), (None, 0), ([], 0), ([None], 0)],
+        "data ARRAY<STRING>, idx BIGINT",
+    )
+
+    result = df.select(F.get("data", "idx").alias("v")).collect()
+
+    assert [tuple(row) for row in result] == [(None,)] * 4
+
+
+@pytest.mark.parametrize(
+    "index_type, index",
+    [
+        ("TINYINT", 2**7 - 1),
+        ("SMALLINT", 2**15 - 1),
+    ],
+)
+def test_get_max_index_of_narrow_integer_type_does_not_overflow(session, index_type, index):
+    df = session.sql(f"SELECT sequence(0, {index}) AS data, CAST({index} AS {index_type}) AS idx")
+
+    result = df.select(
+        F.get("data", F.lit(index).cast(index_type)).alias("literal_index"),
+        F.get("data", "idx").alias("column_index"),
+    ).collect()
+
+    assert [tuple(row) for row in result] == [(index, index)]
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+@pytest.mark.parametrize("aliased", [True, False])
+@pytest.mark.parametrize("array_operation", ["identity", "slice", "array_compact"])
+def test_get_preserves_map_element_type(session, optimize, aliased, array_operation):
+    if array_operation == "array_compact":
+        df = session.sql("SELECT array(NULL, map(0, 10, 1, 20)) AS a")
+        array_col = F.array_compact("a")
+    else:
+        df = session.sql("SELECT array(map(0, 10, 1, 20)) AS a")
+        array_col = F.slice("a", 1, 1) if array_operation == "slice" else F.col("a")
+
+    if aliased:
+        result = (
+            df.select(array_col.alias("filtered"))
+            .select(F.get("filtered", 0).alias("m"))
+            .select(F.col("m")[0].alias("v"))
+        )
+    else:
+        result = df.select(F.get(array_col, 0)[0].alias("v"))
+
+    # DuckDB 1.2 requires arrow lambdas; the default dialect emits the newer syntax.
+    dialect = DuckDB(version=duckdb.__version__)
+    assert session._conn.execute(result.sql(dialect=dialect, optimize=optimize)).fetchall() == [
+        (10,)
+    ]
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+def test_get_preserves_nested_array_indexing(session, optimize):
+    df = session.sql("SELECT array(array(10, 20)) AS a")
+    result = df.select(F.get("a", 0)[0].alias("v"))
+
+    assert session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall() == [
+        (10,)
+    ]
+
+
+@pytest.mark.parametrize("index, expected", [(1.8, "b"), (-0.8, "a")])
+def test_get_truncates_fractional_index_column(session, index, expected):
+    # Non-integer indices are best effort; this keeps Spark's truncation for simple fractions.
+    df = session.sql(f"SELECT ['a', 'b', 'c'] AS data, CAST({index} AS DOUBLE) AS idx")
+
+    assert [row.v for row in df.select(F.get("data", "idx").alias("v")).collect()] == [expected]
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+def test_get_evaluates_index_expression_once(session, optimize):
+    df = session.createDataFrame([(["a", "b", "c"], i) for i in range(20)], ["data", "id"])
+    index = F.when(F.rand() < 0.5, -2).otherwise(0)
+    projected = df.select(F.get("data", index).alias("v"))
+    sql = projected.sql(dialect="duckdb", optimize=optimize)
+
+    # Repeated references can evaluate rand() independently in the guard and lookup.
+    assert sql.upper().count("RANDOM()") == 1
+    rows = session._conn.execute(sql).fetchall()
+    assert len(rows) == 20
+    assert {row[0] for row in rows} <= {"a", None}
