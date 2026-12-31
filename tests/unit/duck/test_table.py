@@ -2480,7 +2480,7 @@ def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, 
         ({"out_d": lambda t: F.exp(t["v"]) + 0}, "exp"),
         ({"out_d": lambda t: F.sqrt(t["v"]) + 0}, "sqrt"),
         ({"out_s": lambda t: F.reverse(t["s"]).cast("string")}, "reverse"),
-        ({"out_s": lambda t: F.repeat(t["s"], 2).cast("string")}, "repeat"),
+        ({"out_s": lambda t: F.expr(f"repeat({t['s'].expression.sql()}, 2)")}, "repeat"),
         ({"out_d": lambda t: F.cos(t["v"]) + 0}, "cos"),
         ({"out_b": lambda t: F.startswith(t["s"], F.lit("a")).cast("boolean")}, "starts_with"),
         ({"out_s": lambda t: F.sha1(t["s"]).cast("string")}, "sha"),
@@ -2585,15 +2585,32 @@ def test_decision_a_duckdb_unverified_stored_values_refused_before_dml(session, 
     LazyExpression(
         parse_one(
             "UPDATE dec_a SET out_s = concat(substring(s, 1, 2), '!'), "
-            "out_a = array_append(a, 3) WHERE a[0] = 30 AND m[1] = 1",
+            "out_dt = date_add(dt, 1), out_a = array_append(a, 3) "
+            "WHERE a[0] = 30 AND m[1] = 1",
             read="spark",
         ),
         session,
     ).execute()
-    rows = stored(session, "dec_a", "id, x, out_n, out_d, out_s, out_a")
-    assert rows[0] == (1, 2 + ord("a") + 2, 2025, 10.5, "ab!", [30, 10, 3])
-    assert rows[1] == (2, 2 + ord("e") + 2, 2026, 16.0, "ef!", [30, 10, 3])
-    assert rows[2] == (9, 0, 0, 0.0, "", [0])
+    rows = stored(session, "dec_a", "id, x, out_n, out_d, out_s, out_dt, out_a")
+    assert rows[0] == (
+        1,
+        2 + ord("a") + 2,
+        2025,
+        10.5,
+        "ab!",
+        datetime.date(2024, 1, 8),
+        [30, 10, 3],
+    )
+    assert rows[1] == (
+        2,
+        2 + ord("e") + 2,
+        2026,
+        16.0,
+        "ef!",
+        datetime.date(2024, 1, 9),
+        [30, 10, 3],
+    )
+    assert rows[2] == (9, 0, 0, 0.0, "", datetime.date(2024, 1, 1), [0])
 
     # Independent unchanged assignment alongside a safe changed assignment when WHERE did not change.
     _create_decision_a_duck_table(session)
