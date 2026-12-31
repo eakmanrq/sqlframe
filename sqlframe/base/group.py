@@ -109,27 +109,48 @@ class _BaseGroupedData(t.Generic[DF]):
             for agg_col in cols:
                 # Extract the column being aggregated from the aggregation function
                 # For example, from SUM(earnings), we want to extract 'earnings'
-                if (
-                    isinstance(agg_col.column_expression, exp.AggFunc)
-                    and agg_col.column_expression.this
+                agg_expression = agg_col.column_expression
+                if isinstance(agg_expression, exp.Coalesce) and isinstance(
+                    agg_expression.this, exp.AggFunc
                 ):
-                    if agg_col.column_expression.this not in select_cols:
-                        select_cols.append(agg_col.column_expression.this)
+                    agg_expression = agg_expression.this
+                if isinstance(agg_expression, exp.AggFunc) and agg_expression.this:
+                    aggregated = agg_expression.this
+                    if isinstance(aggregated, exp.Distinct):
+                        # collect_set aggregates a DISTINCT argument; the base query needs the
+                        # plain column, not the DISTINCT wrapper.
+                        aggregated = aggregated.expressions[0]
+                    if aggregated not in select_cols:
+                        select_cols.append(aggregated)
 
             # Create the base query
             base_query = df.expression.select(*select_cols, append=False)
 
             # Build pivot expression
             pivot_expressions = []
+            coalesce_pivoted = False
             for agg_col in cols:
-                if isinstance(agg_col.column_expression, exp.AggFunc):
+                column_expression = agg_col.column_expression
+                if isinstance(column_expression, exp.Coalesce) and isinstance(
+                    column_expression.this, exp.AggFunc
+                ):
+                    # collect_list/collect_set come wrapped in a coalesce that turns a null
+                    # aggregate into an empty array. A pivot only accepts a bare aggregate, so
+                    # pivot on the aggregate and coalesce the pivoted columns instead.
+                    column_expression = column_expression.this
+                    coalesce_pivoted = True
+                if isinstance(column_expression, exp.AggFunc):
                     # Clone the aggregation function
                     # Snowflake doesn't support alias in the pivot, so we need to use the column_expression
-                    agg_func = (
-                        agg_col.column_expression.copy()
-                        if self.session._is_snowflake
-                        else agg_col.expression.copy()
-                    )
+                    if coalesce_pivoted:
+                        # Keep the alias wrapper the aggregate came in with, but pivot on the
+                        # bare aggregate inside the coalesce.
+                        agg_func = agg_col.expression.copy()
+                        agg_func.set("this", column_expression.copy())
+                    elif self.session._is_snowflake:
+                        agg_func = column_expression.copy()
+                    else:
+                        agg_func = agg_col.expression.copy()
                     pivot_expressions.append(agg_func)
 
             # Create the IN clause with pivot values
@@ -189,6 +210,22 @@ class _BaseGroupedData(t.Generic[DF]):
                     elif self.session._is_duckdb:
                         # DuckDB always respects the alias if if num_cols == 1
                         new_col = exp.column(f"{original_name}_{agg_col.expression.alias_or_name}")
+                        if coalesce_pivoted:
+                            # DuckDB ignores a FILTER inside a PIVOT, so the nulls are dropped
+                            # from the pivoted array here, and a group with no matching row
+                            # becomes an empty array the way Spark reports it.
+                            new_col = exp.Coalesce(
+                                this=exp.ArrayFilter(
+                                    this=new_col.copy(),
+                                    expression=exp.Lambda(
+                                        this=exp.Is(
+                                            this=exp.column("y"), expression=exp.Null()
+                                        ).not_(),
+                                        expressions=[exp.to_identifier("y")],
+                                    ),
+                                ),
+                                expressions=[exp.Array()],
+                            )
                         if len(cols) == 1:
                             new_col = exp.alias_(new_col, original_name)
                     else:

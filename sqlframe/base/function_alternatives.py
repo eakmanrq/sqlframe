@@ -51,25 +51,18 @@ def kurtosis_from_kurtosis_pop(col: ColumnOrName) -> Column:
     return Column.invoke_anonymous_function(col, "KURTOSIS_POP")
 
 
-def _array_without_nulls(col: Column) -> Column:
+def collect_list_from_array_agg(col: ColumnOrName) -> Column:
+    # Spark leaves nulls out of the collected array and returns an empty array when every value
+    # is null or there are no rows. Excluding the nulls inside the aggregate keeps the filter
+    # ahead of any OVER, and the coalesce turns a null aggregate into an empty array.
     return Column(
-        expression.ArrayFilter(
-            this=col.column_expression,
-            expression=expression.Lambda(
-                this=expression.Is(
-                    this=expression.column("x"), expression=expression.Null()
-                ).not_(),
-                expressions=[expression.to_identifier("x")],
+        expression.Coalesce(
+            this=expression.ArrayAgg(
+                this=Column.ensure_col(col).column_expression, nulls_excluded=True
             ),
+            expressions=[expression.Array()],
         )
     )
-
-
-def collect_list_from_array_agg(col: ColumnOrName) -> Column:
-    # Spark leaves nulls out of the collected array, but array_agg keeps them. Filtering the
-    # array rather than the aggregate also gives an empty array when every value is null and
-    # keeps the expression usable in a window.
-    return _array_without_nulls(Column.invoke_expression_over_column(col, expression.ArrayAgg))
 
 
 def collect_set_from_list_distinct(col: ColumnOrName) -> Column:
