@@ -570,3 +570,94 @@ def test_exported_range_with_negative_lower_bound_keeps_upper_bound():
 
     assert session._conn.execute(result.sql(dialect="duckdb")).fetchall() == [(0,), (1,)]
     assert result.collect() == [(0,), (1,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize(
+    "sql, idx, accessor",
+    [
+        (
+            "SELECT filter(array(NULL, map(0, 10, 1, 20)), x -> x IS NOT NULL) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT filter(array(NULL, map(0, 10, 1, 20)), x -> x IS NOT NULL) AS a",
+            0,
+            "df",
+        ),
+        (
+            "SELECT filter(array(NULL, map(0, 10, 1, 20)), x -> x IS NOT NULL)[0][0] AS v",
+            None,
+            "direct",
+        ),
+        (
+            "SELECT transform(array(NULL, map(0, 10, 1, 20)), x -> x) AS a",
+            1,
+            "col",
+        ),
+        (
+            "SELECT array_compact(array(NULL, map(0, 10, 1, 20))) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT flatten(array(array(NULL), array(map(0, 10, 1, 20)))) AS a",
+            1,
+            "col",
+        ),
+        (
+            "SELECT array_append(array(NULL), map(0, 10, 1, 20)) AS a",
+            1,
+            "col",
+        ),
+        (
+            "SELECT array_append(array(), map(0, 10, 1, 20)) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT array_prepend(array(NULL), map(0, 10, 1, 20)) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT array_prepend(array(), map(0, 10, 1, 20)) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT array(NULL, map(0, 10, 1, 20)) AS raw",
+            0,
+            "slice",
+        ),
+    ],
+    ids=[
+        "filter-col",
+        "filter-df",
+        "filter-direct",
+        "transform-identity",
+        "array_compact",
+        "flatten-nested-null",
+        "array_append-null",
+        "array_append-empty",
+        "array_prepend-null",
+        "array_prepend-empty",
+        "slice",
+    ],
+)
+def test_null_leading_map_array_lookup_variants(optimize, sql, idx, accessor):
+    session = DuckDBSession()
+    df = session.sql(sql)
+    if accessor == "direct":
+        result = df
+    elif accessor == "df":
+        result = df.select(df["a"][idx][0].alias("v"))
+    elif accessor == "slice":
+        result = df.select(F.slice(F.col("raw"), 2, 1)[idx][0].alias("v"))
+    else:
+        result = df.select(F.col("a")[idx][0].alias("v"))
+
+    exported = result.sql(dialect="duckdb", optimize=optimize)
+    assert session._conn.execute(exported).fetchall() == [(10,)]
+    assert result.collect() == [(10,)]

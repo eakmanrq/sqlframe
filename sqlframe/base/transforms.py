@@ -156,10 +156,8 @@ def _align_struct_fields(
 FUNCTIONS_TYPED_BY_FIRST_ARGUMENT = (
     exp.ArgMax,
     exp.ArgMin,
-    exp.ArrayAppend,
     exp.ArrayCompact,
     exp.ArrayFilter,
-    exp.ArrayPrepend,
     exp.ArraySort,
     exp.First,
     exp.FirstValue,
@@ -219,6 +217,14 @@ class ContainerTypeAnnotator(TypeAnnotator):
                     )
                 }
                 for function in FUNCTIONS_TYPED_BY_FIRST_ARGUMENT
+            },
+            **{
+                function: {
+                    "annotator": lambda annotator, expression: (
+                        annotator._annotate_array_with_element(expression)
+                    )
+                }
+                for function in (exp.ArrayAppend, exp.ArrayPrepend)
             },
             exp.Flatten: {
                 "annotator": lambda annotator, expression: annotator._set_type(
@@ -483,6 +489,23 @@ class ContainerTypeAnnotator(TypeAnnotator):
             self._delegate_spec(self._base_anonymous_spec, expression)
         return expression
 
+    def _annotate_array_with_element(self, expression: exp.Expression) -> None:
+        """Type array_append/array_prepend by merging the array's element type with the new item."""
+        array_type = expression.this.type if expression.this else None
+        array_elem = (
+            seq_get(array_type.expressions, 0)
+            if array_type and array_type.is_type(exp.DataType.Type.ARRAY)
+            else None
+        )
+        item_type = expression.expression.type if expression.expression else None
+        merged = self._merge_data_types(
+            [
+                array_elem if isinstance(array_elem, exp.DataType) else None,
+                item_type if isinstance(item_type, exp.DataType) else None,
+            ]
+        )
+        self._set_type(expression, _infer_container_type(exp.DataType.Type.ARRAY, merged))
+
     def _annotate_array(self, expression: exp.Array) -> exp.Array:
         self._delegate_spec(self._base_array_spec, expression)
 
@@ -502,6 +525,26 @@ class ContainerTypeAnnotator(TypeAnnotator):
             isinstance(el, exp.Struct) or (el.type and el.type.is_type(exp.DataType.Type.STRUCT))
             for el in elements
         ):
+            elem_type = (
+                seq_get(expression.type.expressions, 0)
+                if expression.type and expression.type.is_type(exp.DataType.Type.ARRAY)
+                else None
+            )
+            if elem_type is None or any(
+                _is_placeholder_type(dt) for dt in elem_type.find_all(exp.DataType)
+            ):
+                merged = self._merge_data_types(
+                    [el.type if isinstance(el.type, exp.DataType) else None for el in elements]
+                )
+                if not _is_placeholder_type(merged):
+                    self._set_type(
+                        expression,
+                        exp.DataType(
+                            this=exp.DataType.Type.ARRAY,
+                            expressions=[merged],
+                            nested=True,
+                        ),
+                    )
             return expression
 
         merged_struct = self._merge_struct_array_elements(elements)
