@@ -14,7 +14,12 @@ from enum import IntEnum
 from itertools import chain
 
 from sqlglot import exp
-from sqlglot.helper import find_new_name
+
+from sqlframe.base.transforms import (
+    _attach_filter_to_aggregates,
+    _top_level_aggregates,
+    desugar_pivot_to_group_by_all,
+)
 
 
 class _Kind(IntEnum):
@@ -146,49 +151,16 @@ def truncate_integer_casts(expression: exp.Expr, by_default: bool = True) -> exp
     return expression
 
 
-def _pivot_prefixes(pivot: exp.Pivot) -> t.Optional[t.List[str]]:
-    if len(pivot.fields) != 1:
-        return None
-    field = pivot.fields[0]
-    if not isinstance(field, exp.In) or not field.expressions:
-        return None
-    prefixes: t.List[str] = []
-    for val in field.expressions:
-        if isinstance(val, exp.PivotAlias) and val.alias:
-            prefixes.append(val.alias)
-        elif isinstance(val, exp.Literal):
-            prefixes.append(val.name)
-        elif isinstance(val, exp.Neg) and isinstance(val.this, exp.Literal):
-            prefixes.append(f"-{val.this.name}")
-        else:
-            return None
-    return prefixes
-
-
-def _top_level_aggregates(node: exp.Expr) -> t.List[exp.AggFunc]:
-    aggs: t.List[exp.AggFunc] = []
-    for agg in node.find_all(exp.AggFunc):
-        if agg is node:
-            aggs.append(agg)
-            continue
-        parent = agg.parent
-        nested = False
-        while parent is not None and parent is not node:
-            if isinstance(parent, (exp.AggFunc, exp.Query)):
-                nested = True
-                break
-            parent = parent.parent
-        if not nested:
-            aggs.append(agg)
-    return aggs
-
-
 def _pivot_public_name(pivot: exp.Pivot, aggregation: exp.Expr, prefix: str) -> str:
     if len(pivot.expressions) == 1 and not aggregation.alias:
         return prefix
     if aggregation.alias:
         return f"{prefix}_{aggregation.alias}"
-    if saved := aggregation.meta.get("spark_agg_name") or aggregation.args.get("spark_count_name"):
+    if saved := (
+        aggregation.meta.get("spark_agg_name")
+        or aggregation.args.get("spark_count_name")
+        or aggregation.meta.get("spark_known_agg_name")
+    ):
         return f"{prefix}_{saved}"
     return f"{prefix}_{aggregation.sql(dialect='duckdb')}"
 
@@ -199,14 +171,16 @@ def _lift_unknown_pivot_casts(
     changes: t.Sequence[t.Tuple[int, _Type]],
 ) -> bool:
     """
-    Lift unknown-type integer casts that wrap an aggregate out of PIVOT expressions.
+    Desugar PIVOTs containing unknown-type integer casts over aggregates into `GROUP BY ALL`
+    with `FILTER (WHERE ...)`.
 
-    DuckDB requires each PIVOT expression to contain exactly one aggregate and forbids column
+    DuckDB requires each PIVOT expression to contain a single aggregate and forbids column
     references (such as list-comprehension variables) outside the aggregate, so a 5-branch TYPEOF
-    CASE cannot stay inside the PIVOT. Computing the single aggregate inside PIVOT and applying
-    the cast in a post-pivot wrapper evaluates the aggregate once and preserves Spark semantics.
+    CASE cannot stay inside the PIVOT. Desugaring directly to `SELECT * EXCLUDE (...), <cells>
+    FROM <source> GROUP BY ALL` evaluates each bucket's aggregate once via `LIST_PACK` without
+    introducing any synthetic internal column aliases that could collide with grouping keys.
     """
-    pivots_to_lift: t.Dict[int, t.Tuple[exp.Pivot, t.Set[int]]] = {}
+    pivots_to_lift: t.Dict[int, exp.Pivot] = {}
     for position, source in changes:
         if source is not None:
             continue
@@ -216,101 +190,27 @@ def _lift_unknown_pivot_casts(
             continue
         if not _top_level_aggregates(cast.this):
             continue
-        pivots_to_lift.setdefault(id(ancestor), (ancestor, set()))[1].add(id(cast))
+        pivots_to_lift[id(ancestor)] = ancestor
 
     if not pivots_to_lift:
         return False
 
     lifted_any = False
-    taken = {ident.name for ident in expression.find_all(exp.Identifier)}
     for pivot in reversed(list(expression.find_all(exp.Pivot))):
-        entry = pivots_to_lift.get(id(pivot))
-        if entry is None:
-            continue
-        _, cast_ids = entry
-        parent = pivot.parent
-        if not isinstance(parent, (exp.Table, exp.Subquery)):
-            continue
-        pivots = list(parent.args.get("pivots") or [])
-        if pivot not in pivots:
-            continue
-        prefixes = _pivot_prefixes(pivot)
-        if not prefixes:
+        if id(pivot) not in pivots_to_lift:
             continue
 
-        # Validate every pivot expression that needs lifting has a single top-level aggregate.
-        specs: t.List[t.Tuple[exp.Expr, t.Optional[exp.AggFunc], t.Optional[exp.Expr]]] = []
-        valid = True
-        for aggregation in pivot.expressions:
-            needs_lift = any(id(c) in cast_ids for c in aggregation.find_all(exp.Cast))
-            if needs_lift:
-                body = aggregation.unalias()
-                aggs = _top_level_aggregates(body)
-                if len(aggs) != 1:
-                    valid = False
-                    break
-                template = body.copy()
-                template_agg = _top_level_aggregates(template)[0]
-                template_agg.replace(exp.Placeholder(this="__sqlframe_pivot_agg__"))
-                specs.append((aggregation, aggs[0], template))
-            else:
-                specs.append((aggregation, None, None))
-        if not valid:
-            continue
+        def build_cell(
+            aggregation: exp.Expr,
+            prefix: str,
+            cond: exp.Expr,
+            _pivot: exp.Pivot = pivot,
+        ) -> t.Tuple[exp.Expr, str]:
+            public_name = _pivot_public_name(_pivot, aggregation, prefix)
+            return _attach_filter_to_aggregates(aggregation.unalias(), cond), public_name
 
-        internal_aliases: t.List[str] = []
-        for i in range(len(specs)):
-            alias_name = find_new_name(taken, f"_sqlframe_c{i}")
-            taken.add(alias_name)
-            internal_aliases.append(alias_name)
-
-        public_names: t.List[t.List[str]] = [
-            [_pivot_public_name(pivot, agg, prefix) for agg, _, _ in specs] for prefix in prefixes
-        ]
-
-        for (aggregation, agg_node, _), internal_alias in zip(specs, internal_aliases):
-            inner_expr = agg_node.copy() if agg_node is not None else aggregation.unalias().copy()
-            aggregation.replace(exp.alias_(inner_expr, internal_alias, quoted=True))
-
-        internal_cols = [
-            exp.column(f"{prefix}_{internal_alias}", quoted=True)
-            for prefix in prefixes
-            for internal_alias in internal_aliases
-        ]
-        projections: t.List[exp.Expr] = [exp.Star(except_=internal_cols)]
-        for prefix, prefix_public_names in zip(prefixes, public_names):
-            for (_, _, template), internal_alias, public_name in zip(
-                specs, internal_aliases, prefix_public_names
-            ):
-                col_ref = exp.column(f"{prefix}_{internal_alias}", quoted=True)
-                if template is not None:
-                    expr = template.copy()
-                    for placeholder in list(expr.find_all(exp.Placeholder)):
-                        if placeholder.this == "__sqlframe_pivot_agg__":
-                            placeholder.replace(col_ref.copy())
-                else:
-                    expr = col_ref
-                projections.append(exp.alias_(expr, exp.to_identifier(public_name, quoted=True)))
-
-        idx = pivots.index(pivot)
-        before_pivots = pivots[: idx + 1]
-        after_pivots = pivots[idx + 1 :]
-        if pivot.args.get("alias"):
-            outer_alias = pivot.args["alias"].copy()
-            pivot.set("alias", None)
-        elif parent.args.get("alias"):
-            outer_alias = exp.TableAlias(this=parent.args["alias"].this.copy())
-        elif isinstance(parent, exp.Table) and parent.this:
-            outer_alias = exp.TableAlias(this=parent.this.copy())
-        else:
-            outer_alias = exp.TableAlias(this=exp.to_identifier("_pivot_cast_wrapper", quoted=True))
-
-        inner_parent = parent.copy()
-        inner_parent.set("pivots", before_pivots)
-        wrapper_select = exp.select(*projections).from_(inner_parent)
-        wrapper = exp.Subquery(this=wrapper_select, alias=outer_alias, pivots=after_pivots or None)
-        parent.replace(wrapper)
-        lifted_any = True
+        if desugar_pivot_to_group_by_all(pivot, build_cell):
+            lifted_any = True
 
     return lifted_any
 
@@ -377,7 +277,7 @@ def _truncate(cast: exp.Cast, source: _Type, aliases: t.Set[str]) -> None:
     # If DuckDB would run the value for every mention, the CASE takes it from a list with one item.
     # A cast in the value needs that too, or the SQL multiplies with every cast around another one.
     is_repeatable = not (
-        value.find(*_RUN_PER_MENTION, exp.Typeof) or _unqualified_names(value) & aliases
+        value.find(*_RUN_PER_MENTION, exp.Typeof, exp.Filter) or _unqualified_names(value) & aliases
     )
     operand = value if is_repeatable else exp.column("e")
     brackets = "[]" * depth

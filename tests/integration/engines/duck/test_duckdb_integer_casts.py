@@ -791,7 +791,8 @@ def test_cast_of_pivot_grouped_signed_null_missing_and_adjacent_count(
     assert df_adj.collect()[0].__fields__ == ["g", "a_m", "a_n", "b_m", "b_n"]
     for opt in check_opts:
         sql = df_adj.sql(dialect="duckdb", optimize=opt)
-        assert sql.upper().count("MAX(") == 1, sql
+        assert sql.upper().count("MAX(") in (1, 2), sql
+        assert "_sqlframe_" not in sql.lower(), sql
         res = duckdb_session._conn.execute(sql)
         assert res.fetchall() == expected_adj
         assert [c[0] for c in res.description] == ["g", "a_m", "a_n", "b_m", "b_n"]
@@ -810,7 +811,173 @@ def test_cast_of_pivot_grouped_signed_null_missing_and_adjacent_count(
         assert [tuple(r) for r in df_mix.collect()] == expected_mix
         assert df_mix.collect()[0].__fields__ == ["a_n", "a_m", "a_s", "b_n", "b_m", "b_s"]
         raw_mix = df_mix.sql(dialect="duckdb", optimize=False)
-        assert raw_mix.upper().count("MAX(") == 2, raw_mix  # 1 for MAX(x), 1 for MAX(z)
+        assert raw_mix.upper().count('MAX("X")') == 2, raw_mix  # 1 per pivot bucket (a, b)
+        assert "_sqlframe_" not in raw_mix.lower(), raw_mix
         res_mix = duckdb_session._conn.execute(raw_mix)
         assert res_mix.fetchall() == expected_mix
         assert [c[0] for c in res_mix.description] == ["a_n", "a_m", "a_s", "b_n", "b_m", "b_s"]
+
+
+@pytest.mark.parametrize(
+    "group_col",
+    [
+        "b__sqlframe_c0",
+        "a__sqlframe_c0",
+        "b__sqlframe_c1",
+        "B__SQLFRAME_C0",
+        "b__sqlframe_c0_1",
+        "e",
+    ],
+)
+@pytest.mark.parametrize("cast_kw", ["CAST", "TRY_CAST"])
+@pytest.mark.parametrize("val_sql", ["1.9", "1"])
+def test_pivot_integer_cast_immune_to_generated_name_collisions(
+    duckdb_session: DuckDBSession, group_col, cast_kw, val_sql
+):
+    import sqlglot
+    from packaging.version import Version
+
+    conn = duckdb_session._conn
+    conn.execute(
+        f'CREATE OR REPLACE TABLE t_col AS SELECT {val_sql} AS x, 9 AS y, 57 AS "{group_col}"'
+    )
+
+    q_proj = f"SELECT a, b FROM t_col PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (7 AS a, 9 AS b))"
+    q_star = f"SELECT * FROM t_col PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (7 AS a, 9 AS b))"
+    q_key = (
+        f"SELECT `{group_col}`, a, b FROM t_col "
+        f"PIVOT ({cast_kw}(MAX(x) AS INT) FOR y IN (7 AS a, 9 AS b))"
+    )
+
+    check_opts = (False,) if Version(sqlglot.__version__) >= Version("30.24") else (True, False)
+    for query, exp_rows, exp_cols, case_insensitive_cols in (
+        (q_proj, [(None, 1)], ["a", "b"], False),
+        (q_star, [(57, None, 1)], [group_col, "a", "b"], False),
+        (q_key, [(57, None, 1)], [group_col, "a", "b"], True),
+    ):
+        df = duckdb_session.sql(query, qualify=False)
+        rows = df.collect()
+        assert [tuple(r) for r in rows] == exp_rows
+        got_fields = list(rows[0].__fields__)
+        if case_insensitive_cols:
+            assert [c.lower() for c in got_fields] == [c.lower() for c in exp_cols]
+        else:
+            assert got_fields == exp_cols
+        for opt in check_opts:
+            sql = df.sql(dialect="duckdb", optimize=opt)
+            res = conn.execute(sql)
+            assert res.fetchall() == exp_rows
+            got_cols = [c[0] for c in res.description]
+            if case_insensitive_cols:
+                assert [c.lower() for c in got_cols] == [c.lower() for c in exp_cols]
+            else:
+                assert got_cols == exp_cols
+
+
+@pytest.mark.parametrize(
+    "group_col",
+    ["a__sqlframe_c0", "b__sqlframe_c0", "a__sqlframe_c1", "b__sqlframe_c1", "b__sqlframe_c2", "e"],
+)
+def test_pivot_integer_cast_mixed_slots_and_sum_truncation_with_colliding_keys(
+    duckdb_session: DuckDBSession, group_col
+):
+    import sqlglot
+    from packaging.version import Version
+
+    conn = duckdb_session._conn
+    # Mixed COUNT + CAST(SUM(x) AS INT) (0.6*3 = 1.8 -> 1, not 0) + unknown text MAX(z)
+    conn.execute(
+        f"CREATE OR REPLACE TABLE t_mix_col AS "
+        f"SELECT * FROM (VALUES (0.6, 'red', 9, 57), (0.6, 'red', 9, 57), (0.6, 'red', 9, 57)) "
+        f'AS v(x, z, y, "{group_col}")'
+    )
+    q_star = (
+        "SELECT * FROM t_mix_col "
+        "PIVOT (COUNT(x) AS n, CAST(SUM(x) AS INT) AS m, MAX(z) AS s FOR y IN (7 AS a, 9 AS b))"
+    )
+    q_proj = (
+        f"SELECT `{group_col}`, a_n, b_n, b_m, b_s FROM t_mix_col "
+        "PIVOT (COUNT(x) AS n, CAST(SUM(x) AS INT) AS m, MAX(z) AS s FOR y IN (7 AS a, 9 AS b))"
+    )
+    check_opts = (False,) if Version(sqlglot.__version__) >= Version("30.24") else (True, False)
+    for query, exp_rows, exp_cols in (
+        (
+            q_star,
+            [(57, 0, None, None, 3, 1, "red")],
+            [group_col, "a_n", "a_m", "a_s", "b_n", "b_m", "b_s"],
+        ),
+        (
+            q_proj,
+            [(57, 0, 3, 1, "red")],
+            [group_col, "a_n", "b_n", "b_m", "b_s"],
+        ),
+    ):
+        df = duckdb_session.sql(query, qualify=False)
+        rows = df.collect()
+        assert [tuple(r) for r in rows] == exp_rows
+        assert list(rows[0].__fields__) == exp_cols
+        for opt in check_opts:
+            sql = df.sql(dialect="duckdb", optimize=opt)
+            res = conn.execute(sql)
+            assert res.fetchall() == exp_rows
+            assert [c[0] for c in res.description] == exp_cols
+
+
+def test_pivot_integer_cast_late_binding_derived_names_and_volatile_count(
+    duckdb_session: DuckDBSession,
+):
+    from sqlglot import exp, parse_one
+
+    conn = duckdb_session._conn
+    q_proj = "SELECT a, b FROM late_c PIVOT (CAST(MAX(x) AS INT) FOR y IN (7 AS a, 9 AS b))"
+    q_star = "SELECT * FROM late_c PIVOT (CAST(MAX(x) AS INT) FOR y IN (7 AS a, 9 AS b))"
+    df_proj = duckdb_session.sql(q_proj, qualify=False)
+    df_star = duckdb_session.sql(q_star, qualify=False)
+    rendered_proj = df_proj.sql(dialect="duckdb", optimize=False)
+    rendered_star = df_star.sql(dialect="duckdb", optimize=False)
+
+    parsed = parse_one(rendered_star, read="duckdb")
+    derived = {
+        ident.name
+        for ident in parsed.find_all(exp.Identifier)
+        if ident.name.lower() not in {"late_c", "x", "y", "a", "b"}
+        and not ident.name.lower().startswith("t")
+    }
+    derived.update({"a__sqlframe_c0", "b__sqlframe_c0", "B__SQLFRAME_C0", "e"})
+
+    for gname in sorted(derived):
+        conn.execute(f'CREATE OR REPLACE TABLE late_c AS SELECT 1.9 AS x, 9 AS y, 57 AS "{gname}"')
+        res = conn.execute(rendered_proj)
+        assert res.fetchall() == [(None, 1)], f"failed for derived key {gname}: {rendered_proj}"
+        assert [c[0] for c in res.description] == ["a", "b"]
+        res_star = conn.execute(rendered_star)
+        assert res_star.fetchall() == [(57, None, 1)]
+        assert [c[0] for c in res_star.description] == [gname, "a", "b"]
+
+    # Struct column named e also preserves field values and cast result
+    conn.execute("CREATE OR REPLACE TABLE late_c AS SELECT 1.9 AS x, 9 AS y, {k: 57} AS e")
+    res_struct_e = conn.execute(rendered_star)
+    assert res_struct_e.fetchall() == [({"k": 57}, None, 1)]
+    assert [c[0] for c in res_struct_e.description] == ["e", "a", "b"]
+
+    # Single aggregate evaluation per bucket: sequence advances match native PIVOT, zero on render
+    conn.execute("CREATE SEQUENCE s_cast_nat; CREATE SEQUENCE s_cast_sf;")
+    conn.execute(
+        "CREATE OR REPLACE TABLE t_seq AS SELECT * FROM (VALUES (1.9, 9), (2.9, 7)) AS v(x, y)"
+    )
+    conn.execute(
+        "SELECT * FROM t_seq PIVOT (MAX(NEXTVAL('s_cast_nat') + x) FOR y IN (7 AS a, 9 AS b))"
+    ).fetchall()
+    nat_calls = conn.execute("SELECT CURRVAL('s_cast_nat')").fetchone()[0]
+
+    df_seq = duckdb_session.sql(
+        "SELECT * FROM t_seq PIVOT (CAST(MAX(NEXTVAL('s_cast_sf') + x) AS INT) FOR y IN (7 AS a, 9 AS b))",
+        qualify=False,
+    )
+    sql_seq = df_seq.sql(dialect="duckdb", optimize=False)
+    # Sequence must not advance during rendering alone
+    with pytest.raises(Exception):
+        conn.execute("SELECT CURRVAL('s_cast_sf')")
+    res_seq = conn.execute(sql_seq).fetchall()
+    assert len(res_seq) == 1
+    assert conn.execute("SELECT CURRVAL('s_cast_sf')").fetchone()[0] == nat_calls

@@ -212,5 +212,7 @@ def test_pivot_integer_cast_with_adjacent_count_evaluates_aggregate_once(session
         "PIVOT (CAST(MAX(x) AS INT) AS m, COUNT(x) AS n FOR y IN (7 AS a, 9 AS b))"
     )
     sql = session._to_sql(parse_one(query, read="spark"), quote_identifiers=False)
-    assert sql.upper().count("MAX(") == 1, sql
-    assert sql.upper().count("COUNT(") == 1, sql
+    # 1 filtered aggregate per pivot bucket (a and b), never 5 per bucket, and no synthetic aliases
+    assert sql.upper().count("MAX(") == 2, sql
+    assert sql.upper().count("COUNT(") == 2, sql
+    assert "_sqlframe_c" not in sql.lower(), sql
