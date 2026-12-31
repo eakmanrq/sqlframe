@@ -609,6 +609,100 @@ def _const_as_decimal(const: "_PivotConst") -> t.Optional[t.Tuple[Decimal, int, 
     return None
 
 
+def _format_java_float_parts(neg: bool, digits: str, dec_exp: int) -> str:
+    sign = "-" if neg else ""
+    if not digits or digits == "0":
+        return f"{sign}0.0"
+    stripped = digits.rstrip("0")
+    dec_exp += len(digits) - len(stripped)
+    digits = stripped
+    p = dec_exp + len(digits) - 1
+    if -3 <= p <= 6:
+        if p < 0:
+            return f"{sign}0.{'0' * (-p - 1)}{digits}"
+        if p + 1 >= len(digits):
+            return f"{sign}{digits}{'0' * (p + 1 - len(digits))}.0"
+        return f"{sign}{digits[: p + 1]}.{digits[p + 1 :]}"
+    mant = f"{digits[0]}.{digits[1:]}" if len(digits) > 1 else f"{digits[0]}.0"
+    return f"{sign}{mant}E{p}"
+
+
+def _format_spark_float32(fv: float) -> str:
+    """Format a finite IEEE-754 binary32 value matching Java/Spark Float.toString."""
+    bits = struct.unpack(">I", struct.pack(">f", fv))[0]
+    neg = bool(bits >> 31)
+    exp_bits = (bits >> 23) & 0xFF
+    frac = bits & 0x7FFFFF
+    if (bits & 0x7FFFFFFF) == 0:
+        return "-0.0" if neg else "0.0"
+    if exp_bits == 0:
+        m, e2 = frac, -149
+    else:
+        m, e2 = (1 << 23) | frac, exp_bits - 150
+    even = (m & 1) == 0
+    if frac == 0 and exp_bits > 1:
+        r_num, low_num, high_num, shift2 = 4 * m, 4 * m - 1, 4 * m + 2, e2 - 2
+    else:
+        r_num, low_num, high_num, shift2 = 2 * m, 2 * m - 1, 2 * m + 1, e2 - 1
+    if shift2 >= 0:
+        r, lo, hi, s = r_num << shift2, low_num << shift2, high_num << shift2, 1
+    else:
+        r, lo, hi, s = r_num, low_num, high_num, 1 << (-shift2)
+    k = math.floor(math.log10(abs(fv))) + 2
+    while True:
+        if k >= 0:
+            ten = 10**k
+            lo_k, r_k, hi_k, s_k = lo, r, hi, s * ten
+        else:
+            ten = 10 ** (-k)
+            lo_k, r_k, hi_k, s_k = lo * ten, r * ten, hi * ten, s
+        if even:
+            q_min = (lo_k + s_k - 1) // s_k
+            q_max = hi_k // s_k
+        else:
+            q_min = lo_k // s_k + 1
+            q_max = (hi_k - 1) // s_k
+        if q_min <= q_max:
+            # Java Float.toString requires at least one fractional digit (d.fEp), so when
+            # scientific notation has only a single-digit candidate (e.g. 1.4E-45), step one
+            # digit finer to match Java's two-digit mantissa without adding printed length.
+            if q_max < 10 and (k < -3 or k > 6):
+                k -= 1
+                continue
+            best_q = q_min
+            best_dist = abs(q_min * s_k - r_k)
+            for q in range(q_min + 1, q_max + 1):
+                dist = abs(q * s_k - r_k)
+                if dist < best_dist or (dist == best_dist and (q & 1) == 0):
+                    best_q = q
+                    best_dist = dist
+            return _format_java_float_parts(neg, str(best_q), k)
+        k -= 1
+
+
+def _format_spark_float64(fv: float) -> str:
+    """Format a finite IEEE-754 binary64 value matching Java/Spark Double.toString."""
+    neg = math.copysign(1.0, fv) < 0
+    if fv == 0.0:
+        return "-0.0" if neg else "0.0"
+    if abs(fv) == 5e-324:
+        return "-4.9E-324" if neg else "4.9E-324"
+    rep = repr(abs(fv))
+    if "e" in rep or "E" in rep:
+        mant, exp_s = rep.lower().split("e")
+        exp_i = int(exp_s)
+    else:
+        mant, exp_i = rep, 0
+    if "." in mant:
+        int_p, frac_p = mant.split(".")
+        digits = (int_p + frac_p).lstrip("0") or "0"
+        dec_exp = exp_i - len(frac_p)
+    else:
+        digits = mant.lstrip("0") or "0"
+        dec_exp = exp_i
+    return _format_java_float_parts(neg, digits, dec_exp)
+
+
 class _PivotConst:
     __slots__ = ("kind", "value", "dtype", "explicit_dtype")
 
@@ -635,8 +729,10 @@ class _PivotConst:
             return str(self.value)
         if self.kind == "decimal":
             return format(self.value, "f")
-        if self.kind in ("float32", "float64"):
-            return str(self.value)
+        if self.kind == "float32":
+            return _format_spark_float32(float(self.value))
+        if self.kind == "float64":
+            return _format_spark_float64(float(self.value))
         if self.kind == "date":
             return str(self.value)
         return str(self.value)
@@ -667,10 +763,16 @@ class _PivotConst:
                 if text.startswith("-")
                 else exp.Literal.number(text)
             )
-        elif self.kind in ("float32", "float64"):
+        elif self.kind == "float32":
             fv = float(self.value)
-            text = str(abs(fv))
-            base = exp.Neg(this=exp.Literal.number(text)) if fv < 0 else exp.Literal.number(text)
+            is_neg = math.copysign(1.0, fv) < 0
+            text = _format_spark_float32(abs(fv))
+            base = exp.Neg(this=exp.Literal.number(text)) if is_neg else exp.Literal.number(text)
+        elif self.kind == "float64":
+            fv = float(self.value)
+            is_neg = math.copysign(1.0, fv) < 0
+            text = _format_spark_float64(abs(fv))
+            base = exp.Neg(this=exp.Literal.number(text)) if is_neg else exp.Literal.number(text)
         elif self.kind == "date":
             return exp.cast(
                 exp.Literal.string(str(self.value)),
@@ -713,6 +815,8 @@ def _eval_numeric_literal(raw: str, *, negated: bool = False) -> t.Optional[_Piv
         return None
     if not dec.is_finite():
         return None
+    if dec == 0:
+        dec = dec.copy_abs()
     p, s = _spark_decimal_ps(dec)
     if p > _SPARK_MAX_DEC_PRECISION:
         return None
@@ -771,9 +875,12 @@ def eval_pivot_constant(
                 return None
             return _PivotConst("int", nv, dtype, explicit_dtype=inner.explicit_dtype)
         if inner.kind == "decimal":
+            nv_d = inner.value.copy_negate()
+            if nv_d == 0:
+                nv_d = nv_d.copy_abs()
             return _PivotConst(
                 "decimal",
-                inner.value.copy_negate(),
+                nv_d,
                 inner.dtype,
                 explicit_dtype=inner.explicit_dtype,
             )
@@ -1070,13 +1177,13 @@ def eval_pivot_constant(
                     dec = Decimal(inner.value)
                 elif inner.kind == "decimal":
                     dec = inner.value
-                elif inner.kind == "float64":
-                    dec = Decimal(str(inner.value))
-                elif inner.kind == "float32":
+                elif inner.kind in ("float32", "float64"):
                     fv = float(inner.value)
-                    if fv != math.trunc(fv):
-                        return None
-                    dec = Decimal(int(fv))
+                    if not math.isfinite(fv):
+                        return (
+                            _PivotConst("null", None, to, explicit_dtype=True) if is_try else None
+                        )
+                    dec = Decimal(0) if fv == 0.0 else Decimal(repr(fv))
                 elif inner.kind == "str":
                     s = inner.value.strip()
                     if not _PIVOT_DEC_STR_RE.match(s):
@@ -1227,7 +1334,7 @@ def _sanitize_strict_pivot_casts_for_duckdb(
     """
     strict_val = val.copy()
     changed = False
-    for c in list(strict_val.find_all(exp.Cast)):
+    for c in reversed(list(strict_val.find_all(exp.Cast, bfs=False))):
         if _is_safe_try_cast(c):
             continue
         if type(c) is exp.TryCast:
@@ -1336,6 +1443,7 @@ def fold_pivot_in_constants(
             else:
                 needs_alias = (
                     const.label.startswith("-")
+                    or const.kind in ("float32", "float64")
                     or (const.kind == "bool" and not isinstance(inner, exp.Boolean))
                     or (
                         const.kind == "null"
@@ -1836,15 +1944,82 @@ def _pivot_public_name(pivot: exp.Pivot, aggregation: exp.Expr, prefix: str) -> 
     return f"{prefix}_{_duckdb_known_agg_suffix(aggregation)}"
 
 
-_PIVOT_KEY_FAMILIES: t.Tuple[str, ...] = ("null", "int", "decimal", "double", "float", "other")
+_PIVOT_NON_DEC_FAMILIES: t.Tuple[str, ...] = ("null", "int", "double", "float", "other")
 _MAX_EXACT_INT_ABS = 1 << 128
+
+_ScaleRanges = t.Tuple[t.Tuple[int, int], ...]
+_DecTargetSpec = t.Tuple[str, t.List[t.Tuple[str, t.Optional[_ScaleRanges]]]]
+
+
+def _compress_int_ranges(values: t.Iterable[int]) -> _ScaleRanges:
+    ordered = sorted(set(values))
+    if not ordered:
+        return ()
+    ranges: t.List[t.Tuple[int, int]] = []
+    start = prev = ordered[0]
+    for v in ordered[1:]:
+        if v == prev + 1:
+            prev = v
+        else:
+            ranges.append((start, prev))
+            start = prev = v
+    ranges.append((start, prev))
+    return tuple(ranges)
+
+
+def _const_spark_bigdecimal(const: _PivotConst) -> t.Optional[Decimal]:
+    if const.kind == "int":
+        return Decimal(int(const.value))
+    if const.kind == "decimal":
+        return Decimal(0) if const.value == 0 else const.value
+    if const.kind in ("float32", "float64"):
+        fv = float(const.value)
+        if not math.isfinite(fv):
+            return None
+        return Decimal(0) if fv == 0.0 else Decimal(repr(fv))
+    if const.kind == "str":
+        dec = _parse_spark_numeric_string(const.value)
+        if dec is None or not dec.is_finite():
+            return None
+        return Decimal(0) if dec == 0 else dec
+    return None
+
+
+def _round_decimal_for_scale(dec: Decimal, scale: int) -> t.Optional[str]:
+    if dec != 0 and dec.adjusted() >= _SPARK_MAX_DEC_PRECISION:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 120
+        q = Decimal(1).scaleb(-scale)
+        try:
+            rounded = dec.quantize(q, rounding=ROUND_HALF_UP)
+        except InvalidOperation:
+            return None
+    if rounded == 0:
+        return "0"
+    int_digits = max(0, rounded.adjusted() + 1)
+    if int_digits + scale > _SPARK_MAX_DEC_PRECISION:
+        return None
+    return _canonical_decimal_str(rounded)
+
+
+def _decimal_feasible_scale_bounds(canon: str) -> t.Tuple[int, int]:
+    min_s = len(canon.split(".")[1]) if "." in canon else 0
+    if canon == "0":
+        int_digits = 0
+    else:
+        int_part = canon.lstrip("-").split(".")[0]
+        int_digits = 0 if int_part == "0" else len(int_part)
+    return min_s, _SPARK_MAX_DEC_PRECISION - int_digits
 
 
 class _PivotBucketRoute:
     __slots__ = ("default_rep", "conditional")
 
     def __init__(
-        self, default_rep: int, conditional: t.List[t.Tuple[int, t.Tuple[str, ...]]]
+        self,
+        default_rep: int,
+        conditional: t.List[t.Tuple[int, t.Tuple[str, ...], _ScaleRanges]],
     ) -> None:
         self.default_rep = default_rep
         self.conditional = conditional
@@ -1872,7 +2047,7 @@ class _PivotKeyNormPlan:
         routes: t.List[_PivotBucketRoute],
         needs_key_typeof: bool,
         int_targets: t.List[t.Tuple[str, str]],
-        dec_targets: t.List[t.Tuple[str, str]],
+        dec_targets: t.List[_DecTargetSpec],
         dbl_targets: t.List[t.Tuple[float, str]],
         flt_targets: t.List[t.Tuple[float, str]],
         other_targets: t.List[t.Tuple[str, str]],
@@ -1933,20 +2108,6 @@ def _coerce_const_for_family(const: _PivotConst, family: str) -> t.Any:
         if iv is None or abs(iv) >= _MAX_EXACT_INT_ABS:
             return None
         return str(iv)
-    if family == "decimal":
-        if const.kind == "int":
-            return str(int(const.value))
-        if const.kind == "decimal":
-            return _canonical_decimal_str(const.value)
-        if const.kind in ("float32", "float64"):
-            fv = float(const.value)
-            if not math.isfinite(fv):
-                return None
-            return _canonical_decimal_str(Decimal(str(fv)))
-        if const.kind == "str":
-            dec = _parse_spark_numeric_string(const.value)
-            return _canonical_decimal_str(dec) if dec is not None else None
-        return None
     if family == "double":
         fv_d: t.Optional[float] = None
         if const.kind in ("int", "decimal", "float32", "float64"):
@@ -1987,10 +2148,10 @@ def _coerce_const_for_family(const: _PivotConst, family: str) -> t.Any:
 def _build_pivot_key_norm_plan(consts: t.Sequence[_PivotConst]) -> _PivotKeyNormPlan:
     n = len(consts)
     coerced: t.Dict[str, t.List[t.Any]] = {
-        fam: [_coerce_const_for_family(c, fam) for c in consts] for fam in _PIVOT_KEY_FAMILIES
+        fam: [_coerce_const_for_family(c, fam) for c in consts] for fam in _PIVOT_NON_DEC_FAMILIES
     }
     reps: t.Dict[str, t.List[t.Optional[int]]] = {}
-    for fam in _PIVOT_KEY_FAMILIES:
+    for fam in _PIVOT_NON_DEC_FAMILIES:
         first_for_val: t.Dict[t.Any, int] = {}
         fam_reps: t.List[t.Optional[int]] = []
         for i, val in enumerate(coerced[fam]):
@@ -2000,14 +2161,42 @@ def _build_pivot_key_norm_plan(consts: t.Sequence[_PivotConst]) -> _PivotKeyNorm
                 fam_reps.append(first_for_val.setdefault(val, i))
         reps[fam] = fam_reps
 
-    active_indices = [i for i in range(n) if any(reps[fam][i] == i for fam in _PIVOT_KEY_FAMILIES)]
+    spark_decs = [_const_spark_bigdecimal(c) for c in consts]
+    dec_scales = range(_SPARK_MAX_DEC_PRECISION + 1)
+    coerced_dec: t.List[t.List[t.Optional[str]]] = []
+    reps_dec: t.List[t.List[t.Optional[int]]] = []
+    for scale in dec_scales:
+        vals_s = [_round_decimal_for_scale(d, scale) if d is not None else None for d in spark_decs]
+        coerced_dec.append(vals_s)
+        first_s: t.Dict[str, int] = {}
+        reps_s: t.List[t.Optional[int]] = []
+        for i, val in enumerate(vals_s):
+            if val is None:
+                reps_s.append(None)
+            else:
+                reps_s.append(first_s.setdefault(val, i))
+        reps_dec.append(reps_s)
+
+    active_indices = [
+        i
+        for i in range(n)
+        if any(reps[fam][i] == i for fam in _PIVOT_NON_DEC_FAMILIES)
+        or any(reps_dec[scale][i] == i for scale in dec_scales)
+    ]
     slot_aliases = {orig_i: f"_v{k}" for k, orig_i in enumerate(active_indices)}
 
     routes: t.List[_PivotBucketRoute] = []
     needs_key_typeof = False
     for i in range(n):
-        non_none = {fam: reps[fam][i] for fam in _PIVOT_KEY_FAMILIES if reps[fam][i] is not None}
-        unique_reps = set(non_none.values())
+        unique_reps: t.Set[int] = set()
+        for fam in _PIVOT_NON_DEC_FAMILIES:
+            r = reps[fam][i]
+            if r is not None:
+                unique_reps.add(r)
+        for scale in dec_scales:
+            r = reps_dec[scale][i]
+            if r is not None:
+                unique_reps.add(r)
         if len(unique_reps) <= 1:
             rep_idx = next(iter(unique_reps)) if unique_reps else i
             routes.append(_PivotBucketRoute(rep_idx, []))
@@ -2015,12 +2204,30 @@ def _build_pivot_key_norm_plan(consts: t.Sequence[_PivotConst]) -> _PivotKeyNorm
         needs_key_typeof = True
         other_rep = reps["other"][i]
         default_rep: int = other_rep if other_rep is not None else i
-        by_target: t.Dict[int, t.List[str]] = {}
-        for fam in ("int", "decimal", "double", "float"):
+        by_target_fams: t.Dict[int, t.List[str]] = {}
+        for fam in ("int", "double", "float"):
             target = reps[fam][i]
             if target is not None and target != default_rep:
-                by_target.setdefault(target, []).append(fam)
-        conditional = [(target, tuple(fams)) for target, fams in by_target.items()]
+                by_target_fams.setdefault(target, []).append(fam)
+        by_target_scales: t.Dict[int, t.List[int]] = {}
+        dec_non_none_scales = 0
+        for scale in dec_scales:
+            target = reps_dec[scale][i]
+            if target is not None:
+                dec_non_none_scales += 1
+                if target != default_rep:
+                    by_target_scales.setdefault(target, []).append(scale)
+        all_targets = list(dict.fromkeys([*by_target_fams.keys(), *by_target_scales.keys()]))
+        conditional: t.List[t.Tuple[int, t.Tuple[str, ...], _ScaleRanges]] = []
+        for target in all_targets:
+            fams_t = list(by_target_fams.get(target, ()))
+            scales_t = by_target_scales.get(target, [])
+            if scales_t and len(scales_t) == dec_non_none_scales:
+                fams_t.append("decimal")
+                scale_ranges: _ScaleRanges = ()
+            else:
+                scale_ranges = _compress_int_ranges(scales_t)
+            conditional.append((target, tuple(fams_t), scale_ranges))
         routes.append(_PivotBucketRoute(default_rep, conditional))
 
     def _collect_targets(fam: str) -> t.List[t.Tuple[t.Any, str]]:
@@ -2034,6 +2241,28 @@ def _build_pivot_key_norm_plan(consts: t.Sequence[_PivotConst]) -> _PivotKeyNorm
             out.append((val, slot_aliases[rep_i]))
         return out
 
+    # Build scale-aware decimal target map: canon -> [(slot, scale_ranges_or_None), ...]
+    dec_by_canon: t.Dict[str, t.Dict[str, t.Set[int]]] = {}
+    for scale in dec_scales:
+        seen_s: t.Set[str] = set()
+        for i, val in enumerate(coerced_dec[scale]):
+            rep_i = reps_dec[scale][i]
+            if val is None or rep_i is None or val in seen_s:
+                continue
+            seen_s.add(val)
+            dec_by_canon.setdefault(val, {}).setdefault(slot_aliases[rep_i], set()).add(scale)
+    dec_targets: t.List[_DecTargetSpec] = []
+    for canon, slot_scales in dec_by_canon.items():
+        min_s, max_s = _decimal_feasible_scale_bounds(canon)
+        feasible_count = max(0, max_s - min_s + 1)
+        slot_entries: t.List[t.Tuple[str, t.Optional[_ScaleRanges]]] = []
+        for slot, scales_set in slot_scales.items():
+            if len(slot_scales) == 1 and len(scales_set) >= feasible_count:
+                slot_entries.append((slot, None))
+            else:
+                slot_entries.append((slot, _compress_int_ranges(scales_set)))
+        dec_targets.append((canon, slot_entries))
+
     return _PivotKeyNormPlan(
         consts=consts,
         active_indices=active_indices,
@@ -2041,14 +2270,49 @@ def _build_pivot_key_norm_plan(consts: t.Sequence[_PivotConst]) -> _PivotKeyNorm
         routes=routes,
         needs_key_typeof=needs_key_typeof,
         int_targets=_collect_targets("int"),
-        dec_targets=_collect_targets("decimal"),
+        dec_targets=dec_targets,
         dbl_targets=_collect_targets("double"),
         flt_targets=_collect_targets("float"),
         other_targets=_collect_targets("other"),
     )
 
 
-def _typeof_family_pred(kt_expr: exp.Expr, families: t.Sequence[str]) -> exp.Expr:
+def _decimal_scale_expr(typeof_expr: exp.Expr) -> exp.Expr:
+    after_comma = exp.Anonymous(
+        this="SPLIT_PART",
+        expressions=[typeof_expr.copy(), exp.Literal.string(","), exp.Literal.number(2)],
+    )
+    scale_text = exp.Anonymous(
+        this="SPLIT_PART",
+        expressions=[after_comma, exp.Literal.string(")"), exp.Literal.number(1)],
+    )
+    return exp.TryCast(this=scale_text, to=exp.DataType.build("INTEGER"), safe=True)
+
+
+def _scale_ranges_pred(scale_expr: exp.Expr, ranges: _ScaleRanges) -> exp.Expr:
+    preds: t.List[exp.Expr] = []
+    for lo, hi in ranges:
+        if lo == hi:
+            preds.append(scale_expr.copy().eq(exp.Literal.number(lo)))
+        else:
+            preds.append(
+                exp.Between(
+                    this=scale_expr.copy(),
+                    low=exp.Literal.number(lo),
+                    high=exp.Literal.number(hi),
+                )
+            )
+    cond = preds[0]
+    for p in preds[1:]:
+        cond = exp.or_(cond, p)
+    return cond
+
+
+def _typeof_family_pred(
+    kt_expr: exp.Expr,
+    families: t.Sequence[str],
+    dec_scale_ranges: _ScaleRanges = (),
+) -> exp.Expr:
     preds: t.List[exp.Expr] = []
     if "int" in families:
         preds.append(
@@ -2059,6 +2323,13 @@ def _typeof_family_pred(kt_expr: exp.Expr, families: t.Sequence[str]) -> exp.Exp
         )
     if "decimal" in families:
         preds.append(exp.Like(this=kt_expr.copy(), expression=exp.Literal.string("DECIMAL(%")))
+    elif dec_scale_ranges:
+        preds.append(
+            exp.and_(
+                exp.Like(this=kt_expr.copy(), expression=exp.Literal.string("DECIMAL(%")),
+                _scale_ranges_pred(_decimal_scale_expr(kt_expr), dec_scale_ranges),
+            )
+        )
     if "double" in families:
         preds.append(kt_expr.copy().eq(exp.Literal.string("DOUBLE")))
     if "float" in families:
@@ -2083,8 +2354,9 @@ def _build_pivot_key_norm_expr(key_col: exp.Expr, plan: _PivotKeyNormPlan) -> ex
     slot tokens (`_v0`, `_v1`, ...; `NULL` for NULL; `''` for non-matching) using Spark's bucket-to-
     key coercion semantics:
     - Exact integers compare by truncated integer value (matching Spark `Cast(v, INT/BIGINT)`).
-    - DECIMAL keys compare by exact canonical decimal value (supporting string, int, and decimal
-      buckets such as `'0.50'` alongside `0.20`).
+    - DECIMAL(p, s) keys compare at the physical decimal scale `s` using Spark ROUND_HALF_UP
+      coercion across INT, DECIMAL, FLOAT, DOUBLE, and numeric string buckets while retaining full
+      38-digit precision.
     - DOUBLE keys compare at IEEE-754 binary64 precision (`TRY_CAST(key AS DOUBLE)`).
     - FLOAT keys compare at IEEE-754 binary32 precision (rounding targets via single-rounded
       binary32 and widening `FLOAT` keys losslessly via `TRY_CAST(key AS DOUBLE)`).
@@ -2119,21 +2391,57 @@ def _build_pivot_key_norm_expr(key_col: exp.Expr, plan: _PivotKeyNormPlan) -> ex
         .when(
             exp.Anonymous(this="CONTAINS", expressions=[cast_str.copy(), exp.Literal.string(".")]),
             exp.case()
-            .when(trimmed.copy().eq(exp.Literal.string("-0")), exp.Literal.string("0"))
+            .when(
+                exp.In(
+                    this=trimmed.copy(),
+                    expressions=[
+                        exp.Literal.string(""),
+                        exp.Literal.string("-"),
+                        exp.Literal.string("-0"),
+                    ],
+                ),
+                exp.Literal.string("0"),
+            )
+            .when(
+                exp.Anonymous(
+                    this="STARTS_WITH", expressions=[trimmed.copy(), exp.Literal.string(".")]
+                ),
+                exp.DPipe(this=exp.Literal.string("0"), expression=trimmed.copy()),
+            )
+            .when(
+                exp.Anonymous(
+                    this="STARTS_WITH", expressions=[trimmed.copy(), exp.Literal.string("-.")]
+                ),
+                exp.DPipe(
+                    this=exp.Literal.string("-0"),
+                    expression=exp.Substring(this=trimmed.copy(), start=exp.Literal.number(2)),
+                ),
+            )
             .else_(trimmed),
         )
         .else_(cast_str.copy())
     )
+    dec_scale_expr = _decimal_scale_expr(typeof_k)
+    dec_ifs: t.List[exp.If] = []
+    for canon, slot_entries in plan.dec_targets:
+        if len(slot_entries) == 1 and slot_entries[0][1] is None:
+            then_expr: exp.Expr = exp.Literal.string(slot_entries[0][0])
+        else:
+            sc_case = exp.case()
+            for slot, ranges in slot_entries:
+                if ranges is None:
+                    sc_case = sc_case.else_(exp.Literal.string(slot))
+                else:
+                    sc_case = sc_case.when(
+                        _scale_ranges_pred(dec_scale_expr, ranges), exp.Literal.string(slot)
+                    )
+            if not sc_case.args.get("default"):
+                sc_case = sc_case.else_(no_match.copy())
+            then_expr = sc_case
+        dec_ifs.append(exp.If(this=exp.Literal.string(canon), true=then_expr))
     dec_branch: exp.Expr = (
-        exp.Case(
-            this=norm_exact,
-            ifs=[
-                exp.If(this=exp.Literal.string(canon), true=exp.Literal.string(slot))
-                for canon, slot in plan.dec_targets
-            ],
-            default=no_match.copy(),
-        )
-        if plan.dec_targets
+        exp.Case(this=norm_exact, ifs=dec_ifs, default=no_match.copy())
+        if dec_ifs
         else no_match.copy()
     )
 
@@ -2378,6 +2686,16 @@ def wrap_pivot_preserving_native(
             kt_agg.meta["spark_internal_agg"] = True
             inner_aggs_full.append(kt_agg)
 
+        shared_kt_expr: t.Optional[exp.Expr] = None
+        if norm_plan.needs_key_typeof:
+            assert kt_alias is not None
+            kt_cols = [exp.column(f"{v}_{kt_alias}", quoted=True) for v in bucket_aliases]
+            shared_kt_expr = (
+                kt_cols[0]
+                if len(kt_cols) == 1
+                else exp.Coalesce(this=kt_cols[0], expressions=kt_cols[1:])
+            )
+
         post_specs: t.List[t.Tuple[exp.Expr, str]] = []
         for orig_i, route in enumerate(norm_plan.routes):
             pub_names_i = all_pub_names[orig_i]
@@ -2386,16 +2704,13 @@ def wrap_pivot_preserving_native(
                 for m in range(per_bucket):
                     post_specs.append((rep_exprs[m].copy(), pub_names_i[m]))
             else:
-                assert kt_alias is not None
+                assert shared_kt_expr is not None
                 def_exprs = slot_exprs[route.default_rep]
                 for m in range(per_bucket):
                     case_expr = exp.case()
-                    for rep_idx, fam_set in route.conditional:
-                        kt_col = exp.column(
-                            f"{norm_plan.slot_aliases[rep_idx]}_{kt_alias}", quoted=True
-                        )
+                    for rep_idx, fam_set, dec_scale_ranges in route.conditional:
                         case_expr = case_expr.when(
-                            _typeof_family_pred(kt_col, fam_set),
+                            _typeof_family_pred(shared_kt_expr, fam_set, dec_scale_ranges),
                             slot_exprs[rep_idx][m].copy(),
                         )
                     case_expr = case_expr.else_(def_exprs[m].copy())
@@ -2715,7 +3030,11 @@ def _is_duckdb_pivot_first_type(col_name: str) -> exp.Expr:
 
 def _find_or_add_presence_agg(inner_agg_exprs: t.List[exp.Expr]) -> int:
     for idx, agg in enumerate(inner_agg_exprs):
-        if isinstance(agg, exp.Count) and isinstance(agg.this, exp.Star) and not agg.expressions:
+        if (
+            isinstance(agg, exp.Count)
+            and isinstance(agg.this, (exp.Star, exp.Literal))
+            and not agg.expressions
+        ):
             return idx
     pres = exp.Count(this=exp.Star())
     pres.meta["spark_internal_agg"] = True
@@ -3001,13 +3320,7 @@ def use_spark_nulls_in_pivots(
                 pivot.set("has_other_values", True)
             continue
 
-        needs_presence_wrap = any(
-            _is_count_aggregate(agg) and is_null and _is_distinct_count_or_filtered_count(agg)
-            for agg, is_null in agg_info
-        ) or (
-            has_first_filter
-            and any(_is_count_aggregate(agg) and is_null for agg, is_null in agg_info)
-        )
+        needs_presence_wrap = any(_is_count_aggregate(agg) and is_null for agg, is_null in agg_info)
         if needs_presence_wrap and _pivot_value_entries(pivot) is not None:
             inner_agg_exprs: t.List[exp.Expr] = []
             # Each entry: (orig_agg, aggregate_or_None_if_not_gated)
