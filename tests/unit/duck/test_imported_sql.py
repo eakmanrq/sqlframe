@@ -6320,10 +6320,13 @@ def test_pivot_nested_strict_cast_vs_inner_try_cast_underscores(
         ]
 
 
-def _cte_pair(value, independent, aliases, select):
-    definitions = f"a AS (SELECT {value} AS x)"
+def _cte_pair(value, independent, aliases, select, nested):
+    body = f"SELECT {value} AS x"
+    if nested:
+        body = f"SELECT x FROM ({body}) z"
+    definitions = f"a AS ({body})"
     if independent:
-        definitions += f", b AS (SELECT {value} AS x)"
+        definitions += f", b AS ({body})"
     right = "b" if independent else "a"
     # Two references to a single definition need distinct qualifiers.
     if aliases or not independent:
@@ -6338,15 +6341,17 @@ def _cte_pair(value, independent, aliases, select):
 @pytest.mark.parametrize("qualify", [False, True])
 @pytest.mark.parametrize("independent, aliases", [(True, False), (True, True), (False, True)])
 @pytest.mark.parametrize("value", ["RAND()", "UUID()", "1"])
+@pytest.mark.parametrize("nested", [False, True])
 def test_imported_volatile_cte_identity(
-    duckdb_output_session, qualify, independent, aliases, value
+    duckdb_output_session, qualify, independent, aliases, value, nested
 ):
     session = duckdb_output_session
-    sql = _cte_pair(value, independent, aliases, "{}.x = {}.x AS eq")
+    sql = _cte_pair(value, independent, aliases, "{}.x = {}.x AS eq", nested)
     # DuckDB versions differ in whether a multiply referenced CTE is inlined.
     expected = session._conn.execute(sql.replace("RAND()", "RANDOM()")).fetchall()
     df = session.sql(sql, dialect="spark", qualify=qualify)
     assert list(map(tuple, df.collect())) == expected
+    assert session._conn.execute(df.sql()).fetchall() == expected
     for optimize in (False, True):
         rendered = df.sql(dialect="duckdb", optimize=optimize)
         assert session._conn.execute(rendered).fetchall() == expected
@@ -6357,10 +6362,15 @@ def test_imported_volatile_cte_identity(
 
 @pytest.mark.parametrize("qualify", [False, True])
 @pytest.mark.parametrize("independent, aliases", [(True, False), (True, True), (False, True)])
-def test_imported_volatile_cte_calls(duckdb_output_session, qualify, independent, aliases):
+@pytest.mark.parametrize(
+    "value, nested", [("nextval('sq')", False), ("nextval('sq')", True), ("bump()", True)]
+)
+def test_imported_volatile_cte_calls(
+    duckdb_output_session, qualify, independent, aliases, value, nested
+):
     session = duckdb_output_session
     conn = session._conn
-    sql = _cte_pair("nextval('sq')", independent, aliases, "{}.x AS i, {}.x AS j")
+    sql = _cte_pair(value, independent, aliases, "{}.x AS i, {}.x AS j", nested)
 
     def reset():
         conn.execute("CREATE OR REPLACE SEQUENCE sq START 1")
@@ -6371,6 +6381,8 @@ def test_imported_volatile_cte_calls(duckdb_output_session, qualify, independent
         ).fetchone()[0]
 
     reset()
+    if value == "bump()":
+        conn.execute("CREATE MACRO bump() AS nextval('sq')")
     expected = conn.execute(sql).fetchall()
     count = calls()
     assert count == 2 if independent else count in (1, 2)
@@ -6384,3 +6396,17 @@ def test_imported_volatile_cte_calls(duckdb_output_session, qualify, independent
         reset()
         assert conn.execute(statement).fetchall() == expected
         assert calls() == count
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+def test_imported_volatile_cte_single_use(duckdb_output_session, qualify):
+    session = duckdb_output_session
+    conn = session._conn
+    conn.execute("CREATE SEQUENCE sq START 1")
+    sql = "WITH a AS (SELECT x FROM (SELECT nextval('sq') AS x) z) SELECT x FROM a"
+    df = session.sql(sql, dialect="duckdb", qualify=qualify)
+    queries = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
+    assert list(map(tuple, df.collect())) == [(1,)]
+    for expected, query in enumerate(queries, 2):
+        assert conn.execute(query).fetchall() == [(expected,)]
+    assert conn.execute("SELECT currval('sq')").fetchone() == (4,)
