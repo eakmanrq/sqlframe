@@ -21,9 +21,11 @@ from tests.statement_checks import (
     check_floor_ceil,
     check_indexed_long,
     check_integer_intermediates,
+    check_long_calculation,
     check_mixed_rounding,
     check_refused,
     check_repeated_assignment,
+    check_rounded_arithmetic,
     check_rounded_array_consumer,
     check_rounding_precision,
     check_sibling_functions,
@@ -3595,3 +3597,51 @@ def test_membership_scope(session, sent):
         "binding",
     )
     assert stored(session, "candidates", "id") == [(1,), (2,), (3,)]
+
+
+@pytest.mark.parametrize("operation", ["positive", "negative", "minimum"])
+def test_rounded_arithmetic(session, sent, operation):
+    check_rounded_arithmetic(session, sent, F, operation)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "array_compact(array(1, cast(null as int)))",
+        "array_distinct(array(1, 1))",
+        "sort_array(array(1))",
+        "array_union(array(1), array(1))",
+    ],
+)
+def test_untranslated_array_assignment(session, sent, expression):
+    session._execute("""
+        CREATE TABLE choices(id INT, a INT[], j JSONB, ba BIGINT[]);
+        INSERT INTO choices VALUES (1,ARRAY[30],'[1]',NULL),(2,ARRAY[7],'[1]',NULL)
+    """)
+    t = session.table("choices")
+    check_stopped(
+        session,
+        sent,
+        "choices",
+        lambda: t.update(
+            {"a": F.array(F.lit(2)), "ba": F.expr(expression)},
+            where=_array_json_condition(t),
+        ),
+        "for affected stored values",
+    )
+
+
+def test_long_calculation(session, sent):
+    check_long_calculation(session, sent, F)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        lambda t, a: F.array_remove(a, 0)[0],
+        lambda t, a: F.expr("array_remove(array(floor(v)),0)[0]"),
+    ],
+    ids=["api", "sql"],
+)
+def test_removed_array_element(session, sent, item):
+    check_rounded_array_consumer(session, sent, F, item)
