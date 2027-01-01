@@ -3348,13 +3348,12 @@ def _pivot_sum_literals(pivot: exp.Pivot) -> None:
         if not value.find(exp.Sum):
             continue
         expression = value.transform(literal)
-        # A bare DECIMAL sum widens by ten digits. Preserve the native
-        # domain if binding or the full precision is not known here.
+        # A bare DECIMAL sum widens by ten digits. A capped sum already
+        # has the native precision of 38. Wrapping it in a result cast
+        # would hide it from the ordered accumulator below.
         arg = expression.this if isinstance(expression, exp.Filter) else expression
-        if isinstance(arg, exp.Sum) and (spec := shape(arg.this)) and spec[2]:
-            expression = exp.Cast(
-                this=expression, to=_decimal_dtype(min(38, spec[0] + 10), spec[1])
-            )
+        if isinstance(arg, exp.Sum) and (spec := shape(arg.this)) and spec[2] and spec[0] <= 28:
+            expression = exp.Cast(this=expression, to=_decimal_dtype(spec[0] + 10, spec[1]))
         value.replace(expression)
 
 
@@ -3367,13 +3366,19 @@ def _pivot_integral_operand(node: exp.Expr, pivot: exp.Pivot) -> t.Optional[bool
             None if kind in (None, exp.DataType.Type.DECIMAL) else kind in _PIVOT_SIGNED_INT_ORDER
         )
     if isinstance(node, exp.Cast):
-        return node.to.this in _PIVOT_SIGNED_INT_ORDER
+        # Resolve DECIMAL precision and scale from the cast result, just
+        # as for a bound column. Its input may have a different domain.
+        return (
+            None
+            if node.to.this == exp.DataType.Type.DECIMAL
+            else node.to.this in _PIVOT_SIGNED_INT_ORDER
+        )
     if node.is_int:
         number = eval_pivot_constant(node)
         return number is not None and number.kind == "int"
     if isinstance(node, (exp.Abs, exp.Neg, exp.Nullif)):
         return _pivot_integral_operand(node.this, pivot)
-    if isinstance(node, (exp.Add, exp.Sub, exp.Mul)):
+    if isinstance(node, (exp.Add, exp.Sub, exp.Mul, exp.IntDiv)):
         children = [node.this, node.expression]
     elif isinstance(node, (exp.Coalesce, exp.Greatest, exp.Least)):
         children = [node.this, *node.expressions]
@@ -3555,26 +3560,19 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     if not isinstance(key, exp.Column):
         return
 
-    # A single signed SUM has the same BIGINT result contract as a
-    # composed aggregate. Use the same checked pre-group operation.
-    sum_domain = (
-        _pivot_sum_domain(pivot.expressions[0], pivot) if len(pivot.expressions) == 1 else False
-    )
-    # Stage a synthetic cast for planning only. Every early return must
-    # leave the original aggregate and its public type intact.
+    # Resolve demand per aggregate. COUNT and other siblings must not
+    # disable the checked accumulator or change SUM's public result type.
     expressions = pivot.expressions
-    if sum_domain is not False:
-        expressions = [exp.cast(expressions[0].copy(), "BIGINT")]
-    # Identify the cast by what it encloses. An input cast under MAX
-    # is part of the sibling, not a cast of an aggregate result.
+    sums = [item for item in expressions if _pivot_sum_domain(item.unalias(), pivot) is not False]
+    # An input cast under MAX or SUM is not a cast of the aggregate.
     values = [
         item
         for item in expressions
         if any(c.this.find(exp.AggFunc) for c in item.find_all(exp.Cast))
     ]
-    if len(values) != 1:
+    if len(values) > 1 or not (values or sums):
         return
-    value = values[0]
+    value = (values or sums)[0]
     unresolved = []
     for i, item in enumerate(expressions):
         if item is value:
@@ -3600,6 +3598,10 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
         elif kind not in _SPARK_PIVOT_FIRST_TYPES:
             return
     body = value.unalias()
+    if not values:
+        # Use a temporary target for planning only. The checked aggregates
+        # already return their own bound types, including late decimals.
+        body = exp.cast(body.copy(), "BIGINT")
     cast = body.find(exp.Cast)
     aggregates = _top_level_aggregates(body)
     # Compute the whole operand, not just an individual aggregate per
@@ -3612,7 +3614,7 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
             not _is_safe_try_cast(cast)
             or len(aggregates) > 1
             or any(_pivot_sum_domain(agg, pivot) is not False for agg in aggregates)
-            or any(_pivot_sum_domain(item.unalias(), pivot) is not False for item in expressions)
+            or sums
         )
         and cast.to.this in _PIVOT_SIGNED_INT_ORDER
         and isinstance(body, (exp.Cast, exp.Add, exp.Sub, exp.Mul, exp.Coalesce, exp.Paren))
@@ -3647,7 +3649,11 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
         for _, label, _ in entries[1]
         for item in pivot.expressions
     }
-    requested = {_pivot_public_name(pivot, value, label).lower() for _, label, _ in entries[1]}
+    requested = {
+        _pivot_public_name(pivot, item, label).lower()
+        for _, label, _ in entries[1]
+        for item in values or sums
+    }
     if owner is not None and not owner.args.get("joins"):
         # A projection that reads no strict bucket need not compute it.
         roots = [
@@ -3665,8 +3671,6 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
         ):
             return
 
-    if sum_domain is not False:
-        pivot.set("expressions", expressions)
     source = parent.copy()
     source.set("pivots", None)
     group_alias = exp.TableAlias(this=exp.to_identifier(parent.alias_or_name or "_pivot_grouped"))
@@ -3705,13 +3709,13 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
             if any(c.kind == "null" for c in consts):
                 selected = exp.or_(selected, key_col.is_(exp.null()))
 
-            # MIN and MAX preserve their argument type. Bind these
-            # sibling expressions against the input to guard SUM before
-            # accumulation, without nesting one aggregate in another.
+            # Infer a type-preserving sibling from its input, even under
+            # FILTER. Checking the output after SUM is too late to avoid
+            # overflow when Spark only evaluates the selected keys.
             def witness(node: exp.Expr) -> exp.Expr:
                 if isinstance(node, exp.Filter):
                     node = node.this
-                if isinstance(node, (exp.Min, exp.Max)):
+                if isinstance(node, (exp.Min, exp.Max, exp.First, exp.Last)):
                     return node.this.copy()
                 return node
 
@@ -3746,7 +3750,7 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     projected = []
     for index, item in enumerate(list(pivot.expressions)):
         result = field(index)
-        if item is value and sum_domain is not None:
+        if item is value and values:
             strict = (
                 _pivot_integer_result(cast, result)
                 if pivot.meta.get("spark_inline_integer_casts")
