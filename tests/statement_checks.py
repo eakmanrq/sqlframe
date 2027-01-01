@@ -567,7 +567,11 @@ def check_wide_double(session, sent, F):
             (4,ARRAY[30],{one},'9223372036854775808',NULL),
             (5,ARRAY[7],{one},'2.4178516392292583e24',42),
             (6,ARRAY[30],{one},'Infinity',42), (7,ARRAY[30],{one},'-Infinity',42),
-            (8,ARRAY[30],{one},'NaN',42), (9,ARRAY[30],{one},NULL,42);
+            (8,ARRAY[30],{one},'NaN',42), (9,ARRAY[30],{one},NULL,42),
+            (10,ARRAY[30],{one},'1.9342813113834084e25',NULL),
+            (11,ARRAY[30],{one},'-2.7408638493715244e25',NULL),
+            (12,ARRAY[30],{one},'1.934281311383409e25',NULL),
+            (13,ARRAY[30],{one},'1.934281311383408e25',NULL);
         CREATE TABLE wide_dst AS SELECT id,n FROM wide_amount WHERE id IN (1,5)
     """)
     t = session.table("wide_amount")
@@ -586,6 +590,10 @@ def check_wide_double(session, sent, F):
         (7, None),
         (8, None),
         (9, None),
+        (10, 19342813113834083000000000),
+        (11, -27408638493715243000000000),
+        (12, 19342813113834090000000000),
+        (13, 19342813113834080000000000),
     ]
     sent.clear()
     t.update({"n": F.round(t.v)}, where=gate()).execute()
@@ -605,3 +613,73 @@ def check_wide_double(session, sent, F):
             ],
         ).execute()
         assert stored(session, "wide_dst", "id,n") == expected
+
+
+def check_array_branches(session, sent, F):
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE readings(id INT, a INT[], {key}, v DOUBLE PRECISION, b BIGINT,
+            ba BIGINT[], x BOOLEAN, n DECIMAL(24,2));
+        INSERT INTO readings VALUES
+            (1,ARRAY[30],{one},9007199254740992,9007199254740993,ARRAY[9007199254740993],NULL,NULL),
+            (2,ARRAY[30],{one},-9007199254740992,-9007199254740993,ARRAY[-9007199254740993],NULL,NULL),
+            (3,ARRAY[7],{one},1,1,ARRAY[1],NULL,NULL),
+            (4,ARRAY[30],{one},1,1,ARRAY[1],NULL,NULL),
+            (5,ARRAY[30],{one},'576460752303423616',0,ARRAY[0],NULL,NULL),
+            (6,ARRAY[30],{one},'9223372036854774784',0,ARRAY[0],NULL,NULL)
+    """)
+    t = session.table("readings")
+    gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+    selected = F.when(t.id > 0, F.array(F.floor(t.v))).otherwise(t.ba)
+    other = F.coalesce(F.array(F.ceil(t.v)), t.ba)
+    sent.clear()
+    t.delete(gate.copy() & (t.id < 4) & (selected.copy()[0] == t.b)).execute()
+    assert stored(session, "readings", "id") == [(i,) for i in range(1, 7)]
+    expected = [(1, False), (2, False), (3, None), (4, True), (5, False), (6, False)]
+    for check in (
+        selected.copy() == t.ba,
+        t.ba == other.copy(),
+        t.b == selected.copy()[0],
+        other.copy()[0].isin(t.b),
+    ):
+        t.update({"x": check}, where=gate.copy()).execute()
+        assert stored(session, "readings") == expected
+        session._execute("UPDATE readings SET x=NULL")
+    t.update({"n": F.round(selected.copy()[0] * 1)}, where=gate.copy()).execute()
+    assert stored(session, "readings", "id,n") == [
+        (1, 2**53),
+        (2, -(2**53)),
+        (3, None),
+        (4, 1),
+        (5, 576460752303423616),
+        (6, 9223372036854774784),
+    ]
+    t.delete(gate & (selected[0] == t.b)).execute()
+    assert stored(session, "readings", "id") == [(1,), (2,), (3,), (5,), (6,)]
+    assert sum(s.startswith("DELETE") for s in sent) == 2
+
+
+def check_repeated_assignment(session, sent, F):
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE readings_by_scale(id INT, a INT[], {key}, x DOUBLE PRECISION,
+            n DECIMAL(38,0), d DECIMAL(38,2), c DECIMAL(38,4));
+        INSERT INTO readings_by_scale VALUES
+            (1,ARRAY[30],{one},'1.9342813113834084e25',0,0,0),
+            (2,ARRAY[30],{one},-2.5,0,0,0),
+            (3,ARRAY[7],{one},2,1,2,3)
+    """)
+    t = session.table("readings_by_scale")
+    gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+    rounded = F.round(t.x)
+    sent.clear()
+    t.update({"n": rounded, "d": rounded, "c": rounded}, where=gate).execute()
+    assert sum(s.startswith("UPDATE") for s in sent) == 1
+    amount = 19342813113834083000000000
+    assert stored(session, "readings_by_scale", "id,n,d,c") == [
+        (1, amount, amount, amount),
+        (2, -3, -3, -3),
+        (3, 1, 2, 3),
+    ]

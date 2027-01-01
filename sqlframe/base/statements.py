@@ -670,12 +670,16 @@ def _needs_integer_elements(value: exp.Expr) -> bool:
         # another subarray) before we select it.
         if isinstance(parent, exp.Array) and len(parent.expressions) > 1:
             return True
+        if isinstance(parent, exp.Transform) and parent.this is value:
+            return True
         value = parent
     if isinstance(parent, exp.EQ) and isinstance(parent.parent, exp.Update):
         return False
-    return isinstance(parent, (exp.Predicate, exp.ArrayContains)) or (
-        isinstance(parent, exp.Anonymous) and parent.name.upper() == "ANY"
-    )
+    # A single index can defer the cast until after selection. A function
+    # or branch combining arrays must see the LONG elements up front.
+    if isinstance(parent, exp.Bracket):
+        return any(isinstance(e, exp.Slice) for e in parent.expressions)
+    return isinstance(parent, (exp.Predicate, exp.Func, exp.DPipe))
 
 
 def _outside_long(value: exp.Expr) -> exp.Expr:
@@ -744,6 +748,12 @@ def _wide_rounded_double(value: exp.Expr) -> exp.Expr:
     binary64 magnitude down by one representable value, including at powers
     of two. Find the coarsest decimal rounding strictly inside half that gap.
     Only two steps are needed: the powers of ten above and below the gap.
+
+    At a gap of 2**32 the Java 17 reference sometimes picks the lower
+    billion instead of the nearest one. Typed Spark inserts over a full
+    decimal period (10**10 / gcd(10**10, 2**32) consecutive significands)
+    give 947366400 as the last residue rounding up and 947366912 as the
+    first rounding down. Apply that boundary only after trying 10 billion.
     """
     measure = """
         SELECT x, ABS(x - x * CAST('0.9999999999999999' AS DOUBLE PRECISION)) AS spacing
@@ -755,7 +765,8 @@ def _wide_rounded_double(value: exp.Expr) -> exp.Expr:
         SELECT CAST(SIGN(x) AS BIGINT) * (n +
             CASE WHEN r * 2 < spacing THEN -r
                  WHEN (10 * step - r) * 2 < spacing THEN 10 * step - r
-                 WHEN (r % step) * 2 < step THEN -(r % step)
+                 WHEN (r % step) * 2 < step OR
+                      (spacing = 4294967296 AND n % 1000000000 >= 947366912) THEN -(r % step)
                  ELSE step - (r % step) END)
         FROM (
             SELECT x, n, spacing, step, n % (step * 10) AS r

@@ -21,11 +21,13 @@ from sqlframe.duckdb.table import DuckDBTable
 from tests.statement_checks import (
     READS_TYPES,
     check,
+    check_array_branches,
     check_floor_ceil,
     check_indexed_long,
     check_integer_intermediates,
     check_mixed_rounding,
     check_refused,
+    check_repeated_assignment,
     check_rounding_precision,
     check_sibling_functions,
     check_stopped,
@@ -2932,3 +2934,11 @@ def test_merge_with_indexed_lambda_parameter(session, sent):
         (2, 2, True),
         (3, None, None),
     ]
+
+
+def test_array_branches(session, sent):
+    check_array_branches(session, sent, F)
+
+
+def test_repeated_assignment(session, sent):
+    check_repeated_assignment(session, sent, F)
