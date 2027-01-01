@@ -36,6 +36,7 @@ from sqlframe.base.differences import (
     PATTERN_PART,
     SQLGLOT_VERSION,
     _array_comparison,
+    _array_inputs,
     _array_leaves,
     _get_cast_values,
     _get_duckdb_version,
@@ -1044,6 +1045,21 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 decimal_casts[id(cast)] = (cast, rounded)
             if session._is_duckdb:
                 _widen_real_arrays(node, node_map)
+                if (
+                    isinstance(node, exp.ArrayRemove)
+                    and (
+                        node.expression.is_type(exp.DataType.Type.DOUBLE)
+                        or node.expression.meta.get("is_double")
+                    )
+                    and (elements := _array_inputs(node.this))
+                    and all(isinstance(x, exp.Null) or _is_integer_result(x) for x in elements)
+                    and (remove := node_map.get(id(node))) is not None
+                ):
+                    # LIST_FILTER compares in DOUBLE but otherwise returns
+                    # the original LONG elements. Spark widens the array too.
+                    remove.set(
+                        "this", exp.Cast(this=remove.this, to=exp.DataType.build("array<double>"))
+                    )
             if (
                 isinstance(node, exp.ArrayContains)
                 and isinstance(node.this, exp.Array)
