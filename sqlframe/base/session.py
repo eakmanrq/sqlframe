@@ -19,6 +19,7 @@ from sqlglot.expressions import parse_identifier
 from sqlglot.helper import ensure_list, seq_get
 from sqlglot.optimizer import RULES as OPTIMIZER_RULES
 from sqlglot.optimizer import optimize
+from sqlglot.optimizer.eliminate_subqueries import eliminate_subqueries
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.pushdown_predicates import pushdown_predicates
@@ -41,6 +42,7 @@ from sqlframe.base.transforms import (
     has_outer_cte_shadowing,
     has_unclear_names,
     has_unknown_columns,
+    has_volatile_calls,
     hide_columns_of_outer_tables,
     mark_spark_pivots,
     mark_stars_next_to_pivots,
@@ -1080,6 +1082,16 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         normalize_identifiers(expression, dialect=dialect)
         rules: t.List[t.Any] = list(OPTIMIZER_RULES)
         if self._is_duckdb:
+            # Extracting equal derived queries into one CTE can share a
+            # volatile result across independent imported definitions
+            # before the final naming pass can distinguish them.
+            if any(
+                has_volatile_calls(derived)
+                for cte in expression.find_all(exp.CTE)
+                if cte.args.get("own_name")
+                for derived in cte.this.find_all(exp.Subquery)
+            ):
+                rules.remove(eliminate_subqueries)
             rules[rules.index(pushdown_predicates)] = pushdown_unambiguous_predicates
             position = rules.index(merge_subqueries)
             rules.insert(position + 1, remove_temporary_limits)

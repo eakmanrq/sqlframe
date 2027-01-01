@@ -30,6 +30,7 @@ from sqlframe.base.operations import Operation, operation
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
     find_lambda_names,
+    has_volatile_calls,
     parenthesize_bitwise_not,
     replace_id_value,
 )
@@ -436,9 +437,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             # The import pass assigned a distinct alias to each definition.
             # Keep that identity when identical SQL can produce different
             # values. Multiple references to one CTE still share its alias.
-            if cte.args.get("own_name") and cte.this.find(
-                exp.Anonymous, exp.Rand, exp.Randn, exp.Randstr, exp.Uuid
-            ):
+            if cte.args.get("own_name") and has_volatile_calls(cte.this):
                 return self._create_hash_from_expression(cte)
             columns = cte.args["alias"].args.get("columns") or []
             if columns:
