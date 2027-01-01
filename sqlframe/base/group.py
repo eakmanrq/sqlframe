@@ -111,6 +111,10 @@ class _BaseGroupedData(t.Generic[DF]):
                 # For example, from SUM(earnings), we want to extract 'earnings'
                 agg_expression = agg_col.column_expression
                 if isinstance(agg_expression, exp.Coalesce) and isinstance(
+                    agg_expression.this, exp.ArrayCompact
+                ):
+                    agg_expression = agg_expression.this.this
+                if isinstance(agg_expression, exp.Coalesce) and isinstance(
                     agg_expression.this, exp.AggFunc
                 ):
                     agg_expression = agg_expression.this
@@ -128,21 +132,28 @@ class _BaseGroupedData(t.Generic[DF]):
 
             # Build pivot expression
             pivot_expressions = []
-            coalesce_pivoted = False
+            compacted_aliases = set()
             for agg_col in cols:
                 column_expression = agg_col.column_expression
-                if isinstance(column_expression, exp.Coalesce) and isinstance(
+                if (
+                    isinstance(column_expression, exp.Coalesce)
+                    and isinstance(column_expression.this, exp.ArrayCompact)
+                    and isinstance(column_expression.this.this, exp.AggFunc)
+                ):
+                    column_expression = column_expression.this.this
+                    compacted_aliases.add(agg_col.alias_or_name)
+                elif isinstance(column_expression, exp.Coalesce) and isinstance(
                     column_expression.this, exp.AggFunc
                 ):
                     # collect_list/collect_set come wrapped in a coalesce that turns a null
                     # aggregate into an empty array. A pivot only accepts a bare aggregate, so
                     # pivot on the aggregate and coalesce the pivoted columns instead.
                     column_expression = column_expression.this
-                    coalesce_pivoted = True
+                    compacted_aliases.add(agg_col.alias_or_name)
                 if isinstance(column_expression, exp.AggFunc):
                     # Clone the aggregation function
                     # Snowflake doesn't support alias in the pivot, so we need to use the column_expression
-                    if coalesce_pivoted:
+                    if agg_col.alias_or_name in compacted_aliases:
                         # Keep the alias wrapper the aggregate came in with, but pivot on the
                         # bare aggregate inside the coalesce.
                         agg_func = agg_col.expression.copy()
@@ -210,23 +221,16 @@ class _BaseGroupedData(t.Generic[DF]):
                     elif self.session._is_duckdb:
                         # DuckDB always respects the alias if if num_cols == 1
                         new_col = exp.column(f"{original_name}_{agg_col.expression.alias_or_name}")
-                        if coalesce_pivoted:
+                        if agg_col.alias_or_name in compacted_aliases:
                             # DuckDB ignores a FILTER inside a PIVOT, so the nulls are dropped
                             # from the pivoted array here, and a group with no matching row
                             # becomes an empty array the way Spark reports it.
                             new_col = exp.Coalesce(
-                                this=exp.ArrayFilter(
-                                    this=new_col.copy(),
-                                    expression=exp.Lambda(
-                                        this=exp.Is(
-                                            this=exp.column("y"), expression=exp.Null()
-                                        ).not_(),
-                                        expressions=[exp.to_identifier("y")],
-                                    ),
-                                ),
+                                this=exp.ArrayCompact(this=new_col.copy()),
                                 expressions=[exp.Array()],
                             )
-                        if len(cols) == 1:
+                            new_col = exp.alias_(new_col, original_name)
+                        elif len(cols) == 1:
                             new_col = exp.alias_(new_col, original_name)
                     else:
                         new_col = (

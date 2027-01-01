@@ -51,16 +51,45 @@ def kurtosis_from_kurtosis_pop(col: ColumnOrName) -> Column:
     return Column.invoke_anonymous_function(col, "KURTOSIS_POP")
 
 
+_BOOLEAN_ARGUMENTS = (
+    expression.And,
+    expression.Between,
+    expression.EQ,
+    expression.GT,
+    expression.GTE,
+    expression.In,
+    expression.Is,
+    expression.Like,
+    expression.LT,
+    expression.LTE,
+    expression.NEQ,
+    expression.Not,
+    expression.Or,
+)
+
+
+def _collect_aggregate(col_expression: expression.Expr) -> expression.Expression:
+    # Spark leaves nulls out of the collected array. A plain column or a non-boolean expression can
+    # rely on SQLGlot's own null filter, which it also places correctly before any OVER. A boolean
+    # argument, such as the one from isNotNull(), reads as a different expression there
+    # (`NOT v IS NULL IS NOT NULL`), so the array is compacted instead.
+    argument = (
+        col_expression.expressions[0]
+        if isinstance(col_expression, expression.Distinct)
+        else col_expression
+    )
+    if isinstance(argument, _BOOLEAN_ARGUMENTS):
+        return expression.ArrayCompact(this=expression.ArrayAgg(this=col_expression))
+    return expression.ArrayAgg(this=col_expression, nulls_excluded=True)
+
+
 def collect_list_from_array_agg(col: ColumnOrName) -> Column:
-    # Spark leaves nulls out of the collected array and returns an empty array when every value
-    # is null or there are no rows. Excluding the nulls inside the aggregate keeps the filter
-    # ahead of any OVER, and the coalesce turns a null aggregate into an empty array.
+    # Spark also returns an empty array when every value is null or there are no rows, which the
+    # coalesce supplies.
+    col_expression = Column.ensure_col(col).column_expression
     return Column(
         expression.Coalesce(
-            this=expression.ArrayAgg(
-                this=Column.ensure_col(col).column_expression, nulls_excluded=True
-            ),
-            expressions=[expression.Array()],
+            this=_collect_aggregate(col_expression), expressions=[expression.Array()]
         )
     )
 

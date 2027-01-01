@@ -752,12 +752,59 @@ def test_collect_set(get_session_and_func):
 
 def test_collect_set_ignores_nulls(get_session_and_func):
     session, collect_set = get_session_and_func("collect_set")
-    if not isinstance(session, DuckDBSession):
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
         pytest.skip("dropping nulls from the collected array is only implemented for DuckDB")
     df = session.createDataFrame([(1, 2), (1, None), (1, 5), (2, None)], ("group", "age"))
     result = df.groupBy("group").agg(collect_set(df.age).alias("ages")).orderBy("group").collect()
     assert sorted(result[0].ages) == [2, 5]
     assert result[1].ages == []
+
+
+def test_collect_keeps_boolean_values(get_session_and_func):
+    session, collect_list = get_session_and_func("collect_list")
+    _, collect_set = get_session_and_func("collect_set")
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
+        pytest.skip("the null filter is only implemented for DuckDB so far")
+    df = session.createDataFrame([(1,), (None,)], ("v",))
+    q = df.agg(collect_list(df.v.isNotNull()).alias("l"), collect_set(df.v.isNotNull()).alias("s"))
+    row = q.collect()[0]
+    assert list(row.l) == [True, False]
+    assert list(row.s) == [True, False]
+    if isinstance(session, DuckDBSession):
+        relation = duckdb.sql(q.sql(dialect="duckdb"))
+        assert relation is not None
+        exported = relation.fetchall()
+        assert list(exported[0][0]) == [True, False]
+        assert list(exported[0][1]) == [True, False]
+
+
+def test_collect_in_pivot_leaves_other_aggregates_alone(get_session_and_func, get_func):
+    session, collect_list = get_session_and_func("collect_list")
+    first = get_func("first", session)
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
+        pytest.skip("the null filter is only implemented for DuckDB so far")
+    df = session.createDataFrame([(1, "a", 10, [1, None])], ("g", "p", "v", "arr"))
+    q = (
+        df.groupBy("g")
+        .pivot("p", ["a", "b"])
+        .agg(collect_list("v").alias("xs"), first("arr").alias("f"))
+    )
+    row = q.collect()[0]
+    assert row.a == [10]
+    assert row.a_f == [1, None]
+    assert row.b == []
+    assert row.b_f is None
+
+
+def test_collect_pivot_sql_runs_with_a_column_named_y(get_session_and_func):
+    session, collect_list = get_session_and_func("collect_list")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("checks the SQL exported for DuckDB")
+    df = session.createDataFrame([(1, "a", 5), (None, "a", 8)], ("y", "p", "v"))
+    query = df.groupBy("y").pivot("p", ["a"]).agg(collect_list("v")).orderBy("y")
+    relation = duckdb.sql(query.sql(dialect="duckdb"))
+    assert relation is not None
+    assert relation.fetchall() == [(None, [8]), (1, [5])]
 
 
 def test_collect_keeps_a_column_named_x(get_session_and_func):
@@ -830,7 +877,7 @@ def test_collect_with_no_rows_is_empty(get_session_and_func, get_func):
 
 def test_collect_list_ignores_nulls(get_session_and_func):
     session, collect_list = get_session_and_func("collect_list")
-    if not isinstance(session, DuckDBSession):
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
         pytest.skip("dropping nulls from the collected array is only implemented for DuckDB")
     df = session.createDataFrame([(1, 2), (1, None), (1, 2), (2, None)], ("group", "age"))
     result = df.groupBy("group").agg(collect_list(df.age).alias("ages")).orderBy("group").collect()
