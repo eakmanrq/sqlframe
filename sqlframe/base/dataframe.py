@@ -539,8 +539,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         if not skip_star_expansion:
             cols = list(flatten([self._expand_star(col) for col in cols]))
-        self._resolve_ambiguous_columns(cols)
-        return cols
+        return self._resolve_ambiguous_columns(cols)
 
     def _ensure_and_normalize_col(self, col):
         from sqlframe.base.column import Column
@@ -548,8 +547,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
 
         col = Column.ensure_col(col)
         normalize(self.session, self.expression, [col])
-        self._resolve_ambiguous_columns(col)
-        return col
+        return self._resolve_ambiguous_columns([col])[0]
 
     def _convert_leaf_to_cte(
         self, sequence_id: t.Optional[str] = None, name: t.Optional[str] = None
@@ -1077,13 +1075,25 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 attributes[key] = value.copy() if hasattr(value, "copy") else copy(value)
         return self.__class__(**attributes, **kwargs)
 
-    def _resolve_ambiguous_columns(self, columns: t.Union[Column, t.List[Column]]) -> None:
+    @staticmethod
+    def _get_merged_join_keys(
+        expression: exp.Select,
+    ) -> t.Dict[str, t.Tuple[exp.Expr, t.List[str]]]:
+        """
+        A join on column names merges the key of both sides into a single column. For each of these keys this
+        returns the expression of the merged column and the names of the tables that were merged into it.
+        """
+        joins = expression.args.get("joins")
+        return joins[-1].meta.get("merged_join_keys", {}) if joins else {}
+
+    def _resolve_ambiguous_columns(self, columns: t.List[Column]) -> t.List[Column]:
         if "joins" not in self.expression.args:
-            return
+            return columns
 
         from sqlframe.base.column import Column
 
-        col_list: t.List[Column] = t.cast(t.List[Column], ensure_list(columns))
+        # Columns can be shared with other DataFrames, so resolve copies of them
+        col_list = [col.copy() for col in columns]
         ambiguous_cols: t.List[exp.Column] = list(
             flatten(
                 [
@@ -1106,6 +1116,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 col.copy(): -1 for col in ambiguous_cols
             }
             cte_lookup = {cte.alias_or_name: cte for cte in self.expression.ctes}
+            merged_join_keys = self._get_merged_join_keys(self.expression)
             for ambiguous_col in ambiguous_cols:
                 # Use FROM clause table order (left-to-right for normal joins,
                 # right-to-left for RIGHT joins) instead of CTE list order. This is
@@ -1115,10 +1126,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 ordered_join_cte_names = (
                     list(reversed(cte_names_in_join)) if join_side == "right" else cte_names_in_join
                 )
-                ctes_with_column = [
-                    cte_lookup[name]
+                # The key of a join on column names counts as one column, not as one per table.
+                merged_key, merged_tables = merged_join_keys.get(ambiguous_col.name, (None, []))
+                candidates: t.List[exp.Expr] = [merged_key] if merged_key else []
+                candidates += [
+                    exp.column(ambiguous_col.this.copy(), table=name)
                     for name in ordered_join_cte_names
                     if name in cte_lookup
+                    and name not in merged_tables
                     and (
                         ambiguous_col.alias_or_name in cte_lookup[name].this.named_selects
                         or any(
@@ -1128,13 +1143,26 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 ]
                 # Check if there is a CTE with this column that we haven't used before. If so, use it. Otherwise,
                 # use the same CTE we used before
-                cte = seq_get(ctes_with_column, resolved_column_position[ambiguous_col] + 1)
-                if cte:
+                candidate = seq_get(candidates, resolved_column_position[ambiguous_col] + 1)
+                if candidate:
                     resolved_column_position[ambiguous_col] += 1
                 else:
-                    cte = seq_get(ctes_with_column, resolved_column_position[ambiguous_col])
-                if cte:
-                    ambiguous_col.set("table", exp.to_identifier(cte.alias_or_name))
+                    candidate = seq_get(candidates, resolved_column_position[ambiguous_col])
+                if isinstance(candidate, exp.Column):
+                    ambiguous_col.set("table", candidate.args["table"].copy())
+                elif candidate:
+                    root = ambiguous_col.root()
+                    index = next(i for i, col in enumerate(col_list) if col.expression is root)
+                    # A plain or cast column is named after the column, which the merged value is not
+                    keep_name = (
+                        isinstance(root, (exp.Column, exp.Cast)) and root.name == ambiguous_col.name
+                    )
+                    resolved = ambiguous_col.replace(candidate.copy())
+                    resolved_root = resolved.root()
+                    if keep_name:
+                        resolved_root = exp.alias_(resolved_root, ambiguous_col.this.copy())
+                    col_list[index] = Column(resolved_root)
+        return col_list
 
     @operation(Operation.SELECT)
     def select(self, *cols, **kwargs) -> Self:
@@ -1305,7 +1333,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         join_expression: exp.Select,
         other_df: DF,
         table_names: t.List[str],
+        merged_join_keys: t.Dict[str, t.Tuple[exp.Expr, t.List[str]]],
     ):
+        from sqlframe.base.column import Column
+
         potential_ctes = [
             cte
             for cte in join_expression.ctes
@@ -1315,6 +1346,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         # tables and see if they have the column being referenced.
         join_column_pairs = []
         for join_column in join_columns:
+            key = join_column.expression
+            if key.alias_or_name in merged_join_keys:
+                left_expression, _ = merged_join_keys[key.alias_or_name]
+                right_expression = exp.column(
+                    (key.args.get("alias") or key.this).copy(), table=other_df.latest_cte_name
+                )
+                join_column_pairs.append((Column(left_expression.copy()), Column(right_expression)))
+                continue
             num_matching_ctes = 0
             for cte in potential_ctes:
                 if join_column.alias_or_name in cte.this.named_selects or any(
@@ -1406,8 +1445,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             if join_type in ["left anti", "left semi"]
             else self_columns + other_columns
         )
+        merged_join_keys = dict(self._get_merged_join_keys(self.expression))
         if join_type != "cross":
-            if isinstance(join_columns[0].expression, exp.Column):
+            # A key that an earlier full outer join merged is resolved to an alias of the merged value
+            if isinstance(join_columns[0].expression, (exp.Column, exp.Alias)):
                 """
                 Unique characteristics of join on column names only:
                 * The column names are put at the front of the select list
@@ -1419,19 +1460,25 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 ]
 
                 join_column_pairs, join_clause = self._handle_join_column_names_only(
-                    join_columns, join_expression, other_df, table_names
+                    join_columns, join_expression, other_df, table_names, merged_join_keys
                 )
-                join_column_names = [
-                    coalesce(
-                        left_col.sql(dialect=self.session.input_dialect),
-                        right_col.sql(dialect=self.session.input_dialect),
-                    ).alias(left_col.alias_or_name)
-                    if join_type == "full outer"
-                    else right_col.alias(left_col.alias_or_name)
-                    if join_type == "right outer"
-                    else left_col.alias_or_name
-                    for left_col, right_col in join_column_pairs
-                ]
+                for left_col, right_col in join_column_pairs:
+                    merged_col = (
+                        coalesce(left_col, right_col)
+                        if join_type == "full outer"
+                        else right_col
+                        if join_type == "right outer"
+                        else left_col
+                    )
+                    key = right_col.expression.name
+                    _, merged_tables = merged_join_keys.get(
+                        key, (None, [left_col.expression.text("table")])
+                    )
+                    merged_join_keys[key] = (
+                        merged_col.column_expression.copy(),
+                        [*merged_tables, right_col.expression.text("table")],
+                    )
+                join_column_names = [right_col.alias_or_name for _, right_col in join_column_pairs]
                 # To match spark behavior only the join clause gets deduplicated and it gets put in the front of the column list
                 select_column_names: list[str | Column] = [
                     (
@@ -1444,10 +1491,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 select_column_names = [
                     column_name
                     for column_name in select_column_names
-                    if column_name
-                    not in [
-                        x.alias_or_name if not isinstance(x, str) else x for x in join_column_names
-                    ]
+                    if column_name not in join_column_names
                 ]
                 select_column_names = join_column_names + select_column_names
             else:
@@ -1464,6 +1508,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             select_column_names = [column.alias_or_name for column in select_columns]
             join_clause = None
         join_expression.args["joins"][-1].set("on", join_clause.expression if join_clause else None)
+        join_expression.args["joins"][-1].meta["merged_join_keys"] = merged_join_keys
         new_df = self.copy(expression=join_expression)
         new_df.pending_join_hints.extend(self.pending_join_hints)
         new_df.pending_hints.extend(other_df.pending_hints)
@@ -1499,7 +1544,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         order_by_columns = [
             (
                 sqlglot.parse_one(
-                    f"{col.expression.sql(dialect=self.session.input_dialect)} {'DESC' if not asc else ''}",
+                    f"{col.column_expression.sql(dialect=self.session.input_dialect)} {'DESC' if not asc else ''}",
                     dialect=self.session.input_dialect,
                     into=exp.Ordered,
                 )
@@ -2010,6 +2055,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             if expr.sql() in drop_sql:
                 return True
 
+            if isinstance(expr, exp.Alias):
+                # The key of a full outer join on column names
+                alias = self.session.input_dialect.normalize_identifier(expr.args["alias"].copy())
+                return alias.this in column_names
+
             if isinstance(expr, exp.Column) and (alias_or_name := expr.alias_or_name):
                 normalized_alias_or_name = self.session.input_dialect.normalize_identifier(
                     expr.this.copy()
@@ -2112,9 +2162,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     @operation(Operation.NO_OP)
     def repartition(self, numPartitions: t.Union[int, ColumnOrName], *cols: ColumnOrName) -> Self:
         num_partition_cols = self._ensure_list_of_columns(numPartitions)
-        columns = self._ensure_and_normalize_cols(cols)
+        df = self
+        columns = df._ensure_and_normalize_cols(cols)
+        if any(isinstance(col.column_expression, exp.Coalesce) for col in columns):
+            # A hint can only name columns, so give the merged key of a full outer join its own CTE
+            df = self._convert_leaf_to_cte()
+            columns = df._ensure_and_normalize_cols(cols)
         args = num_partition_cols + columns
-        return self._hint("repartition", args)
+        return df._hint("repartition", args)
 
     @operation(Operation.NO_OP)
     def coalesce(self, numPartitions: int) -> Self:
