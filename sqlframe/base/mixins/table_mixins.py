@@ -1,6 +1,7 @@
 import functools
 import logging
 import typing as t
+from collections import Counter
 
 from sqlglot import exp
 from typing_extensions import ParamSpec
@@ -109,11 +110,26 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
         has_lookup = condition.find(exp.Bracket) or any(
             val.expression.find(exp.Bracket) for _, val in values
         )
+        shared = set()
+        if (
+            has_lookup
+            and (self.session._is_duckdb or self.session._is_postgres)
+            and len(values) > 1
+        ):
+            # Normalization can wrap a shared Column in different aliases.
+            # The column references are what binding mutates in place.
+            uses = Counter(
+                id(col) for _, value in values for col in value.expression.find_all(exp.Column)
+            )
+            shared = {key for key, count in uses.items() if count > 1}
         for key, val_column in values:
-            # One Column can feed several destinations. Bind each copy in
-            # the table scope before applying destination-specific casts.
-            if has_lookup and (self.session._is_duckdb or self.session._is_postgres):
-                val_column = val_column.copy()
+            if shared:
+                for col in val_column.expression.find_all(exp.Column):
+                    if id(col) in shared:
+                        # Keep the old binding error unless we verify this write.
+                        unbound = unbound or col.alias_or_name
+                        val_column = val_column.copy()
+                        break
             key_column: Column = self._ensure_and_normalize_col(key)
             key_expr = list(key_column.expression.find_all(exp.Column))
             if len(key_expr) > 1:

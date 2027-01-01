@@ -11,6 +11,7 @@ import typing as t
 
 import pytest
 
+from sqlframe.base.differences import SQLGLOT_VERSION
 from sqlframe.base.mixins.table_mixins import MergeSupportMixin
 from sqlframe.base.table import WhenMatched, WhenNotMatched
 from sqlframe.base.util import get_func_from_session
@@ -665,13 +666,29 @@ def check_repeated_assignment(session, sent, F):
     key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
     session._execute(f"""
         CREATE TABLE readings_by_scale(id INT, a INT[], {key}, x DOUBLE PRECISION,
-            n DECIMAL(38,0), d DECIMAL(38,2), c DECIMAL(38,4));
+            n DECIMAL(38,0), d DECIMAL(38,2), c DECIMAL(38,4), e DECIMAL(38,2));
         INSERT INTO readings_by_scale VALUES
-            (1,ARRAY[30],{one},'1.9342813113834084e25',0,0,0),
-            (2,ARRAY[30],{one},-2.5,0,0,0),
-            (3,ARRAY[7],{one},2,1,2,3)
+            (1,ARRAY[30],{one},'1.9342813113834084e25',0,0,0,0),
+            (2,ARRAY[30],{one},-2.5,0,0,0,0),
+            (3,ARRAY[7],{one},2,1,2,3,4)
     """)
     t = session.table("readings_by_scale")
+    # With no lookup correction there is no destination verification.
+    # Keep the old binding error instead of allowing a new, lossy DOUBLE write.
+    unchanged = t.a[0] == 30
+    if SQLGLOT_VERSION >= (30, 41):
+        unchanged = (t.m[1] == 1) if duck else (t.j[0].cast("int") == 1)
+    column = t.x
+    sent.clear()
+    with pytest.raises(ValueError, match="Column `x` does not exist in the table"):
+        t.update({"d": column, "c": column}, where=(t.id < 3) & unchanged).execute()
+    assert not any(s.startswith("UPDATE") for s in sent)
+    assert stored(session, "readings_by_scale", "id,n,d,c") == [
+        (1, 0, 0, 0),
+        (2, 0, 0, 0),
+        (3, 1, 2, 3),
+    ]
+
     gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
     rounded = F.round(t.x)
     sent.clear()
@@ -682,4 +699,15 @@ def check_repeated_assignment(session, sent, F):
         (1, amount, amount, amount),
         (2, -3, -3, -3),
         (3, 1, 2, 3),
+    ]
+
+    cast = F.round(t.x).cast("decimal(38,2)")
+    gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+    sent.clear()
+    t.update({"d": cast, "e": cast}, where=gate).execute()
+    assert sum(s.startswith("UPDATE") for s in sent) == 1
+    assert stored(session, "readings_by_scale", "id,d,e") == [
+        (1, amount, amount),
+        (2, -3, -3),
+        (3, 2, 4),
     ]
