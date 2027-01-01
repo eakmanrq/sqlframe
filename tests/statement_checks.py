@@ -529,6 +529,8 @@ def check_indexed_long(session, sent, F):
     for condition in (gate(), t.a[0] == 30):
         for check in (
             F.array(F.floor(t.v))[0] == t.b,
+            F.array(F.floor(t.v), t.b)[1] == F.floor(t.v),
+            F.array(F.array(t.b), F.array(F.ceil(t.v)))[0][0] == F.ceil(t.v),
             t.b == F.array(F.ceil(t.v))[0],
             F.array(F.floor(t.v)) == F.array(t.b),
             F.array_contains(F.array(F.ceil(t.v)), t.b),

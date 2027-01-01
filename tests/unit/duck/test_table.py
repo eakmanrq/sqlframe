@@ -2896,3 +2896,39 @@ def test_indexed_long_predicate(session, sent):
     t.update({"b": F.lit(1)}, where=gate & (t.id == 2)).execute()
     t.delete(gate & (F.transform(t.v, lambda v: F.ceil(v))[0] == t.b)).execute()
     assert stored(session, "items", "id") == [(1,), (3,)]
+
+
+def test_merge_with_indexed_lambda_parameter(session, sent):
+    skip_without_merge()
+    session._execute("""
+        CREATE TABLE measure_source(id INT, a INT[], m MAP(INT,INT), v DOUBLE[], x DOUBLE, b BIGINT);
+        INSERT INTO measure_source VALUES
+            (1,[30],MAP {1:1},[9007199254740992],1,9007199254740993),
+            (2,[30],MAP {1:1},[2],1,2), (3,[7],MAP {1:1},[1],1,1);
+        CREATE TABLE measure_target(id INT, n DECIMAL(24,2), z BOOLEAN);
+        INSERT INTO measure_target VALUES (1,NULL,NULL), (3,NULL,NULL)
+    """)
+    t, dst = session.table("measure_source"), session.table("measure_target")
+
+    def assignment():
+        return {
+            "n": F.round(F.transform(t.v, lambda x: F.floor(x))[0] * 1),
+            "z": F.transform(t.v, lambda x: F.ceil(x))[0] == t.b,
+        }
+
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    sent.clear()
+    dst.merge(
+        t,
+        dst.id == t.id,
+        [
+            WhenMatched(gate.copy()).update(assignment()),
+            WhenNotMatched(gate.copy()).insert({"id": t.id, **assignment()}),
+        ],
+    ).execute()
+    assert sum(q.startswith("MERGE") for q in sent) == 1
+    assert stored(session, "measure_target", "id,n,z") == [
+        (1, 2**53, False),
+        (2, 2, True),
+        (3, None, None),
+    ]

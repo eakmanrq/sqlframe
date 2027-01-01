@@ -52,7 +52,11 @@ from sqlframe.base.differences import (
     has_whitespace_class,
     mark_positions_of_lambdas,
 )
-from sqlframe.base.lambdas import had_ambiguous_parameter, rename_ambiguous_parameters
+from sqlframe.base.lambdas import (
+    had_ambiguous_parameter,
+    is_lambda_parameter,
+    rename_ambiguous_parameters,
+)
 from sqlframe.base.transforms import (
     CONTAINER_TYPES,
     ContainerTypeAnnotator,
@@ -659,9 +663,13 @@ def _widen_real_arrays(node: exp.Expr, node_map: t.Dict[int, exp.Expr]) -> None:
     node.meta["widened_arrays"] = True
 
 
-def _array_is_compared(value: exp.Expr) -> bool:
-    """Whether a result supplies an array element to a comparison before indexing."""
+def _needs_integer_elements(value: exp.Expr) -> bool:
+    """Whether the array resolves a common type before a scalar lookup can restore LONG."""
     while isinstance(parent := value.parent, (exp.Paren, exp.Array, exp.Lambda, exp.Transform)):
+        # A DOUBLE here could round a BIGINT in a sibling element (even
+        # another subarray) before we select it.
+        if isinstance(parent, exp.Array) and len(parent.expressions) > 1:
+            return True
         value = parent
     if isinstance(parent, exp.EQ) and isinstance(parent.parent, exp.Update):
         return False
@@ -707,7 +715,7 @@ def _exact_floor_operands(statement: exp.Expr, targets: t.Dict[int, exp.DataType
             id(result) in types
             or isinstance(parent, (exp.Cast, exp.Alias, exp.Tuple, exp.Select))
             or isinstance(parent, (exp.Array, exp.Lambda))
-            and not _array_is_compared(case)
+            and not _needs_integer_elements(case)
             or isinstance(parent, exp.EQ)
             and isinstance(parent.parent, exp.Update)
         ):
@@ -885,6 +893,18 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     for lambda_ in prepared.find_all(exp.Lambda):
         rename_ambiguous_parameters(lambda_, are_columns_qualified=True)
     lookups = list(prepared.find_all(exp.Bracket))
+    if session._is_duckdb and lookups and isinstance(prepared, exp.Merge):
+        # A MERGE qualifies stored columns against USING. A lambda variable
+        # still belongs to its binder, even if the source has the same name.
+        for value in _get_values(prepared):
+            for column in value.find_all(exp.Column):
+                if column.table and is_lambda_parameter(column):
+                    if any(len(fn.expressions) > 1 for fn in value.find_all(exp.Lambda)):
+                        raise _refuse(
+                            "DuckDB counts lambda positions from one. Cannot verify a stored "
+                            "lambda with several parameters against Spark."
+                        )
+                    column.set("table", None)
     for lookup in lookups:
         # DuckDB doesn't need them for these.
         if not (session._is_duckdb and isinstance(lookup.this, (exp.Case, exp.Cast))):
@@ -895,12 +915,11 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     rounded_elements = bool(lookups) and (
         any(_indexed_values(lookup) for lookup in lookups)
         or any(
-            _array_is_compared(array) and array.find(exp.Floor, exp.Ceil)
+            _needs_integer_elements(array) and array.find(exp.Floor, exp.Ceil)
             for array in prepared.find_all(exp.Array, exp.Transform)
         )
     )
     # These statements failed or were wrong before, so there is no earlier result to keep.
-
     is_new = (
         rounded_elements
         or had_ambiguous_parameter(prepared, session.input_dialect)
