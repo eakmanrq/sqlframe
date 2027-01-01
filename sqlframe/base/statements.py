@@ -68,6 +68,7 @@ from sqlframe.base.transforms import (
 
 if t.TYPE_CHECKING:
     from sqlframe.base.session import _BaseSession
+    from sqlframe.duckdb.session import DuckDBSession
 
 ARRAY = exp.DataType.Type.ARRAY
 UNKNOWN = exp.DataType.Type.UNKNOWN
@@ -990,6 +991,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     checks = [(part, part) for *_, part in conditions if affected]
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
+    json_keys: t.List[t.Tuple[exp.JSONKeys, exp.Expr]] = []
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
     float_rewrites: t.Dict[int, exp.Expr] = {}
     rounding_rewrites: t.Dict[int, t.Tuple[exp.Expr, bool]] = {}
@@ -1042,9 +1044,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             if session._is_duckdb:
                 _widen_real_arrays(node, node_map)
                 if isinstance(node, exp.JSONKeys) and (keys := node_map.get(id(node))) is not None:
-                    # JSON_KEYS parses VARCHAR eagerly, even for a malformed
-                    # document whose keys Spark would return as NULL.
-                    keys.set("this", exp.TryCast(this=keys.this, to=exp.DataType.build("json")))
+                    json_keys.append((node, keys))
                 if (
                     isinstance(node, exp.ArrayRemove)
                     and (
@@ -1174,6 +1174,34 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         raise _refuse(problem)
     if problem:
         return statement
+    if json_keys:
+        # DuckDB accepts trailing commas and rejects trailing content. A
+        # tolerant cast to JSON can therefore silently change the selected rows.
+        for node, keys in json_keys:
+            if not node.this.is_type(
+                *exp.DataType.TEXT_TYPES, exp.DataType.Type.JSON, exp.DataType.Type.NULL
+            ):
+                raise _refuse(
+                    f"Cannot verify json_object_keys in `{_clean_display_sql(keys, session.input_dialect)}` "
+                    "against Spark because its input is not known to be text or JSON."
+                )
+        duckdb = t.cast("DuckDBSession", session)
+        parser = duckdb._json_keys_function
+        # The connection may have been passed to SQLFrame with an active
+        # transaction that predates registration.
+        if (
+            parser is None
+            or not duckdb._conn.execute(
+                "SELECT 1 FROM duckdb_functions() WHERE function_name = ?", [parser]
+            ).fetchone()
+        ):
+            raise _refuse(
+                f"Cannot verify json_object_keys in `{_clean_display_sql(json_keys[0][1], session.input_dialect)}` "
+                "against Spark because the DuckDB "
+                "connection cannot see the Spark JSON parser."
+            )
+        for _, keys in json_keys:
+            keys.replace(exp.Anonymous(this=parser, expressions=[keys.this]))
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
     for prepared_float in float_rewrites.values():
