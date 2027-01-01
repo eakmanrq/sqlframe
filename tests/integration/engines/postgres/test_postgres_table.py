@@ -3407,6 +3407,11 @@ def test_complementary_membership(session, sent):
         f"({either}) IS FALSE",
         f"NOT (NOT {p} OR CAST({p} AS BOOLEAN))",
         f"NOT (CASE WHEN 1=1 THEN {p} ELSE FALSE END)",
+        f"NOT (CASE WHEN 4 > 3 THEN {p} ELSE TRUE END)",
+        f"NOT (CASE TRUE WHEN TRUE THEN {p} ELSE FALSE END)",
+        f"NOT (id = 0 OR {p} = (1 + 1 = 2))",
+        f"NOT ({p} OR NOT (CAST({p} AS BOOLEAN) AND TRUE))",
+        f"NOT ({p} OR NOT (CAST({p} AS BOOLEAN) OR FALSE))",
         f"NOT ({p} OR CAST({p} AS BOOLEAN) = FALSE)",
         f"NOT (CASE WHEN id > 0 THEN {p} ELSE {p} END)",
         f"NOT COALESCE(NULL, {p})",
@@ -3421,6 +3426,11 @@ def test_complementary_membership(session, sent):
     t.update({"x": F.expr(f"NOT COALESCE({p}, FALSE)")}, where=_array_json_condition(t)).execute()
     assert stored(session, "candidates") == [(1, True), (2, True), (3, None)]
     t.update({"x": F.expr(f"NOT (id<>2 AND {p}=(1=1))")}, where=_array_json_condition(t)).execute()
+    assert stored(session, "candidates") == [(1, False), (2, True), (3, None)]
+    # Spark factors the common id test before simplifying the two complements.
+    mixed = f"NOT (({p} OR id = 1) AND (id = 1 OR NOT CAST({p} AS BOOLEAN)))"
+    session._execute("UPDATE candidates SET x=NULL")
+    t.update({"x": F.expr(mixed)}, where=_array_json_condition(t)).execute()
     assert stored(session, "candidates") == [(1, False), (2, True), (3, None)]
     dst.merge(
         t,

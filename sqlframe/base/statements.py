@@ -29,6 +29,7 @@ from sqlglot.schema import MappingSchema
 
 from sqlframe.base.differences import (
     CASE_INSENSITIVE,
+    COMPARISONS,
     DIFFERENCE,
     IS_RIGHT,
     LONG_HEX,
@@ -853,6 +854,25 @@ def _get_unnest_arrays(select: exp.Select) -> t.List[exp.Expr]:
     return arrays
 
 
+def _integer_constant(value: exp.Expr) -> t.Optional[int]:
+    """Fold exact integer arithmetic only when even an INT would not overflow."""
+    value = value.unnest()
+    if value.is_int:
+        return int(value.to_py())
+    if not isinstance(value, (exp.Add, exp.Sub, exp.Mul)):
+        return None
+    left, right = _integer_constant(value.this), _integer_constant(value.expression)
+    if left is None or right is None:
+        return None
+    if isinstance(value, exp.Add):
+        result = left + right
+    elif isinstance(value, exp.Sub):
+        result = left - right
+    else:
+        result = left * right
+    return result if -(2**31) <= result < 2**31 else None
+
+
 def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
     """Fold only predicates whose truth is independent of types and rows."""
     value = value.unnest()
@@ -863,17 +883,17 @@ def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
         return None if test is None else not test
     if isinstance(value, exp.Cast) and value.to.is_type(exp.DataType.Type.BOOLEAN):
         return _boolean_constant(value.this)
-    if isinstance(value, (exp.EQ, exp.NEQ, exp.And, exp.Or)):
-        left, right = value.this.unnest(), value.expression.unnest()
-        if isinstance(value, (exp.EQ, exp.NEQ)) and left.is_int and right.is_int:
-            return (left.to_py() == right.to_py()) != isinstance(value, exp.NEQ)
-        a, b = _boolean_constant(left), _boolean_constant(right)
+    if compare := COMPARISONS.get(type(value)):
+        left, right = _integer_constant(value.this), _integer_constant(value.expression)
+        if left is not None and right is not None:
+            return compare(left, right)
+        a, b = _boolean_constant(value.this), _boolean_constant(value.expression)
         if a is not None and b is not None:
-            if isinstance(value, exp.And):
-                return a and b
-            if isinstance(value, exp.Or):
-                return a or b
-            return (a == b) != isinstance(value, exp.NEQ)
+            return compare(a, b)
+    if isinstance(value, (exp.And, exp.Or)):
+        a, b = _boolean_constant(value.this), _boolean_constant(value.expression)
+        if a is not None and b is not None:
+            return a and b if isinstance(value, exp.And) else a or b
     return None
 
 
@@ -885,6 +905,11 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
         isinstance(node, exp.Cast) and node.to.is_type(exp.DataType.Type.BOOLEAN)
     ):
         return node.this, False
+    if isinstance(node, (exp.And, exp.Or)):
+        identity = isinstance(node, exp.And)
+        for left, right in ((node.this, node.expression), (node.expression, node.this)):
+            if _boolean_constant(right) is identity:
+                return left, False
     if isinstance(node, (exp.EQ, exp.NEQ)) and not isinstance(node.parent, exp.Update):
         for left, right in ((node.this, node.expression), (node.expression, node.this)):
             if (test := _boolean_constant(right)) is not None:
@@ -897,10 +922,13 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
         test = _boolean_constant(node.this)
         if test is not None and (arm := node.args.get("true" if test else "false")):
             return arm, False
-    if isinstance(node, exp.Case) and node.this is None:
+    if isinstance(node, exp.Case):
         default = node.args.get("default")
         for branch in node.args["ifs"]:
-            test = _boolean_constant(branch.this)
+            condition = branch.this
+            if node.this is not None:
+                condition = exp.EQ(this=node.this.copy(), expression=condition.copy())
+            test = _boolean_constant(condition)
             if test is None:
                 if default is not None and all(b.args["true"] == default for b in node.args["ifs"]):
                     return default, False
@@ -942,6 +970,26 @@ def _predicate_key(node: exp.Expr) -> t.Tuple[exp.Expr, bool]:
     return node, inverted
 
 
+def _complements(parent: exp.Expr, membership: exp.Expr) -> bool:
+    """Spark can factor common terms before it simplifies a pair of complements."""
+    lhs, rhs = parent.this.unnest(), parent.expression.unnest()
+    a, reverse_a = _predicate_key(lhs)
+    b, reverse_b = _predicate_key(rhs)
+    if a == b and reverse_a != reverse_b:
+        return True
+    # (p OR q) AND (q OR NOT p) reduces to q. Only p and its
+    # complement disappear. The polarity of q still matters.
+    operation = exp.Or if isinstance(parent, exp.And) else exp.And
+    if not isinstance(lhs, operation) or not isinstance(rhs, operation):
+        return False
+    left = {_predicate_key(term) for term in lhs.flatten()}
+    right = {_predicate_key(term) for term in rhs.flatten()}
+    if len(left - right) != 1 or len(right - left) != 1:
+        return False
+    key, inverted = next(iter(left - right))
+    return (key, not inverted) in right - left and key == _predicate_key(membership)[0]
+
+
 def _membership_negated(node: exp.Expr) -> bool:
     """Trace an IN subquery through the surrounding Spark predicate.
 
@@ -949,14 +997,13 @@ def _membership_negated(node: exp.Expr) -> bool:
     and constant branches before pushing negation through AND and OR. Stop at
     consumers such as IS NULL and nonconstant CASE that observe the value.
     """
+    membership = node
     negated = False
     while (parent := node.parent) is not None:
         if isinstance(parent, exp.If) and isinstance(parent.parent, exp.Case):
             parent = parent.parent
         if isinstance(parent, (exp.And, exp.Or)):
-            a, reverse_a = _predicate_key(parent.this)
-            b, reverse_b = _predicate_key(parent.expression)
-            if a == b and reverse_a != reverse_b:
+            if _complements(parent, membership):
                 return False
         else:
             part = _predicate_input(parent)
