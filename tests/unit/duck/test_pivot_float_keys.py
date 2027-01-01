@@ -2594,3 +2594,56 @@ def test_sum_without_integral_digits(session, late, sign, cast):
     data = f"SELECT CAST('{value}' AS DECIMAL(38,38)) AS x, 1 AS y"
     q = f"SELECT * FROM t PIVOT({cast}(SUM(x) AS BIGINT) FOR y IN (1.0 AS a))"
     _assert_pivot_sum(session, q, data, late, 0, "BIGINT")
+
+
+def _check_pivot_aggregate(session, mode, rows, aggregates, expected, schema, overflow=None):
+    conn = session._conn
+    create = f"CREATE TABLE t AS SELECT * FROM (VALUES {rows}) v(x,y)"
+    if mode != "late":
+        conn.execute(create)
+        session.catalog.add_table("t", session.catalog.get_columns("t"))
+    query = f"SELECT * FROM t PIVOT({aggregates} FOR y IN (1.0 AS a))"
+    df = session.sql(query, dialect="spark", qualify=mode == "qualified")
+    statements = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
+    if mode == "late":
+        conn.execute(create)
+    if overflow:
+        with pytest.raises(duckdb.OutOfRangeException, match=overflow):
+            df.collect()
+    else:
+        result = df.collect()
+        assert list(map(tuple, result)) == [expected]
+        assert list(result[0].__fields__) == [name for name, _ in schema]
+    for sql in statements:
+        assert [col[:2] for col in conn.execute("DESCRIBE " + sql).fetchall()] == schema
+        if overflow:
+            with pytest.raises(duckdb.OutOfRangeException, match=overflow):
+                conn.execute(sql).fetchall()
+        else:
+            assert conn.execute(sql).fetchall() == [expected]
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "sibling, text",
+    [
+        ("FIRST('x')", "x"),
+        ("FIRST(CAST(x AS STRING))", "5"),
+        ("LAST(CAST(x AS STRING))", "5"),
+        ("FIRST(CAST(x AS STRING)) FILTER (WHERE x IS NOT NULL)", "5"),
+        ("MAX('x')", "x"),
+        ("FIRST(x)", None),
+    ],
+)
+def test_first_last_sibling_controls_sum_demand(session, mode, sibling, text):
+    # The unselected key overflows before the outer cast if SUM reads it.
+    rows = "(CAST('9223372036854775807' AS BIGINT), CAST(0 AS DOUBLE)), (1,0), (5,1)"
+    _check_pivot_aggregate(
+        session,
+        mode,
+        rows,
+        f"CAST(SUM(x) AS INT) AS s, {sibling} AS t",
+        (5, text),
+        [("a_s", "INTEGER"), ("a_t", "VARCHAR" if text else "BIGINT")],
+        overflow=None if text else "Overflow in HUGEINT addition",
+    )
