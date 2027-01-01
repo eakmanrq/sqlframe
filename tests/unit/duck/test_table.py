@@ -3094,3 +3094,26 @@ def test_malformed_json_object_keys(session, sent):
     t.delete((t.r[0] > 0) & (t.k[1] > 0) & ~(F.size(F.json_object_keys(t.j)) != 3)).execute()
     assert stored(session, "docs", "id") == [(1,), (3,), (4,), (5,)]
     assert sum(sql.startswith("DELETE") for sql in sent) == 1
+
+
+def test_newly_bound_sql_does_not_fall_back_to_unknown_lookup(session, sent):
+    session._execute("""
+        CREATE TABLE with_inputs(id INT, a INT[], m MAP(INT, INT), v DOUBLE,
+            ba BIGINT[], n DECIMAL(24, 2));
+        INSERT INTO with_inputs VALUES
+            (1,[30],MAP {1:1},9007199254740992,[7],0),
+            (2,[7],MAP {1:1},-9007199254740992,[7],999)
+    """)
+    t = session.table("with_inputs")
+    check_stopped(
+        session,
+        sent,
+        "with_inputs",
+        lambda: t.update(
+            {"n": F.round(F.expr("array_insert(ba, 1, floor(v))[0]") * 1)},
+            where=(t.a[0] == 30) & (t.m[1] == 1),
+        ),
+        "Can't tell if",
+    )
+    t.update({"n": F.expr("floor(v)")}, where=(t.a[0] == 30) & (t.m[1] == 1)).execute()
+    assert stored(session, "with_inputs", "id,n") == [(1, 9007199254740992), (2, 999)]
