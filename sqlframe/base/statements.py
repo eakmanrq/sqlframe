@@ -60,6 +60,7 @@ from sqlframe.base.lambdas import (
 from sqlframe.base.transforms import (
     CONTAINER_TYPES,
     ContainerTypeAnnotator,
+    _infer_type,
     add_parentheses,
     is_one_based_lookup,
 )
@@ -125,6 +126,14 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
             exp.RegexpSplit: texts,
         }
         if session._is_duckdb:
+            # An array extremum has the element type. ROUND of a DOUBLE
+            # still needs the DOUBLE-to-DECIMAL conversion, including for NaN.
+            for function in (exp.ArrayMin, exp.ArrayMax):
+                self.expression_metadata[function] = {
+                    "annotator": lambda annotator, expr: annotator._set_type(
+                        expr, _infer_type(annotator._get_content_types(expr)[0])
+                    )
+                }
             # SQLGlot merges the types of `x` and `path` in `x -> path`. For any `x`, DuckDB returns
             # JSON or, if the path has a wildcard, an array.
             for function in (exp.JSONExtract, exp.JSONExtractScalar):
