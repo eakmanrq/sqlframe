@@ -898,6 +898,14 @@ def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
         return None if test is None else not test
     if isinstance(value, exp.Cast) and value.to.is_type(exp.DataType.Type.BOOLEAN):
         return _boolean_constant(value.this)
+    if isinstance(value, exp.Coalesce):
+        # A non-null constant makes every following argument unreachable.
+        # A row-dependent argument can still be NULL, so don't skip it.
+        for arg in value.iter_expressions():
+            if not _null_operand(arg):
+                return _boolean_constant(arg)
+    if isinstance(value, (exp.Case, exp.If)) and (part := _predicate_input(value)):
+        return _boolean_constant(part[0])
     if compare := COMPARISONS.get(type(value)):
         left, right = _integer_constant(value.this), _integer_constant(value.expression)
         if left is not None and right is not None:
@@ -934,6 +942,8 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
         if len(args) == 1:
             return args[0], False
     if isinstance(node, exp.If):
+        if node.args["true"] == node.args.get("false"):
+            return node.args["true"], False
         test = _boolean_constant(node.this)
         if test is not None and (arm := node.args.get("true" if test else "false")):
             return arm, False
@@ -1037,7 +1047,7 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
     # Qualification on the copy makes a bare name and its visible qualified
     # form agree, without conflating equal names in different relations.
     columns = {typed_columns.get(id(c), c) for c in operand.find_all(exp.Column)}
-    if not columns:
+    if not columns or _boolean_constant(operand) is not None:
         return True
     if isinstance(operand, (exp.Or, exp.And)) and any(
         _boolean_constant(arg) is isinstance(operand, exp.Or) for arg in operand.flatten()
