@@ -1033,18 +1033,22 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 if (
                     isinstance(node, exp.ArrayRemove)
                     and (
-                        node.expression.is_type(exp.DataType.Type.DOUBLE)
+                        node.expression.is_type(*exp.DataType.FLOAT_TYPES)
                         or node.expression.meta.get("is_double")
                     )
                     and (elements := _array_inputs(node.this))
                     and all(isinstance(x, exp.Null) or _is_integer_result(x) for x in elements)
                     and (remove := node_map.get(id(node))) is not None
                 ):
-                    # LIST_FILTER compares in DOUBLE but otherwise returns
-                    # the original LONG elements. Spark widens the array too.
-                    remove.set(
-                        "this", exp.Cast(this=remove.this, to=exp.DataType.build("array<double>"))
+                    # LIST_FILTER otherwise keeps the original LONG elements.
+                    # Coerce before comparing as Spark also rounds to FLOAT
+                    # before removal when that is the common element type.
+                    target = (
+                        "array<float>"
+                        if node.expression.is_type(exp.DataType.Type.FLOAT)
+                        else "array<double>"
                     )
+                    remove.set("this", exp.Cast(this=remove.this, to=exp.DataType.build(target)))
             if (
                 isinstance(node, exp.ArrayContains)
                 and isinstance(node.this, exp.Array)
