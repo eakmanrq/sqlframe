@@ -13,5 +13,19 @@
   ],
   "ignorePaths": [
     "docs/**"
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["clickhouse/clickhouse-server"],
+      "matchUpdateTypes": ["minor", "patch", "digest", "pinDigest"],
+      "enabled": false
+    },
+    {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["clickhouse/clickhouse-server"],
+      "matchJsonata": ["isVulnerabilityAlert"],
+      "enabled": true
+    }
   ]
 }
