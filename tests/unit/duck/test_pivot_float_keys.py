@@ -2647,3 +2647,32 @@ def test_first_last_sibling_controls_sum_demand(session, mode, sibling, text):
         [("a_s", "INTEGER"), ("a_t", "VARCHAR" if text else "BIGINT")],
         overflow=None if text else "Overflow in HUGEINT addition",
     )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_count_sibling_checks_sum(session, mode, edge, step, cancel_first):
+    second = -step if cancel_first else step
+    rows = f"(CAST('{edge}' AS BIGINT), CAST(1 AS DOUBLE)), ({second},1), ({-second},1)"
+    _check_pivot_aggregate(
+        session,
+        mode,
+        rows,
+        "SUM(x) AS s, COUNT(*) AS n",
+        (edge, 3),
+        [("a_s", "BIGINT"), ("a_n", "BIGINT")],
+        overflow=None if cancel_first else "Overflow in HUGEINT addition",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+def test_count_sibling_checks_sum_type(session, mode):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST(3 AS BIGINT), CAST(1 AS DOUBLE))",
+        "COUNT(*) AS n, SUM(x) AS s",
+        (1, 3),
+        [("a_n", "BIGINT"), ("a_s", "BIGINT")],
+    )
