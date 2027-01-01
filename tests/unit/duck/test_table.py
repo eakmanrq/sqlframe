@@ -22,6 +22,7 @@ from tests.statement_checks import (
     READS_TYPES,
     check,
     check_floor_ceil,
+    check_indexed_long,
     check_integer_intermediates,
     check_mixed_rounding,
     check_refused,
@@ -29,6 +30,7 @@ from tests.statement_checks import (
     check_sibling_functions,
     check_stopped,
     check_unicode_like,
+    check_wide_double,
     get_statements,
     record_sql,
     stored,
@@ -2870,3 +2872,27 @@ def test_real_array_comparisons(session, sent):
         assert stored(session, "real_arrays") == [(1, False), (2, False), (3, None)]
     t.update({"x": t.fa == F.array(F.lit(0.5))}, where=w).execute()
     assert stored(session, "real_arrays") == [(1, False), (2, True), (3, None)]
+
+
+def test_indexed_long(session, sent):
+    check_indexed_long(session, sent, F)
+
+
+def test_wide_double(session, sent):
+    check_wide_double(session, sent, F)
+
+
+def test_indexed_long_predicate(session, sent):
+    session._execute("""
+        CREATE TABLE items(id INT, a INT[], m MAP(INT,INT), v DOUBLE[], b BIGINT);
+        INSERT INTO items VALUES (1,[30],MAP {1:1},[9007199254740992],9007199254740993),
+            (2,[30],MAP {1:1},[1],1), (3,[7],MAP {1:1},[1],1)
+    """)
+    t = session.table("items")
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    t.update({"b": F.lit(2)}, where=gate & (t.id == 2)).execute()
+    t.delete((t.a[0] == 30) & F.expr("transform(v, x -> floor(x))[0] = b")).execute()
+    assert stored(session, "items", "id") == [(1,), (2,), (3,)]
+    t.update({"b": F.lit(1)}, where=gate & (t.id == 2)).execute()
+    t.delete(gate & (F.transform(t.v, lambda v: F.ceil(v))[0] == t.b)).execute()
+    assert stored(session, "items", "id") == [(1,), (3,)]
