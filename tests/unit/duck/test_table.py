@@ -3094,11 +3094,15 @@ def test_stored_lambda_floor_ceil_native_results(session, sent, fn, expected):
     """)
     t = session.table("lambda_fc")
 
+    def direct():
+        # The final operation is an unscaled FLOOR or CEIL.
+        return fn(F.transform(t["a"], lambda x: x)[0])
+
     def value():
         return F.transform(t["a"], lambda x: fn(x))[0]
 
     sent.clear()
-    t.update({"out_d": value()}, where=t.id < 8).execute()
+    t.update({"out_d": direct()}, where=t.id < 8).execute()
     assert sum(sql.startswith("UPDATE") for sql in sent) == 1
     assert stored(session, "lambda_fc", "id, out_d") == [
         (1, 0),
@@ -3117,7 +3121,7 @@ def test_stored_lambda_floor_ceil_native_results(session, sent, fn, expected):
         sent.clear()
         with pytest.raises(duckdb.ConversionException):
             t.update(
-                {"txt": F.lit("changed"), "out_i": value()}, where=t.id.isin(1, bad_id)
+                {"txt": F.lit("changed"), "out_i": direct()}, where=t.id.isin(1, bad_id)
             ).execute()
         assert sum(sql.startswith("UPDATE") for sql in sent) == 1
         assert stored(session, "lambda_fc", "id, out_d, out_i, txt") == before
@@ -3126,6 +3130,18 @@ def test_stored_lambda_floor_ceil_native_results(session, sent, fn, expected):
         t.update({"txt": value()}, where=t.id < 8).execute()
     assert all(sql.startswith(READS_TYPES) for sql in sent)
     assert stored(session, "lambda_fc", "id, out_d, out_i, txt") == before
+
+    # Moving the function inside transform changes the element type to LONG.
+    # PySpark 4.3 ANSI off clamps it before either destination conversion.
+    sent.clear()
+    t.update({"out_d": value(), "out_i": value()}, where=t.id < 8).execute()
+    amounts = [0, 2**63 - 1, -(2**63), 2**63 - 1, -(2**63), expected, None, -1]
+    assert stored(session, "lambda_fc", "id, out_d, out_i") == [
+        (i, float(n) if n is not None else None, n) for i, n in enumerate(amounts, 1)
+    ]
+    t.delete((t.id < 8) & ((value() > 2**63 - 1) | (t.id == 6))).execute()
+    assert stored(session, "lambda_fc", "id") == [(i,) for i in (1, 2, 3, 4, 5, 7, 8)]
+    assert sum(sql.startswith(("UPDATE", "DELETE")) for sql in sent) == 2
 
 
 def test_sibling_functions(session, sent):
