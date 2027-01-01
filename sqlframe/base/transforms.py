@@ -3632,33 +3632,33 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     entries = _pivot_value_entries_with_consts(pivot)
     if entries is None:
         return
-    names = {
-        _pivot_public_name(pivot, item, label).lower()
-        for _, label, _ in entries[1]
-        for item in pivot.expressions
+    outputs = {
+        item: {_pivot_public_name(pivot, item, label).lower() for _, label, _ in entries[1]}
+        for item in expressions
     }
-    requested = {
-        _pivot_public_name(pivot, item, label).lower()
-        for _, label, _ in entries[1]
-        for item in values or sums
-    }
+    names = set().union(*outputs.values())
+    used = names
     if owner is not None and not owner.args.get("joins"):
-        # A projection that reads no strict bucket need not compute it.
         roots = [
             *owner.expressions,
             *(owner.args.get(k) for k in ("where", "having", "group", "order", "qualify")),
         ]
-        if not any(
-            isinstance(node, exp.Star)
-            and not isinstance(node.parent, exp.Count)
-            or isinstance(node, exp.Column)
-            and node.name.lower() in requested
-            for root in roots
-            if root is not None
-            for node in root.walk()
-        ):
+        columns_read = set()
+        for root in roots:
+            if root is None:
+                continue
+            for node in root.walk():
+                if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
+                    columns_read.update(names)
+                elif isinstance(node, exp.Column):
+                    columns_read.add(node.name.lower())
+        used = columns_read & names
+        if not any(outputs[item] & used for item in (*values, *sums)):
             return
 
+    # A cast and a separate SUM can both require checks, but only the
+    # cast's own outputs have its target type and narrowing bounds.
+    requested = outputs[value]
     source = parent.copy()
     source.set("pivots", None)
     group_alias = exp.TableAlias(this=exp.to_identifier(parent.alias_or_name or "_pivot_grouped"))
@@ -3720,9 +3720,13 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
                     )
                 )
                 required = exp.or_(numeric, exp.First(this=selected))
+    # Packing the results in one struct would otherwise evaluate even
+    # unreferenced siblings. Keep their slots without reading their values.
     grouped = [
         _checked_pivot_sums(cast.this if item is value else item.unalias(), pivot, input_guard)
-        for item in pivot.expressions
+        if outputs[item] & used
+        else exp.null()
+        for item in expressions
     ]
     if required is not None:
         index = expressions.index(value)
