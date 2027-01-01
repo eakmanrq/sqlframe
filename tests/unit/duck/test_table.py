@@ -3116,7 +3116,9 @@ def test_remove_keeps_unchanged_lookup(session, sent):
     assert sum(sql.startswith("DELETE") for sql in sent) == 1
 
 
-@pytest.mark.parametrize("operation", ["positive", "negative", "minimum"])
+@pytest.mark.parametrize(
+    "operation", ["positive", "negative", "minimum", "cast", "sql_floor", "sql_ceil"]
+)
 def test_rounded_arithmetic(session, sent, operation):
     check_rounded_arithmetic(session, sent, F, operation)
 
