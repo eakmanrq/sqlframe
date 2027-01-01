@@ -263,6 +263,11 @@ def _move_pivot_to_cte(
     select.set("reads_moved_pivot", True)
 
 
+def has_volatile_calls(expression: exp.Expr) -> bool:
+    """Unknown functions may also return distinct values on every call."""
+    return expression.find(exp.Anonymous, exp.Rand, exp.Randn, exp.Randstr, exp.Uuid) is not None
+
+
 def unnest_subqueries_without_pivots(expression: exp.Expr) -> exp.Expr:
     """
     Turn subqueries into joins, except for correlated ones that read a pivot.
