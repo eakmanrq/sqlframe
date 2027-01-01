@@ -210,6 +210,13 @@ class _BaseGroupedData(t.Generic[DF]):
                 # User column_expression for group by to avoid alias in group by
                 *[x.column_expression for x in self.group_by_cols]  # type: ignore
             ).select(*[x.expression for x in self.group_by_cols + cols], append=False)  # type: ignore
+            if not self.group_by_cols and self.session._is_duckdb:
+                from sqlglot import exp
+
+                # A global aggregation must return exactly one row, even if no aggregate function
+                # is projected (e.g. `df.agg(F.lit(1))`). Without an explicit `GROUP BY ()` DuckDB
+                # would treat such a projection as a plain select and return one row per input row.
+                expression.set("group", exp.Group(expressions=[exp.Tuple()]))
             group_by_cols = self.group_by_cols
         else:
             from sqlglot import exp

@@ -741,8 +741,60 @@ def last(col: ColumnOrName, ignorenulls: t.Optional[bool] = None) -> Column:
     return this
 
 
-@meta(unsupported_engines=["duckdb", "postgres", "bigquery", "snowflake", "redshift", "clickhouse"])
+@meta(unsupported_engines=["postgres", "bigquery", "snowflake", "redshift", "clickhouse"])
 def monotonically_increasing_id() -> Column:
+    """A column that generates monotonically increasing 64-bit integers.
+
+    The generated ID is guaranteed to be monotonically increasing and unique, but not
+    necessarily consecutive.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        unique, monotonically increasing 64-bit integer IDs.
+
+    Notes
+    -----
+    The function is non-deterministic because its result depends on the physical layout of
+    the data: no stable row-to-ID mapping or correspondence with an ``orderBy`` sort order is
+    guaranteed.
+
+    The generated values are engine specific. On Spark the current implementation puts the
+    partition ID in the upper 31 bits and the record number within each partition in the lower
+    33 bits, assuming fewer than 1 billion partitions with fewer than 8 billion records each.
+    On DuckDB the values are computed as ``ROW_NUMBER() OVER () - 1`` and are therefore
+    consecutive and start at 0. DuckDB does not allow window functions in ``WHERE`` clauses, so
+    add the column with ``withColumn`` first and filter on the resulting column afterwards.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> spark.range(0, 10, 1, 2).select(
+    ...     "*",
+    ...     sf.spark_partition_id(),
+    ...     sf.monotonically_increasing_id()).show()
+    +---+--------------------+-----------------------------+
+    | id|SPARK_PARTITION_ID()|monotonically_increasing_id()|
+    +---+--------------------+-----------------------------+
+    |  0|                   0|                            0|
+    |  1|                   0|                            1|
+    |  2|                   0|                            2|
+    |  3|                   0|                            3|
+    |  4|                   0|                            4|
+    |  5|                   1|                   8589934592|
+    |  6|                   1|                   8589934593|
+    |  7|                   1|                   8589934594|
+    |  8|                   1|                   8589934595|
+    |  9|                   1|                   8589934596|
+    +---+--------------------+-----------------------------+
+    """
+    from sqlframe.base.function_alternatives import monotonically_increasing_id_from_row_number
+
+    session = _get_session()
+
+    if session._is_duckdb:
+        return monotonically_increasing_id_from_row_number()
+
     return Column.invoke_anonymous_function(None, "MONOTONICALLY_INCREASING_ID")
 
 

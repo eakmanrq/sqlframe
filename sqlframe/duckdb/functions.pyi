@@ -168,6 +168,7 @@ from sqlframe.base.functions import min as min
 from sqlframe.base.functions import min_by as min_by
 from sqlframe.base.functions import minute as minute
 from sqlframe.base.functions import mode as mode
+from sqlframe.base.functions import monotonically_increasing_id as monotonically_increasing_id
 from sqlframe.base.functions import month as month
 from sqlframe.base.functions import months_between as months_between
 from sqlframe.base.functions import nanvl as nanvl
