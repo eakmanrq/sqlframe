@@ -3336,13 +3336,12 @@ def _pivot_sum_literals(pivot: exp.Pivot) -> None:
         if not value.find(exp.Sum):
             continue
         expression = value.transform(literal)
-        # A bare DECIMAL sum widens by ten digits. Preserve the native
-        # domain if binding or the full precision is not known here.
+        # A bare DECIMAL sum widens by ten digits. A capped sum already
+        # has the native precision of 38. Wrapping it in a result cast
+        # would hide it from the ordered accumulator below.
         arg = expression.this if isinstance(expression, exp.Filter) else expression
-        if isinstance(arg, exp.Sum) and (spec := shape(arg.this)) and spec[2]:
-            expression = exp.Cast(
-                this=expression, to=_decimal_dtype(min(38, spec[0] + 10), spec[1])
-            )
+        if isinstance(arg, exp.Sum) and (spec := shape(arg.this)) and spec[2] and spec[0] <= 28:
+            expression = exp.Cast(this=expression, to=_decimal_dtype(spec[0] + 10, spec[1]))
         value.replace(expression)
 
 
@@ -3355,13 +3354,19 @@ def _pivot_integral_operand(node: exp.Expr, pivot: exp.Pivot) -> t.Optional[bool
             None if kind in (None, exp.DataType.Type.DECIMAL) else kind in _PIVOT_SIGNED_INT_ORDER
         )
     if isinstance(node, exp.Cast):
-        return node.to.this in _PIVOT_SIGNED_INT_ORDER
+        # Resolve DECIMAL precision and scale from the cast result, just
+        # as for a bound column. Its input may have a different domain.
+        return (
+            None
+            if node.to.this == exp.DataType.Type.DECIMAL
+            else node.to.this in _PIVOT_SIGNED_INT_ORDER
+        )
     if node.is_int:
         number = eval_pivot_constant(node)
         return number is not None and number.kind == "int"
     if isinstance(node, (exp.Abs, exp.Neg, exp.Nullif)):
         return _pivot_integral_operand(node.this, pivot)
-    if isinstance(node, (exp.Add, exp.Sub, exp.Mul)):
+    if isinstance(node, (exp.Add, exp.Sub, exp.Mul, exp.IntDiv)):
         children = [node.this, node.expression]
     elif isinstance(node, (exp.Coalesce, exp.Greatest, exp.Least)):
         children = [node.this, *node.expressions]
