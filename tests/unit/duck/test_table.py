@@ -3887,7 +3887,8 @@ def test_rounded_transform_elements(session, sent, lookup, operation):
 
 @pytest.mark.parametrize("lookup", [False, True])
 @pytest.mark.parametrize("parsed", [False, True])
-def test_remove_after_identity_transform(session, sent, lookup, parsed):
+@pytest.mark.parametrize("inside", [False, True])
+def test_remove_at_transform_boundary(session, sent, lookup, parsed, inside):
     session._execute("""
         CREATE TABLE prices(id INT, a INT[], m MAP(INT, INT), ba BIGINT[], n DECIMAL(24,2));
         INSERT INTO prices SELECT id, [IF(id=5, 7, 30)], MAP {1:1}, [b], NULL
@@ -3895,11 +3896,18 @@ def test_remove_after_identity_transform(session, sent, lookup, parsed):
                      (3, -9007199254740991), (4, -9007199254740997), (5, 42)) AS pairs(id,b)
     """)
     t = session.table("prices")
-    value = (
-        F.expr("round(array_remove(transform(ba, x -> x), cast(0 as double))[0] * 1)")
-        if parsed
-        else F.round(F.array_remove(F.transform(t.ba, lambda x: x), 0.0)[0] * 1)
-    )
+    if inside:
+        value = (
+            F.expr("round(transform(ba, x -> array_remove(array(x), cast(0 as double))[0])[0] * 1)")
+            if parsed
+            else F.round(F.transform(t.ba, lambda x: F.array_remove(F.array(x), 0.0)[0])[0] * 1)
+        )
+    else:
+        value = (
+            F.expr("round(array_remove(transform(ba, x -> x), cast(0 as double))[0] * 1)")
+            if parsed
+            else F.round(F.array_remove(F.transform(t.ba, lambda x: x), 0.0)[0] * 1)
+        )
     gate = (t.a[0] == 30) & (t.m[1] == 1) if lookup else t.id != 5
     if SQLGLOT_VERSION < (30, 34):
         check_stopped(
