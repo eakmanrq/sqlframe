@@ -1016,6 +1016,32 @@ def _is_ascii(value: t.Optional[exp.Expr]) -> bool:
     )
 
 
+def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
+    """Trace a scalar lookup back to the expressions that determine its element type.
+
+    All elements of a constructor contribute to its common type, even with
+    a constant index. A transform contributes its body, never its input array.
+    """
+    if not isinstance(value, exp.Bracket) or len(value.expressions) != 1:
+        return []
+    if isinstance(value.expressions[0], exp.Slice):
+        return []
+    source = value.this.unnest()
+    arrays = _indexed_values(source) if isinstance(source, exp.Bracket) else [source]
+    results: t.List[exp.Expr] = []
+    for array in arrays:
+        array = array.unnest()
+        if isinstance(array, exp.Array):
+            results.extend(array.expressions)
+        elif isinstance(array, exp.Transform) and isinstance(array.expression, exp.Lambda):
+            results.append(array.expression.this)
+        else:
+            return []
+    if not any(item.find(exp.Floor, exp.Ceil, exp.Round) for item in results):
+        return []
+    return results
+
+
 def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
     """
     Get what a cast reads, which is the same with a cast to text in between.
@@ -1026,18 +1052,6 @@ def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
     value = value.unnest()
     while isinstance(value, exp.Cast) and value.is_type(*TEXTS):
         value = value.this.unnest()
-    # A lookup in transform(..., x -> floor(x)) has a floating type, but each
-    # result is whole. Keep the rounding expression for both integer and text checks.
-    if (
-        isinstance(value, exp.Bracket)
-        and len(value.expressions) == 1
-        and not isinstance(value.expressions[0], exp.Slice)
-        and isinstance(transform := value.this.unnest(), exp.Transform)
-        and isinstance(transform.expression, exp.Lambda)
-        and _is_whole(result := transform.expression.this.unnest())
-        and any(isinstance(x, (exp.Floor, exp.Ceil, exp.Round)) for x in _get_operands(result))
-    ):
-        return [result]
     if isinstance(value, exp.Column):
         select = value.find_ancestor(exp.Select)
         from_ = select.args.get("from_") if select else None
@@ -1053,6 +1067,8 @@ def _get_operands(number: exp.Expr) -> t.Iterator[exp.Expr]:
     """Get a number and all numbers that it's calculated from."""
     number = number.unnest()
     yield number
+    for item in _indexed_values(number):
+        yield from _get_operands(item)
     types = (TYPE.DATE, TYPE.DECIMAL, *INTEGERS, *exp.DataType.FLOAT_TYPES, TYPE.UNKNOWN)
     if isinstance(number, RETURNS_OPERAND) and (not number.type or number.is_type(*types)):
         for operand in _result_inputs(number):
@@ -1077,6 +1093,8 @@ def _is_integer_result(value: exp.Expr) -> bool:
         return _is_whole(value) and not _rounding_input(value).is_type(TYPE.DECIMAL)
     if isinstance(value, exp.Round):
         return _is_whole(value) and _is_integer_result(_rounding_input(value))
+    if args := _indexed_values(value):
+        return all(isinstance(x, exp.Null) or _is_integer_result(x) for x in args)
     if isinstance(value, (*CHOOSES, exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)):
         args = _result_inputs(value)
         return bool(args) and all(isinstance(x, exp.Null) or _is_integer_result(x) for x in args)
@@ -1124,6 +1142,8 @@ def _is_whole(value: t.Optional[exp.Expr]) -> bool:
     value = value.unnest()
     if isinstance(value, exp.Div):
         return False
+    if items := _indexed_values(value):
+        return all(isinstance(x, exp.Null) or _is_whole(x) for x in items)
     if isinstance(value, (exp.Ceil, exp.Floor, exp.Round, exp.Sign)):
         return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
     if isinstance(value, (exp.StrToTime, exp.StrToUnix)):

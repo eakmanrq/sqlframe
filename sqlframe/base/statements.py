@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import typing as t
 
-from sqlglot import exp
+from sqlglot import exp, parse_one
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import OptimizeError, ParseError, SchemaError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
@@ -40,6 +40,7 @@ from sqlframe.base.differences import (
     _get_cast_values,
     _get_duckdb_version,
     _get_operands,
+    _indexed_values,
     _is_double,
     _is_integer_result,
     _is_rounded_float,
@@ -155,6 +156,17 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
             # The engine decides what it makes of, for example, an array and JSON. DuckDB returns
             # an array for max(x, 2).
             self._set_type(expression, UNKNOWN)
+        return expression
+
+    def _annotate_array(self, expression: exp.Array) -> exp.Array:
+        super()._annotate_array(expression)
+        # Older SQLGlot can lose the constructor's type when its single
+        # element has an unknown type. The lookup still reads an array.
+        if not expression.is_type(ARRAY) and expression.find(*_ROUNDING):
+            self._set_type(
+                expression,
+                _array_of(self._merge_data_types([item.type for item in expression.expressions])),
+            )
         return expression
 
     def _annotate_bracket(self, expression: exp.Bracket) -> exp.Bracket:
@@ -836,6 +848,68 @@ def _get_unnest_arrays(select: exp.Select) -> t.List[exp.Expr]:
     return arrays
 
 
+def _membership_negated(node: exp.Expr) -> bool:
+    """Trace the polarity of an IN subquery through Spark's boolean predicates.
+
+    A NULL match satisfies neither IN nor NOT IN. Push the enclosing negation
+    down through AND and OR before choosing the fallback for this leaf. Stop
+    at consumers such as IS NULL and CASE, which observe the boolean value.
+    """
+    negated = False
+    while (parent := node.parent) is not None:
+        if isinstance(parent, exp.Not):
+            negated = not negated
+        elif isinstance(parent, (exp.EQ, exp.NEQ)) and not isinstance(parent.parent, exp.Update):
+            other = parent.expression if node is parent.this else parent.this
+            literal = other.unnest()
+            if not isinstance(literal, exp.Boolean):
+                break
+            if literal.this == isinstance(parent, exp.NEQ):
+                negated = not negated
+        elif isinstance(parent, (exp.And, exp.Or)):
+            # Spark simplifies complementary predicates before turning an
+            # IN subquery into an existence check.
+            a, b = parent.this.unnest(), parent.expression.unnest()
+            if (isinstance(a, exp.Not) and a.this.unnest() == b) or (
+                isinstance(b, exp.Not) and b.this.unnest() == a
+            ):
+                return False
+        elif not isinstance(parent, exp.Paren) and not (
+            isinstance(parent, exp.Cast) and parent.to.is_type(exp.DataType.Type.BOOLEAN)
+        ):
+            break
+        node = parent
+    return negated
+
+
+def _type_null_projections(
+    query: exp.Expr, dtype: exp.DataType, node_map: t.Dict[int, exp.Expr]
+) -> None:
+    """Keep untyped NULLs from becoming text on either side of a set operation."""
+    query = query.unnest()
+    if isinstance(query, exp.SetOperation):
+        _type_null_projections(query.this, dtype, node_map)
+        _type_null_projections(query.expression, dtype, node_map)
+    elif isinstance(query, exp.Select) and len(query.expressions) == 1:
+        item = query.expressions[0].unalias()
+        if isinstance(item, exp.Null) or item.is_type(exp.DataType.Type.NULL):
+            original = node_map.get(id(item))
+            if original is None or _is_star_projection(original):
+                raise _refuse(
+                    "Postgres cannot verify the array type of a NULL projection in IN. "
+                    "Cast the subquery value to the array type explicitly."
+                )
+            original.replace(exp.Cast(this=original.copy(), to=dtype.copy()))
+        elif isinstance(item, exp.Column) and not query.args.get("joins"):
+            from_ = query.args.get("from_")
+            if from_ and isinstance(from_.this, exp.Subquery):
+                source = from_.this
+                if not item.table or item.table == source.alias:
+                    inner = source.unnest()
+                    if len(inner.selects) == 1 and inner.selects[0].alias_or_name == item.name:
+                        _type_null_projections(inner, dtype, node_map)
+
+
 def _protect_postgres_multidimensional(
     checks: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr]]],
     json_chains: t.Dict[
@@ -1056,26 +1130,8 @@ def _protect_postgres_multidimensional(
             if isinstance(node, exp.In) and node.args.get("query") and node.this.is_type(ARRAY):
                 membership = node_map.get(id(node))
                 if membership is not None:
-                    # A standalone SELECT NULL defaults to text in PostgreSQL.
-                    query = membership.args["query"].unnest()
-                    if isinstance(query, exp.Select) and len(query.expressions) == 1:
-                        item = query.expressions[0].unalias()
-                        if isinstance(item, exp.Null) and node.this.type:
-                            item.replace(exp.Cast(this=item.copy(), to=node.this.type.copy()))
-                    # Spark filters unknowns after resolving the polarity of
-                    # IN / NOT IN, including a negation of the predicate.
-                    while isinstance(wrapper := membership.parent, (exp.Not, exp.Paren)):
-                        membership = wrapper
-                    parent = membership.parent
-                    if (
-                        isinstance(parent, (exp.EQ, exp.NEQ))
-                        and (
-                            isinstance(parent.this, exp.Boolean)
-                            or isinstance(parent.expression, exp.Boolean)
-                        )
-                        and not isinstance(parent.parent, exp.Update)
-                    ):
-                        membership = parent
+                    if node.this.type:
+                        _type_null_projections(node.args["query"], node.this.type, node_map)
                     memberships.append(membership)
 
             # Collect Postgres array operands needing `(arr)[:]` rebasing for non-1 lower bounds.
@@ -1259,8 +1315,10 @@ def _protect_postgres_multidimensional(
         _rebase_select_projection(prep_proj)
     for prep_expr in reversed(rebase_exprs):
         prep_expr.replace(_rebase_pg_array(prep_expr))
-    for predicate in reversed(memberships):
-        predicate.replace(exp.Coalesce(this=predicate.copy(), expressions=[exp.false()]))
+    predicates = [(predicate, _membership_negated(predicate)) for predicate in memberships]
+    for predicate, negated in reversed(predicates):
+        fallback = exp.true() if negated else exp.false()
+        predicate.replace(exp.Coalesce(this=predicate.copy(), expressions=[fallback]))
 
 
 def _rewrite_char_class(
@@ -1464,6 +1522,17 @@ def _widen_real_arrays(node: exp.Expr, node_map: t.Dict[int, exp.Expr]) -> None:
     node.meta["widened_arrays"] = True
 
 
+def _array_is_compared(value: exp.Expr) -> bool:
+    """Whether a result supplies an array element to a comparison before indexing."""
+    while isinstance(parent := value.parent, (exp.Paren, exp.Array, exp.Lambda, exp.Transform)):
+        value = parent
+    if isinstance(parent, exp.EQ) and isinstance(parent.parent, exp.Update):
+        return False
+    return isinstance(parent, (exp.Predicate, exp.ArrayContains)) or (
+        isinstance(parent, exp.Anonymous) and parent.name.upper() == "ANY"
+    )
+
+
 def _outside_long(value: exp.Expr) -> exp.Expr:
     return exp.or_(
         exp.LT(this=value.copy(), expression=exp.Literal.number(-(2**63))),
@@ -1483,7 +1552,7 @@ def _exact_floor_operands(statement: exp.Expr, targets: t.Dict[int, exp.DataType
         for i, value in enumerate(_get_values(statement))
         if i in targets
     }
-    for case in list(statement.find_all(exp.Case)):
+    for case in reversed(list(statement.find_all(exp.Case, exp.Bracket))):
         if not case.meta.get("floor_long"):
             continue
         result: exp.Expr = case
@@ -1499,9 +1568,9 @@ def _exact_floor_operands(statement: exp.Expr, targets: t.Dict[int, exp.DataType
             result = parent
         elif not calculated and (
             id(result) in types
-            or isinstance(
-                parent, (exp.Cast, exp.Alias, exp.Tuple, exp.Lambda, exp.Select, exp.Array)
-            )
+            or isinstance(parent, (exp.Cast, exp.Alias, exp.Tuple, exp.Select))
+            or isinstance(parent, (exp.Array, exp.Lambda))
+            and not _array_is_compared(case)
             or isinstance(parent, exp.EQ)
             and isinstance(parent.parent, exp.Update)
         ):
@@ -1521,6 +1590,64 @@ def _exact_floor_operands(statement: exp.Expr, targets: t.Dict[int, exp.DataType
         expression.replace(
             exp.Case(ifs=[exp.If(this=exp.or_(*outside), true=native)], default=exact)
         )
+
+
+def _wide_rounded_double(value: exp.Expr, postgres: bool) -> exp.Expr:
+    """Convert a whole DOUBLE outside BIGINT using the PySpark 4.3 / Java 17 reference.
+
+    The predecessor of 1 is 1 - 2**-53. Multiplying by it steps a normal
+    binary64 magnitude down by one representable value, including at powers
+    of two. Find the coarsest decimal rounding strictly inside half that gap.
+    Only two steps are needed: the powers of ten above and below the gap.
+    """
+    measure = """
+        SELECT x, ABS(x - x * CAST('0.9999999999999999' AS DOUBLE PRECISION)) AS spacing
+        FROM (SELECT :amount AS x) AS input_value
+    """
+    if postgres:
+        # The significand fits BIGINT. Rebuild the power-of-two factor in
+        # NUMERIC without passing through extra_float_digits or a float cast.
+        conversion = """
+            SELECT CASE WHEN ABS(n - ROUND(n, -digits)) < spacing / 2
+                        THEN ROUND(n, -digits) ELSE ROUND(n, 1 - digits) END
+            FROM (
+                SELECT CAST(x / spacing AS BIGINT)
+                           * POWER(CAST(2 AS NUMERIC), CAST(ROUND(LN(spacing) / LN(2)) AS INT)) AS n,
+                       CAST(FLOOR(LN(spacing) / LN(10)) AS INT) + 1 AS digits, spacing
+                FROM ({measure}) AS measured
+            ) AS parts
+        """
+    else:
+        # DuckDB 1.2 rounds HUGEINT through DOUBLE with a variable scale.
+        # Use integer remainders at both scales instead.
+        conversion = """
+            SELECT CAST(SIGN(x) AS BIGINT) * (n +
+                CASE WHEN r * 2 < spacing THEN -r
+                     WHEN (10 * step - r) * 2 < spacing THEN 10 * step - r
+                     WHEN (r % step) * 2 < step THEN -(r % step)
+                     ELSE step - (r % step) END)
+            FROM (
+                SELECT x, n, spacing, step, n % (step * 10) AS r
+                FROM (
+                    SELECT x, CAST(ABS(x) AS HUGEINT) AS n, spacing,
+                        CAST(POWER(10, FLOOR(LOG10(spacing))) AS HUGEINT) AS step
+                    FROM ({measure}) AS measured
+                ) AS whole
+            ) AS parts
+        """
+    # A correlated scalar subquery evaluates the operand in its own scope
+    # and lets the arithmetic reuse it without copying the user's expression.
+    query = parse_one(conversion.format(measure=measure), read="postgres" if postgres else "duckdb")
+    # DuckDB can bind a column in :amount to its own SELECT alias.
+    names = {item.name.lower() for item in value.find_all(exp.Identifier)}
+    alias = "x"
+    while alias in names:
+        alias += "_"
+    if alias != "x":
+        for item in query.find_all(exp.Identifier):
+            if item.name == "x":
+                item.set("this", alias)
+    return exp.Subquery(this=exp.replace_placeholders(query, amount=value))
 
 
 def _as_decimal(
@@ -1557,25 +1684,46 @@ def _as_decimal(
             ],
             default=exact,
         )
-    # Beyond BIGINT the engines' shortest DOUBLE text preserves the significant
-    # digits used by Spark ROUND. FLOOR and CEIL keep the native conversion.
-    wide = exp.cast(amount.copy(), "text") if as_double else amount
+    wide: exp.Expr = amount.copy()
+    precision, *scale = (int(arg.name) for arg in target.expressions)
+    if as_double and precision - (scale[0] if scale else 0) >= 19:
+        # DuckDB can evaluate scalar subqueries on rows outside the CASE arm.
+        # Only let the subquery see finite, wide values that fit HUGEINT.
+        finite = exp.LT(
+            this=exp.Abs(this=amount.copy()),
+            expression=exp.cast(exp.Literal.string("1e38"), "double"),
+        )
+        operand = exp.Case(
+            ifs=[exp.If(this=exp.and_(finite.copy(), _outside_long(amount)), true=amount.copy())]
+        )
+        rounded = _wide_rounded_double(operand, postgres)
+        wide = exp.Case(
+            ifs=[exp.If(this=finite, true=convert(this=rounded, to=target.copy()))],
+            default=convert(this=amount.copy(), to=target.copy()),
+        )
+    # Spark stores NULL for a non-finite rounded DOUBLE. Only FLOOR
+    # and CEIL keep the native conversion for infinite inputs.
+    special: exp.Expr = exp.EQ(
+        this=amount.copy(), expression=exp.cast(exp.Literal.string("NaN"), "double")
+    )
+    if as_double:
+        special = exp.or_(
+            special,
+            exp.EQ(
+                this=exp.Abs(this=amount.copy()),
+                expression=exp.cast(exp.Literal.string("Infinity"), "double"),
+            ),
+        )
     converted = exp.Case(
         ifs=[
             exp.If(this=in_range, true=convert(this=whole, to=target.copy())),
-            exp.If(
-                this=exp.EQ(
-                    this=amount.copy(), expression=exp.cast(exp.Literal.string("NaN"), "double")
-                ),
-                true=exp.Null(),
-            ),
+            exp.If(this=special, true=exp.Null()),
         ],
         default=convert(this=wide, to=target.copy()),
     )
     if safe and postgres:
         # Postgres renders TRY_CAST as CAST. Whole values need no fractional
         # rounding, so guard the open precision interval before attempting it.
-        precision, *scale = (int(arg.name) for arg in target.expressions)
         limit = 10 ** (precision - (scale[0] if scale else 0))
         fits = exp.and_(
             exp.GT(this=amount.copy(), expression=exp.Literal.number(-limit)),
@@ -1633,9 +1781,21 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         # DuckDB doesn't need them for these.
         if not (session._is_duckdb and isinstance(lookup.this, (exp.Case, exp.Cast))):
             add_parentheses(lookup)
+    # Older generators can already emit the right index for an array,
+    # while still comparing its LONG elements as DOUBLE. Include those
+    # lookups even when the rendered position doesn't change.
+    rounded_elements = bool(lookups) and (
+        any(_indexed_values(lookup) for lookup in lookups)
+        or any(
+            _array_is_compared(array) and array.find(exp.Floor, exp.Ceil)
+            for array in prepared.find_all(exp.Array, exp.Transform)
+        )
+    )
     # These statements failed or were wrong before, so there is no earlier result to keep.
-    is_new = had_ambiguous_parameter(prepared, session.input_dialect) or (
-        prepared != statement and to_sql(prepared) != to_sql(statement)
+    is_new = (
+        rounded_elements
+        or had_ambiguous_parameter(prepared, session.input_dialect)
+        or (prepared != statement and to_sql(prepared) != to_sql(statement))
     )
 
     unbound = statement.meta.get(UNBOUND_UPDATE_COLUMN)
@@ -1743,6 +1903,11 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 prepared_node = node_map.get(id(node))
                 if prepared_node is not None and not isinstance(prepared_node.parent, exp.Cast):
                     float_rewrites[id(prepared_node)] = prepared_node
+            if isinstance(node, exp.Bracket) and _indexed_values(node) and _is_integer_result(node):
+                # Keep native values inside the container. Convert the element
+                # where it is consumed, outside the scope of a lambda parameter.
+                if (element := node_map.get(id(node))) is not None:
+                    element.meta["floor_long"] = True
             if isinstance(node, _ROUNDING) and _is_whole(node):
                 keep_integer = _is_integer_result(_rounding_input(node))
                 operand = _rounding_input(node)
@@ -1825,6 +1990,21 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                                     )
             if session._is_duckdb:
                 _widen_real_arrays(node, node_map)
+            if (
+                isinstance(node, exp.ArrayContains)
+                and isinstance(node.this, exp.Array)
+                and len(node.this.expressions) == 1
+                and _is_integer_result(item := node.this.expressions[0])
+                and item.find(exp.Floor, exp.Ceil)
+                and _is_integer_result(node.expression)
+                and isinstance(original := node_map.get(id(node)), exp.ArrayContains)
+            ):
+                # For one element Spark uses nullable equality. DuckDB's
+                # array_contains would return false for [NULL] instead.
+                original.replace(
+                    exp.EQ(this=original.this.expressions[0], expression=original.expression)
+                )
+                node = exp.EQ(this=item.copy(), expression=node.expression.copy())
             difference = get_difference(node, session, condition)
             if difference:
                 display = node_map.get(id(node), node)
@@ -1959,7 +2139,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         assignments = _get_values(prepared)
         for index, (target, rounded) in decimal_targets.items():
             value = assignments[index]
-            value.replace(_as_decimal(value, target, rounded))
+            value.replace(_as_decimal(value, target, rounded, postgres=session._is_postgres))
     return prepared
 
 
