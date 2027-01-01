@@ -22,6 +22,7 @@ from tests.statement_checks import (
     READS_TYPES,
     check,
     check_floor_ceil,
+    check_indexed_long,
     check_integer_intermediates,
     check_mixed_rounding,
     check_refused,
@@ -29,6 +30,7 @@ from tests.statement_checks import (
     check_sibling_functions,
     check_stopped,
     check_unicode_like,
+    check_wide_double,
     get_statements,
     record_sql,
     stored,
@@ -3355,3 +3357,104 @@ def test_exact_in_stored_transform(session, sent):
             (2, False, 1 - 2**53),
             (3, None, None),
         ]
+
+
+def test_indexed_long(session, sent):
+    check_indexed_long(session, sent, F)
+
+
+def test_wide_double(session, sent):
+    check_wide_double(session, sent, F)
+
+
+def test_indexed_long_predicate(session, sent):
+    session._execute("""
+        CREATE TABLE items(id INT, a INT[], m MAP(INT,INT), v DOUBLE[], b BIGINT);
+        INSERT INTO items VALUES (1,[30],MAP {1:1},[9007199254740992],9007199254740993),
+            (2,[30],MAP {1:1},[1],1), (3,[7],MAP {1:1},[1],1)
+    """)
+    t = session.table("items")
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    t.update({"b": F.lit(2)}, where=gate & (t.id == 2)).execute()
+    t.delete((t.a[0] == 30) & F.expr("transform(v, x -> floor(x))[0] = b")).execute()
+    assert stored(session, "items", "id") == [(1,), (2,), (3,)]
+    t.update({"b": F.lit(1)}, where=gate & (t.id == 2)).execute()
+    t.delete(gate & (F.transform(t.v, lambda v: F.ceil(v))[0] == t.b)).execute()
+    assert stored(session, "items", "id") == [(1,), (3,)]
+
+
+def test_indexed_long_in_stored_transform(session, sent):
+    session._execute("""
+        CREATE TABLE amounts(id INT, v DOUBLE[], b BIGINT, n DECIMAL(24,2), x BOOLEAN);
+        INSERT INTO amounts VALUES
+            (1,[9007199254740992],9007199254740993,NULL,NULL),
+            (2,[-9007199254740992],-9007199254740993,NULL,NULL),
+            (3,[576460752303423616],1,NULL,NULL),
+            (4,[9223372036854774784],1,NULL,NULL),
+            (5,[1],1,NULL,NULL)
+    """)
+    t = session.table("amounts")
+    for value in (
+        F.transform(t.v, lambda x: F.floor(x))[0],
+        F.expr("transform(v,x -> ceil(x))[0]"),
+    ):
+        for predicate in (
+            value.copy() == t.b,
+            t.b == value.copy(),
+            value.copy().isin(2**53 + 1, -(2**53 + 1)),
+        ):
+            t.update({"x": predicate, "n": F.round(value.copy() * 1)}, where=t.id < 5).execute()
+            assert stored(session, "amounts", "id,n,x") == [
+                (1, 2**53, False),
+                (2, -(2**53), False),
+                (3, 576460752303423616, False),
+                (4, 9223372036854774784, False),
+                (5, None, None),
+            ]
+
+    t.update(
+        {"n": F.round(F.transform(t.v, lambda x: F.floor(x) + t.id)[0] * 1)}, where=t.id < 5
+    ).execute()
+    assert stored(session, "amounts", "id,n") == [
+        (1, 2**53 + 1),
+        (2, -(2**53) + 2),
+        (3, 576460752303423619),
+        (4, 9223372036854774788),
+        (5, None),
+    ]
+
+
+def test_merge_with_indexed_lambda_parameter(session, sent):
+    skip_without_merge()
+    session._execute("""
+        CREATE TABLE measure_source(id INT, a INT[], m MAP(INT,INT), v DOUBLE[], x DOUBLE, b BIGINT);
+        INSERT INTO measure_source VALUES
+            (1,[30],MAP {1:1},[9007199254740992],1,9007199254740993),
+            (2,[30],MAP {1:1},[2],1,2), (3,[7],MAP {1:1},[1],1,1);
+        CREATE TABLE measure_target(id INT, n DECIMAL(24,2), z BOOLEAN);
+        INSERT INTO measure_target VALUES (1,NULL,NULL), (3,NULL,NULL)
+    """)
+    t, dst = session.table("measure_source"), session.table("measure_target")
+
+    def assignment():
+        return {
+            "n": F.round(F.transform(t.v, lambda x: F.floor(x))[0] * 1),
+            "z": F.transform(t.v, lambda x: F.ceil(x))[0] == t.b,
+        }
+
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    sent.clear()
+    dst.merge(
+        t,
+        dst.id == t.id,
+        [
+            WhenMatched(gate.copy()).update(assignment()),
+            WhenNotMatched(gate.copy()).insert({"id": t.id, **assignment()}),
+        ],
+    ).execute()
+    assert sum(q.startswith("MERGE") for q in sent) == 1
+    assert stored(session, "measure_target", "id,n,z") == [
+        (1, 2**53, False),
+        (2, 2, True),
+        (3, None, None),
+    ]

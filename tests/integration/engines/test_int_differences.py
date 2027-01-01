@@ -21,6 +21,7 @@ from sqlglot.schema import MappingSchema
 
 from sqlframe.base.differences import (
     SQLGLOT_VERSION,
+    _is_integer_result,
     get_difference,
     get_unverified_function_difference,
     mark_positions_of_lambdas,
@@ -2226,3 +2227,22 @@ def test_array_comparison_precision(session, number):
     check(f == number, False)
     check(F.array_contains(fa, number), False)
     check(F.array(f.cast("double")) == other, False)
+
+
+def test_rounded_lookup_type(session):
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("Check the Spark type used when preparing a DuckDB write")
+    F = Functions(session)
+    d = F.col("d")
+    for item in (
+        F.array(F.floor(d))[0],
+        F.array(F.array(F.ceil(d)))[0][0],
+        F.transform(F.array(d), lambda x: F.floor(x))[0],
+    ):
+        value = F.round(item * 1).expression.unalias()
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(value)
+        assert _is_integer_result(value), value
+    for item in (F.array(F.floor(d), d)[0], F.transform(F.array(d), lambda x: F.round(x))[0]):
+        value = F.round(item * 1).expression.unalias()
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(value)
+        assert not _is_integer_result(value), value

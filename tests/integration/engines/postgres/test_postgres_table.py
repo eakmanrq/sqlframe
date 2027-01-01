@@ -18,6 +18,7 @@ from tests.statement_checks import (
     READS_TYPES,
     check,
     check_floor_ceil,
+    check_indexed_long,
     check_integer_intermediates,
     check_mixed_rounding,
     check_refused,
@@ -25,6 +26,7 @@ from tests.statement_checks import (
     check_sibling_functions,
     check_stopped,
     check_unicode_like,
+    check_wide_double,
     get_statements,
     record_sql,
     stored,
@@ -3314,3 +3316,66 @@ def test_subquery_array_origins(session, sent):
         ),
         "array lower bounds",
     )
+
+
+def test_indexed_long(session, sent):
+    check_indexed_long(session, sent, F)
+
+
+def test_wide_double(session, sent):
+    check_wide_double(session, sent, F)
+
+
+def test_wide_double_reduced_display_precision(session, sent):
+    session._cur.execute("SHOW extra_float_digits")
+    original = int(session._cur.fetchone()[0])
+    try:
+        session._execute("SET extra_float_digits=0")
+        check_wide_double(session, sent, F)
+        session._cur.execute("SHOW extra_float_digits")
+        assert int(session._cur.fetchone()[0]) == 0
+    finally:
+        session._execute(f"SET extra_float_digits={original}")
+
+
+def test_compound_subquery(session, sent):
+    session._execute("""
+        CREATE TABLE members(id INT, a INT[], j JSONB, x BOOLEAN);
+        INSERT INTO members VALUES
+            (1,ARRAY[30],'[1]',NULL), (2,ARRAY[30],'[1]',NULL),
+            (3,ARRAY[30],'[1]',NULL), (4,ARRAY[7],'[1]',NULL);
+        CREATE TABLE possible(lb INT[]);
+        INSERT INTO possible VALUES ('[0:0]={30}'), (NULL);
+        CREATE TABLE member_dst AS SELECT id AS k,x FROM members WHERE id IN (1,4)
+    """)
+    t, dst = session.table("members"), session.table("member_dst")
+    p = "(a IN (SELECT lb FROM possible WHERE lb IS NULL))"
+    expected = [(1, False), (2, False), (3, False), (4, None)]
+    for sql in (
+        f"NOT (id=0 OR {p})",
+        f"NOT (id>0 AND {p})",
+        f"NOT (id=0 OR NOT {p})",
+        f"NOT ({p}=TRUE)",
+        f"CAST({p} AS BOOLEAN)=FALSE",
+        "a NOT IN (SELECT x FROM (SELECT NULL AS x) k)",
+        "a NOT IN (SELECT NULL UNION ALL SELECT NULL)",
+    ):
+        sent.clear()
+        t.delete(_array_json_condition(t) & F.expr(sql)).execute()
+        assert sum(q.startswith("DELETE") for q in sent) == 1
+        assert stored(session, "members", "id") == [(1,), (2,), (3,), (4,)]
+        t.update({"x": F.expr(sql)}, where=_array_json_condition(t)).execute()
+        assert stored(session, "members") == expected, sql
+        session._execute("UPDATE members SET x=NULL")
+    value = f"NOT (id=0 OR {p})"
+    dst.merge(
+        t,
+        dst.k == t.id,
+        [
+            WhenMatched(_array_json_condition(t)).update({"x": F.expr(value)}),
+            WhenNotMatched(_array_json_condition(t)).insert({"k": t.id, "x": F.expr(value)}),
+        ],
+    ).execute()
+    assert stored(session, "member_dst", "k AS id,x") == expected
+    t.update({"x": F.expr(f"{p} IS FALSE")}, where=_array_json_condition(t)).execute()
+    assert stored(session, "members") == [(1, True), (2, True), (3, True), (4, None)]

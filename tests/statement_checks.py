@@ -506,3 +506,102 @@ def check_mixed_rounding(session, F):
             (5, -18446744073709552000),
             (6, None),
         ]
+
+
+def check_indexed_long(session, sent, F):
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE measures(id INT, a INT[], {key}, v DOUBLE PRECISION, b BIGINT, x BOOLEAN);
+        INSERT INTO measures VALUES
+            (1,ARRAY[30],{one},9007199254740992,9007199254740993,NULL),
+            (2,ARRAY[30],{one},-9007199254740992,-9007199254740993,NULL),
+            (3,ARRAY[30],{one},1,1,NULL), (4,ARRAY[7],{one},1,1,NULL);
+        CREATE TABLE measure_dst AS SELECT id,x FROM measures WHERE id IN (1,4)
+    """)
+    t = session.table("measures")
+    dst = session.table("measure_dst")
+
+    def gate():
+        return (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+
+    expected = [(1, False), (2, False), (3, True), (4, None)]
+    for condition in (gate(), t.a[0] == 30):
+        for check in (
+            F.array(F.floor(t.v))[0] == t.b,
+            F.array(F.floor(t.v), t.b)[1] == F.floor(t.v),
+            F.array(F.array(t.b), F.array(F.ceil(t.v)))[0][0] == F.ceil(t.v),
+            t.b == F.array(F.ceil(t.v))[0],
+            F.array(F.floor(t.v)) == F.array(t.b),
+            F.array_contains(F.array(F.ceil(t.v)), t.b),
+        ):
+            sent.clear()
+            t.update({"x": check}, where=condition.copy()).execute()
+            assert sum(q.startswith("UPDATE") for q in sent) == 1
+            assert stored(session, "measures") == expected
+            session._execute("UPDATE measures SET x=NULL")
+    predicate = F.array(F.floor(t.v))[0] == t.b
+    if isinstance(dst, MergeSupportMixin):
+        dst.merge(
+            t,
+            dst.id == t.id,
+            [
+                WhenMatched(gate()).update({"x": predicate.copy()}),
+                WhenNotMatched(gate()).insert({"id": t.id, "x": predicate.copy()}),
+            ],
+        ).execute()
+        assert stored(session, "measure_dst") == expected
+    t.delete(gate() & predicate).execute()
+    assert stored(session, "measures", "id") == [(1,), (2,), (4,)]
+
+
+def check_wide_double(session, sent, F):
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE wide_amount(id INT, a INT[], {key}, v DOUBLE PRECISION, n DECIMAL(38,2));
+        INSERT INTO wide_amount VALUES
+            (1,ARRAY[30],{one},'2.4178516392292583e24',NULL),
+            (2,ARRAY[30],{one},'-2.4758800785707605e27',NULL),
+            (3,ARRAY[30],{one},'5.902958103587057e20',NULL),
+            (4,ARRAY[30],{one},'9223372036854775808',NULL),
+            (5,ARRAY[7],{one},'2.4178516392292583e24',42),
+            (6,ARRAY[30],{one},'Infinity',42), (7,ARRAY[30],{one},'-Infinity',42),
+            (8,ARRAY[30],{one},'NaN',42), (9,ARRAY[30],{one},NULL,42);
+        CREATE TABLE wide_dst AS SELECT id,n FROM wide_amount WHERE id IN (1,5)
+    """)
+    t = session.table("wide_amount")
+    dst = session.table("wide_dst")
+
+    def gate():
+        return (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+
+    expected = [
+        (1, 2417851639229258300000000),
+        (2, -2475880078570760500000000000),
+        (3, 590295810358705650000),
+        (4, 9223372036854776000),
+        (5, 42),
+        (6, None),
+        (7, None),
+        (8, None),
+        (9, None),
+    ]
+    sent.clear()
+    t.update({"n": F.round(t.v)}, where=gate()).execute()
+    assert sum(q.startswith("UPDATE") for q in sent) == 1
+    assert stored(session, "wide_amount", "id,n") == expected
+    if duck:
+        session._execute("UPDATE wide_amount SET n=NULL WHERE id<5")
+        t.update({"n": F.expr("CAST(round(v) AS DECIMAL(38,2))")}, where=gate()).execute()
+        assert stored(session, "wide_amount", "id,n") == expected
+    if isinstance(dst, MergeSupportMixin):
+        dst.merge(
+            t,
+            dst.id == t.id,
+            [
+                WhenMatched(gate()).update({"n": F.round(t.v)}),
+                WhenNotMatched(gate()).insert({"id": t.id, "n": F.round(t.v)}),
+            ],
+        ).execute()
+        assert stored(session, "wide_dst", "id,n") == expected

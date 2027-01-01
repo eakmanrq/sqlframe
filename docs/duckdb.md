@@ -284,9 +284,12 @@ can be stored as `9007199254740991.00`. Unlike `floor` and `ceil`, `round` retur
 a DOUBLE input. Its DECIMAL conversion follows the significant digits observed with PySpark 4.3.0
 on Java 17, including near the BIGINT limits. For a DOUBLE value of `576460752303423616`,
 storing `round(v)` gives `576460752303423620` on that JVM and `576460752303423600` on Java 21.
-Storing `round(floor(v) + 0)` keeps the exact integer on both JVMs.
+Storing `round(floor(v) + 0)` keeps the exact integer on both JVMs. Beyond BIGINT, SQLFrame
+uses the binary spacing and integer arithmetic to avoid precision loss in DOUBLE text.
+A rounded DOUBLE NaN or infinity stores as NULL in DECIMAL.
 
-SQLFrame also preserves the integer result before comparisons and arithmetic. For example,
+SQLFrame preserves the integer result in comparisons and arithmetic, including after indexing
+a constructed array or the result of `transform`. For example,
 `floor(v) + 1` with `v = 9007199254740992.0` gives `9007199254740993`. Subtracting one from
 the minimum BIGINT can raise a native arithmetic overflow. Spark raises an error with ANSI mode
 on and wraps to the maximum BIGINT with ANSI mode off.
