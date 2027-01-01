@@ -20,9 +20,11 @@ from sqlframe.base.transforms import (
     lower_spark_pivot_first_ignore_nulls,
     normalize_decimal_pivot_keys,
     pivot_aggregates_query,
+    truncates_casts,
     use_spark_nulls_in_pivots,
 )
 from sqlframe.base.util import soundex
+from sqlframe.duckdb.casts import truncate_integer_casts
 from sqlframe.duckdb.catalog import DuckDBCatalog
 from sqlframe.duckdb.dataframe import DuckDBDataFrame
 from sqlframe.duckdb.readwriter import DuckDBDataFrameReader, DuckDBDataFrameWriter
@@ -36,8 +38,17 @@ else:
     DuckDBPyConnection = t.Any
 
 
+def _array_sql(generator: DuckDB.Generator, array: exp.Array) -> str:
+    if array.expressions and isinstance(array.expressions[0], exp.Comprehension):
+        # SQLGlot 30.2 writes ARRAY(...) instead of [...] if there is a subquery in it
+        return f"[{generator.expressions(array, flat=True)}]"
+    return DuckDB.Generator.TRANSFORMS[exp.Array](generator, array)
+
+
 class _DuckDBV2(DuckDB):
     class Generator(DuckDB.Generator):
+        TRANSFORMS = {**DuckDB.Generator.TRANSFORMS, exp.Array: _array_sql}
+
         def lambda_sql(self, expression: exp.Lambda, *args, **kwargs) -> str:
             expression = expression.copy()
             expression.set("colon", True)
@@ -354,15 +365,22 @@ class DuckDBSession(
         dialect, duckdb_v2 = self._duckdb_dialect()
         target = kwargs.setdefault("dialect", dialect)
         target_dialect = Dialect.get_or_raise(target)
-        if isinstance(sql, exp.Expr) and isinstance(target_dialect, DuckDB) and sql.find(exp.Pivot):
-            sql = sql.copy()
-            fold_pivot_in_constants(sql, truncate_int_casts=None)
-            use_spark_nulls_in_pivots(sql, self._get_pivot_aggregate_types)
-            is_legacy_filter = _duckdb_version_tuple(target_dialect) < _DUCKDB_PIVOT_FILTER_FIXED
-            lower_spark_pivot_first_ignore_nulls(sql, legacy_filter=is_legacy_filter)
-            if is_legacy_filter:
-                lower_pivot_filters_for_legacy_duckdb(sql)
-            normalize_decimal_pivot_keys(sql)
+        if isinstance(sql, exp.Expr) and isinstance(target_dialect, DuckDB):
+            by_default = truncates_casts(self.input_dialect)
+            if sql.find(exp.Pivot):
+                sql = sql.copy()
+                fold_pivot_in_constants(sql, truncate_int_casts=by_default)
+                use_spark_nulls_in_pivots(sql, self._get_pivot_aggregate_types)
+            sql = truncate_integer_casts(sql, by_default)
+            if sql.find(exp.Pivot):
+                sql = sql.copy()
+                is_legacy_filter = (
+                    _duckdb_version_tuple(target_dialect) < _DUCKDB_PIVOT_FILTER_FIXED
+                )
+                lower_spark_pivot_first_ignore_nulls(sql, legacy_filter=is_legacy_filter)
+                if is_legacy_filter:
+                    lower_pivot_filters_for_legacy_duckdb(sql)
+                normalize_decimal_pivot_keys(sql)
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.

@@ -102,9 +102,10 @@ class DuckDBDataFrameReader(
             from_clause = f"read_{format}([{paths}], {to_csv(merged_options)})"
         else:
             from_clause = f"'{path}'"
-        df = self.session.sql(
+        df = self.session._sql(
             exp.select(*select_columns).from_(f"{from_clause} AS {self._LOAD_SOURCE_ALIAS}"),
             qualify=False,
+            truncates=False,  # Spark doesn't cut off fractions when it applies a schema
         )
         if select_columns == [exp.Star()]:
             return self.load(path=path, format=format, schema=df.schema, **merged_options)
