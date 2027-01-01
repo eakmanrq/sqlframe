@@ -433,6 +433,13 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             aliases.update(find_lambda_names(expression))
 
         def hash_cte(cte: exp.CTE) -> str:
+            # The import pass assigned a distinct alias to each definition.
+            # Keep that identity when identical SQL can produce different
+            # values. Multiple references to one CTE still share its alias.
+            if cte.args.get("own_name") and cte.this.find(
+                exp.Anonymous, exp.Rand, exp.Randn, exp.Randstr, exp.Uuid
+            ):
+                return self._create_hash_from_expression(cte)
             columns = cte.args["alias"].args.get("columns") or []
             if columns:
                 return self._create_hash_from_expression(

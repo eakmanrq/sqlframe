@@ -6318,3 +6318,69 @@ def test_pivot_nested_strict_cast_vs_inner_try_cast_underscores(
         assert [(d[0], d[1]) for d in conn.execute(f"DESCRIBE {sql_raw}").fetchall()] == [
             ("b", "INTEGER")
         ]
+
+
+def _cte_pair(value, independent, aliases, select):
+    definitions = f"a AS (SELECT {value} AS x)"
+    if independent:
+        definitions += f", b AS (SELECT {value} AS x)"
+    right = "b" if independent else "a"
+    # Two references to a single definition need distinct qualifiers.
+    if aliases or not independent:
+        sources = f"a AS l CROSS JOIN {right} AS r"
+        left, right = "l", "r"
+    else:
+        sources = "a CROSS JOIN b"
+        left = "a"
+    return f"WITH {definitions} SELECT {select.format(left, right)} FROM {sources}"
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("independent, aliases", [(True, False), (True, True), (False, True)])
+@pytest.mark.parametrize("value", ["RAND()", "UUID()", "1"])
+def test_imported_volatile_cte_identity(
+    duckdb_output_session, qualify, independent, aliases, value
+):
+    session = duckdb_output_session
+    sql = _cte_pair(value, independent, aliases, "{}.x = {}.x AS eq")
+    # DuckDB versions differ in whether a multiply referenced CTE is inlined.
+    expected = session._conn.execute(sql.replace("RAND()", "RANDOM()")).fetchall()
+    df = session.sql(sql, dialect="spark", qualify=qualify)
+    assert list(map(tuple, df.collect())) == expected
+    for optimize in (False, True):
+        rendered = df.sql(dialect="duckdb", optimize=optimize)
+        assert session._conn.execute(rendered).fetchall() == expected
+        if value != "1":
+            spark = df.sql(dialect="spark", optimize=optimize)
+            assert spark.upper().count(value) == (2 if independent else 1)
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("independent, aliases", [(True, False), (True, True), (False, True)])
+def test_imported_volatile_cte_calls(duckdb_output_session, qualify, independent, aliases):
+    session = duckdb_output_session
+    conn = session._conn
+    sql = _cte_pair("nextval('sq')", independent, aliases, "{}.x AS i, {}.x AS j")
+
+    def reset():
+        conn.execute("CREATE OR REPLACE SEQUENCE sq START 1")
+
+    def calls():
+        return conn.execute(
+            "SELECT last_value FROM duckdb_sequences() WHERE sequence_name = 'sq'"
+        ).fetchone()[0]
+
+    reset()
+    expected = conn.execute(sql).fetchall()
+    count = calls()
+    assert count == 2 if independent else count in (1, 2)
+    reset()
+    df = session.sql(sql, dialect="duckdb", qualify=qualify)
+    statements = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
+    assert not calls()
+    assert list(map(tuple, df.collect())) == expected
+    assert calls() == count
+    for statement in statements:
+        reset()
+        assert conn.execute(statement).fetchall() == expected
+        assert calls() == count
