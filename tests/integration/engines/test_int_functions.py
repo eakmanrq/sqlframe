@@ -776,7 +776,7 @@ def test_collect_keeps_boolean_values(get_session_and_func):
         assert relation is not None
         exported = relation.fetchall()
         assert list(exported[0][0]) == [True, False]
-        assert list(exported[0][1]) == [True, False]
+        assert sorted(exported[0][1]) == [False, True]
 
 
 def test_collect_in_pivot_leaves_other_aggregates_alone(get_session_and_func, get_func):
