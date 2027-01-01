@@ -1408,6 +1408,28 @@ def to_timestamp(col: ColumnOrName, format: t.Optional[str] = None) -> Column:
 
 @meta()
 def trunc(col: ColumnOrName, format: str) -> Column:
+    from sqlframe.base.function_alternatives import trunc_date_unit
+
+    session = _get_session()
+
+    if session._is_duckdb and format is not None:
+        unit = trunc_date_unit(format)
+        if unit is None:
+            # Spark returns null for a unit trunc() does not support, but the column still has to
+            # be evaluated, so keep the input expression and truncate it with a null unit.
+            return Column.invoke_expression_over_column(
+                Column(col).cast("date").cast("timestamp", dialect="duckdb"),
+                expression.TimestampTrunc,
+                unit=lit(None),
+            ).cast("date")
+        # DuckDB's TIMESTAMP is the time zone free one: a TIMESTAMPTZ intermediate moves a date
+        # that does not exist in the session time zone into the next month.
+        return Column.invoke_expression_over_column(
+            Column(col).cast("date").cast("timestamp", dialect="duckdb"),
+            expression.TimestampTrunc,
+            unit=lit(unit),
+        ).cast("date")
+
     return Column.invoke_expression_over_column(
         Column(col).cast("date"), expression.DateTrunc, unit=lit(format)
     ).cast("date")
@@ -1415,6 +1437,13 @@ def trunc(col: ColumnOrName, format: str) -> Column:
 
 @meta()
 def date_trunc(format: str, timestamp: ColumnOrName) -> Column:
+    from sqlframe.base.function_alternatives import date_trunc_unit
+
+    session = _get_session()
+
+    if session._is_duckdb and format is not None:
+        format = date_trunc_unit(format)
+
     return Column.invoke_expression_over_column(
         Column(timestamp).cast("timestamp"), expression.TimestampTrunc, unit=lit(format)
     ).cast("timestamp")
