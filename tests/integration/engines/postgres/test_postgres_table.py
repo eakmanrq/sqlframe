@@ -3664,6 +3664,26 @@ def test_removed_array_element(session, sent, item):
         ("NOT CASE WHEN COALESCE(TRUE, id > 0) THEN {p} ELSE TRUE END", [], [False, False]),
         ("NOT (CASE WHEN id > 0 THEN TRUE ELSE TRUE END = {p})", [], [False, False]),
         ("NOT ({p} = COALESCE(id > 0, TRUE))", [1, 2], [True, True]),
+        ("NOT ({p} = CASE WHEN id > 0 THEN TRUE ELSE 1 = 1 END)", [], [False, False]),
+        ("NOT ({p} = IF(id > 0, TRUE, NOT FALSE))", [], [False, False]),
+        (
+            "NOT ({p} = CASE WHEN CAST(NULL AS BOOLEAN) THEN id = 0 ELSE TRUE END)",
+            [],
+            [False, False],
+        ),
+        ("NOT ({p} = COALESCE(id > 0 OR TRUE, id > 0))", [], [False, False]),
+        ("NOT (COALESCE(id > 0 OR TRUE, FALSE) = {p})", [], [False, False]),
+        ("NOT ({p} <> COALESCE(FALSE AND id > 0, id > 0))", [], [False, False]),
+        (
+            "NOT ({p} = CASE WHEN id > 0 THEN 4 = 4 ELSE COALESCE(CAST(NULL AS BOOLEAN), TRUE) END)",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p} = COALESCE(CASE WHEN id > 0 THEN CAST(NULL AS BOOLEAN) ELSE CAST(NULL AS BOOLEAN) END, TRUE))",
+            [],
+            [False, False],
+        ),
     ],
 )
 def test_membership_local_constraints(session, sent, predicate, matches, values):
