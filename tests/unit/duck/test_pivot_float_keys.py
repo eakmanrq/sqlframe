@@ -2676,3 +2676,59 @@ def test_count_sibling_checks_sum_type(session, mode):
         (1, 3),
         [("a_n", "BIGINT"), ("a_s", "BIGINT")],
     )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
+@pytest.mark.parametrize("cancel_first", [False, True])
+@pytest.mark.parametrize("operand", ["x DIV 1", "CAST(x AS DECIMAL(38,1))"])
+def test_operand_sum_checks_before_try_cast(session, mode, edge, step, cancel_first, operand):
+    if "DIV" in operand:
+        second = -step if cancel_first else step
+        values = [edge, second, -second]
+        dtype, answer, error = "BIGINT", None, "Overflow in HUGEINT addition"
+    else:
+        amount = f"{6 * 10**36}.1"
+        pos, neg = (amount, "-" + amount) if step > 0 else ("-" + amount, amount)
+        values = [pos, neg, pos, neg] if cancel_first else [pos, pos, neg, neg]
+        dtype, answer, error = "DECIMAL(38,1)", 0, "Overflow in addition"
+    rows = ", ".join(f"(CAST('{x}' AS {dtype}), CAST(1 AS DOUBLE))" for x in values)
+    _check_pivot_aggregate(
+        session,
+        mode,
+        rows,
+        f"TRY_CAST(SUM({operand}) AS INT)",
+        (answer,),
+        [("a", "INTEGER")],
+        overflow=None if cancel_first else error,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+def test_operand_sum_widens_cast_decimal(session, mode):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('1.5' AS DECIMAL(17,1)), CAST(1 AS DOUBLE)), (1.7,1)",
+        "SUM(CAST(x AS DECIMAL(22,2)))",
+        (decimal.Decimal("3.20"),),
+        [("a", "DECIMAL(32,2)")],
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+def test_capped_decimal_cast_in_bare_sum(session, mode):
+    amount = f"{6 * 10**36}.1"
+    rows = ", ".join(
+        f"(CAST('{sign}{amount}' AS DECIMAL(38,1)), CAST(1 AS DOUBLE))"
+        for sign in ("", "", "-", "-")
+    )
+    _check_pivot_aggregate(
+        session,
+        mode,
+        rows,
+        "SUM(CAST(x AS DECIMAL(38,1)))",
+        (decimal.Decimal("0.0"),),
+        [("a", "DECIMAL(38,1)")],
+        overflow="Overflow in addition",
+    )
