@@ -3829,7 +3829,9 @@ def test_unverified_json_argument(session, sent):
 
 
 @pytest.mark.parametrize("lookup", [False, True])
-@pytest.mark.parametrize("operation", ["minimum", "remove", "nested", "floating", "widened"])
+@pytest.mark.parametrize(
+    "operation", ["minimum", "remove", "nested", "floating", "widened", "real"]
+)
 def test_rounded_transform_elements(session, sent, lookup, operation):
     session._execute("""
         CREATE TABLE prices(id INT, v DOUBLE, va DOUBLE[], a INT[], m MAP(INT,INT), n DECIMAL(24,2));
@@ -3847,6 +3849,8 @@ def test_rounded_transform_elements(session, sent, lookup, operation):
         item = F.array_min(F.array_compact(F.transform(t.va, lambda v: v)))
     elif operation == "widened":
         item = F.array_remove(values, 0.0)[0]
+    elif operation == "real":
+        item = F.expr("array_remove(transform(va, x -> floor(x)), cast(0 as float))[0]")
     elif operation == "remove":
         item = F.array_remove(values, 0)[0]
     else:
@@ -3865,9 +3869,12 @@ def test_rounded_transform_elements(session, sent, lookup, operation):
     t.update({"n": F.round(item * 1)}, where=gate).execute()
     # Spark keeps the rounded LONG with an integral removal argument.
     # A DOUBLE argument gives the same type as starting with DOUBLE elements.
-    floating = operation in ("floating", "widened")
-    amount = 576460752303423620 if floating else 576460752303423616
-    limit = 9223372036854774800 if floating else 9223372036854774784
+    if operation == "real":
+        amount, limit = 576460752303423490, 9223372036854776000
+    elif operation in ("floating", "widened"):
+        amount, limit = 576460752303423620, 9223372036854774800
+    else:
+        amount, limit = 576460752303423616, 9223372036854774784
     assert stored(session, "prices", "id,n") == [
         (1, amount),
         (2, -amount),
@@ -3876,3 +3883,36 @@ def test_rounded_transform_elements(session, sent, lookup, operation):
         (5, -limit),
     ]
     assert sum(s.startswith("UPDATE") for s in sent) == 1
+
+
+@pytest.mark.parametrize("lookup", [False, True])
+@pytest.mark.parametrize("parsed", [False, True])
+def test_remove_after_identity_transform(session, sent, lookup, parsed):
+    session._execute("""
+        CREATE TABLE prices(id INT, a INT[], m MAP(INT, INT), ba BIGINT[], n DECIMAL(24,2));
+        INSERT INTO prices SELECT id, [IF(id=5, 7, 30)], MAP {1:1}, [b], NULL
+        FROM (VALUES (1, 9007199254740991), (2, 9007199254740997),
+                     (3, -9007199254740991), (4, -9007199254740997), (5, 42)) AS pairs(id,b)
+    """)
+    t = session.table("prices")
+    value = (
+        F.expr("round(array_remove(transform(ba, x -> x), cast(0 as double))[0] * 1)")
+        if parsed
+        else F.round(F.array_remove(F.transform(t.ba, lambda x: x), 0.0)[0] * 1)
+    )
+    gate = (t.a[0] == 30) & (t.m[1] == 1) if lookup else t.id != 5
+    if SQLGLOT_VERSION < (30, 34):
+        check_stopped(
+            session, sent, "prices", lambda: t.update({"n": value}, where=gate), "array_remove"
+        )
+        return
+    sent.clear()
+    t.update({"n": value}, where=gate).execute()
+    assert stored(session, "prices", "id,n") == [
+        (1, Decimal("9007199254740991.00")),
+        (2, Decimal("9007199254740996.00")),
+        (3, Decimal("-9007199254740991.00")),
+        (4, Decimal("-9007199254740996.00")),
+        (5, None),
+    ]
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1
