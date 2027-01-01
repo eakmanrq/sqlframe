@@ -3077,3 +3077,20 @@ def test_rounded_arithmetic(session, sent, operation):
 
 def test_long_calculation(session, sent):
     check_long_calculation(session, sent, F)
+
+
+def test_malformed_json_object_keys(session, sent):
+    session._execute("""
+        CREATE TABLE docs(id INT, r INT[], k MAP(INT, INT), j VARCHAR);
+        INSERT INTO docs VALUES
+            (1,[1],MAP {1:1},''),
+            (2,[1],MAP {1:1},'{"a":1,"b":2,"c":3}'),
+            (3,[0],MAP {1:1},'{"x":1,"y":2,"z":3}'),
+            (4,[1],MAP {1:1},'oops'),
+            (5,[1],MAP {1:1},NULL)
+    """)
+    t = session.table("docs")
+    sent.clear()
+    t.delete((t.r[0] > 0) & (t.k[1] > 0) & ~(F.size(F.json_object_keys(t.j)) != 3)).execute()
+    assert stored(session, "docs", "id") == [(1,), (3,), (4,), (5,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
