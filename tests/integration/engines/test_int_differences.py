@@ -2287,7 +2287,16 @@ def test_rounded_array_consumer_type(session):
 def test_rounded_array_consumer_sql_functions(session):
     if not isinstance(session, PostgresSession):
         pytest.skip("Postgres requires a subquery or subscript instead of a function call")
-    for sql in ("array_min(a)", "array_max(a)", "slice(a, 1, 2)"):
+    for sql in (
+        "array_min(a)",
+        "array_max(a)",
+        "slice(a, 1, 2)",
+        "array_compact(a)",
+        "array_distinct(a)",
+        "array_union(a, a)",
+        "sort_array(a)",
+        "array_sort(a)",
+    ):
         call = sqlglot.parse_one(sql, dialect="spark")
         assert get_unverified_function_difference(call, session, is_condition=False)
 
