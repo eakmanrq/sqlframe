@@ -3649,3 +3649,76 @@ def test_long_calculation(session, sent):
 )
 def test_removed_array_element(session, sent, item):
     check_rounded_array_consumer(session, sent, F, item)
+
+
+@pytest.mark.parametrize(
+    "predicate, matches, values",
+    [
+        ("(id = 1 AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        ("id = 2 OR (NOT ({p} = (id > 0)) AND 1 = id)", [2], [True, True]),
+        ("NOT ({p} = (id >= id))", [], [True, True]),
+        ("NOT ({p} = (id <= id))", [], [True, True]),
+        ("NOT ({p} = (NOT (id < id)))", [], [True, True]),
+        ("id = 1 OR NOT ({p} = (id > 0))", [1, 2], [True, True]),
+        ("NOT ({p} = COALESCE(TRUE, id > 0))", [], [False, False]),
+        ("NOT CASE WHEN COALESCE(TRUE, id > 0) THEN {p} ELSE TRUE END", [], [False, False]),
+        ("NOT (CASE WHEN id > 0 THEN TRUE ELSE TRUE END = {p})", [], [False, False]),
+        ("NOT ({p} = COALESCE(id > 0, TRUE))", [1, 2], [True, True]),
+    ],
+)
+def test_membership_local_constraints(session, sent, predicate, matches, values):
+    session._execute("""
+        CREATE TABLE alternatives(id INT, a INT[], j JSONB, x BOOLEAN);
+        INSERT INTO alternatives VALUES
+            (1,ARRAY[30],'[1]',NULL),(2,ARRAY[30],'[1]',NULL),(3,ARRAY[7],'[1]',NULL);
+        CREATE TABLE possible(lb INT[]);
+        INSERT INTO possible VALUES (NULL);
+        CREATE TABLE chosen AS SELECT id AS k, x FROM alternatives;
+        CREATE TABLE actions AS SELECT * FROM chosen WHERE k <> 2;
+        CREATE TABLE results AS SELECT * FROM chosen WHERE k <> 2
+    """)
+    t = session.table("alternatives")
+    chosen = session.table("chosen")
+    actions = session.table("actions")
+    results = session.table("results")
+    sql = predicate.format(p="(a IN (SELECT lb FROM possible WHERE lb IS NULL))")
+
+    def selected():
+        return _array_json_condition(t) & F.expr(sql)
+
+    sent.clear()
+    # A filter can propagate an equality to another term in the same AND.
+    # A value in a projection or assignment is evaluated without that constraint.
+    t.update({"x": F.expr(sql)}, where=_array_json_condition(t)).execute()
+    expected = list(enumerate([*values, None], 1))
+    assert stored(session, "alternatives") == expected
+    results.merge(
+        t,
+        results.k == t.id,
+        [
+            WhenMatched(_array_json_condition(t)).update({"x": F.expr(sql)}),
+            WhenNotMatched(_array_json_condition(t)).insert({"k": t.id, "x": F.expr(sql)}),
+        ],
+    ).execute()
+    assert stored(session, "results", "k AS id,x") == expected
+    chosen.merge(
+        t,
+        (chosen.k == t.id) & selected(),
+        [WhenMatched().update({"x": F.lit(True)})],
+    ).execute()
+    filtered = [(i, True if i in matches else None) for i in (1, 2, 3)]
+    assert stored(session, "chosen", "k AS id,x") == filtered
+    actions.merge(
+        t,
+        actions.k == t.id,
+        [
+            WhenMatched(selected()).update({"x": F.lit(True)}),
+            WhenNotMatched(selected()).insert({"k": t.id, "x": F.lit(True)}),
+        ],
+    ).execute()
+    assert stored(session, "actions", "k AS id,x") == [
+        row for row in filtered if row[0] != 2 or 2 in matches
+    ]
+    t.delete(selected()).execute()
+    assert stored(session, "alternatives", "id") == [(i,) for i in (1, 2, 3) if i not in matches]
+    assert sum(s.startswith(("DELETE", "UPDATE", "MERGE")) for s in sent) == 5
