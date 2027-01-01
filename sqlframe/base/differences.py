@@ -1700,8 +1700,6 @@ _CORE_SQL_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = (
     exp.Cast,
     exp.TryCast,
     exp.Array,
-    exp.Map,
-    exp.VarMap,
     exp.Struct,
     exp.Unnest,
     exp.Explode,
@@ -1731,13 +1729,8 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.Transform,
         exp.Exists,
         exp.Reduce,
-        exp.ArraysZip,
         exp.Flatten,
         exp.GenerateSeries,
-        exp.MapKeys,
-        getattr(exp, "MapConcat", None),
-        exp.RegexpSplit,
-        exp.RegexpExtractAll,
         getattr(exp, "ElementAt", None),
         # Verified scalar math functions (`exp.Round` float/scale differences checked above;
         # `exp.Floor`/`exp.Ceil` rewrite NaN -> 0 in `statements.py` and intentionally allow native
@@ -1766,6 +1759,16 @@ _VERIFIED_DUCKDB_ONLY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         # These parsed Spark functions have no corresponding Postgres call.
         # ARRAY_UNION itself is unavailable on both engines. The DuckDB
         # API uses a separate expression, checked after lowering.
+        # Check the expression that actually reaches the generator. In
+        # particular the Postgres API lowers split to REGEXP_SPLIT_TO_ARRAY,
+        # whereas Spark SQL parsed as RegexpSplit emits REGEXP_SPLIT.
+        exp.Map,
+        exp.VarMap,
+        exp.MapKeys,
+        getattr(exp, "MapConcat", None),
+        exp.ArraysZip,
+        exp.RegexpSplit,
+        exp.RegexpExtractAll,
         exp.ArrayCompact,
         exp.ArrayDistinct,
         exp.ArrayExcept,
