@@ -1112,8 +1112,8 @@ def _aggregate_array(query: exp.Select) -> t.Optional[exp.Expr]:
     return None
 
 
-def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
-    """Trace rounded inputs through all branches of an array lookup."""
+def _indexed_values(value: exp.Expr, *, include_coercions: bool = False) -> t.List[exp.Expr]:
+    """Trace rounded inputs, plus common element types during numeric analysis."""
     if isinstance(value, exp.Bracket):
         if len(value.expressions) != 1 or isinstance(value.expressions[0], exp.Slice):
             return []
@@ -1130,6 +1130,16 @@ def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
         return []
     items = _array_inputs(array)
     for item in items:
+        # ARRAY_REMOVE coerces the surviving elements to the comparison
+        # type. The array annotation can still describe the original list,
+        # even when an outer ROUND reads a FLOAT or DOUBLE.
+        # A coercion by itself doesn't activate a rewrite of an unchanged lookup.
+        if (
+            include_coercions
+            and isinstance(item.parent, exp.ArrayRemove)
+            and item.arg_key == "expression"
+        ):
+            return items
         if item.find(exp.Floor, exp.Ceil, exp.Round):
             return items
         # A second transform may consume a rounded result through arithmetic
@@ -1165,7 +1175,7 @@ def _get_operands(number: exp.Expr) -> t.Iterator[exp.Expr]:
     """Get a number and all numbers that it's calculated from."""
     number = number.unnest()
     yield number
-    for item in _indexed_values(number):
+    for item in _indexed_values(number, include_coercions=True):
         yield from _get_operands(item)
     types = (TYPE.DATE, TYPE.DECIMAL, *INTEGERS, *exp.DataType.FLOAT_TYPES, TYPE.UNKNOWN)
     if isinstance(number, RETURNS_OPERAND) and (not number.type or number.is_type(*types)):
@@ -1191,7 +1201,7 @@ def _is_integer_result(value: exp.Expr) -> bool:
         return _is_whole(value) and not _rounding_input(value).is_type(TYPE.DECIMAL)
     if isinstance(value, exp.Round):
         return _is_whole(value) and _is_integer_result(_rounding_input(value))
-    if args := _indexed_values(value):
+    if args := _indexed_values(value, include_coercions=True):
         return all(isinstance(x, exp.Null) or _is_integer_result(x) for x in args)
     if isinstance(value, (*CHOOSES, exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)):
         args = _result_inputs(value)
@@ -1240,7 +1250,7 @@ def _is_whole(value: t.Optional[exp.Expr]) -> bool:
     value = value.unnest()
     if isinstance(value, exp.Div):
         return False
-    if items := _indexed_values(value):
+    if items := _indexed_values(value, include_coercions=True):
         return all(isinstance(x, exp.Null) or _is_whole(x) for x in items)
     if isinstance(value, (exp.Ceil, exp.Floor, exp.Round, exp.Sign)):
         return _get_constant(value.args.get("decimals") or exp.Literal.number(0)) == 0
