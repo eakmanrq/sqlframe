@@ -2286,14 +2286,16 @@ def test_rounded_array_consumer_type(session):
 
 def test_rounded_array_consumer_sql_functions(session):
     if not isinstance(session, PostgresSession):
-        pytest.skip("Postgres requires a subquery or subscript instead of a function call")
+        pytest.skip("These Spark functions have no direct Postgres equivalent")
     for sql in (
         "array_min(a)",
         "array_max(a)",
         "slice(a, 1, 2)",
         "array_compact(a)",
         "array_distinct(a)",
-        "array_union(a, a)",
+        "array_except(a, a)",
+        "array_intersect(a, a)",
+        "json_object_keys(j)",
         "sort_array(a)",
         "array_sort(a)",
     ):
@@ -2339,3 +2341,10 @@ def test_removed_array_origin(session, removed, keeps_long):
         )
         ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
         assert _is_integer_result(expression) is integral, expression
+
+
+def test_parsed_array_union_in_statement(session):
+    if not isinstance(session, (DuckDBSession, PostgresSession)):
+        pytest.skip("DuckDB and Postgres write checks")
+    call = sqlglot.parse_one("array_union(array(1), array(2))", dialect="spark")
+    assert get_unverified_function_difference(call, session, is_condition=False)
