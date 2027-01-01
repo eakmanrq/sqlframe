@@ -915,10 +915,22 @@ def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
         if a is not None and b is not None:
             return compare(a, b)
     if isinstance(value, (exp.And, exp.Or)):
+        # An absorbing operand decides the result even if the other side
+        # is NULL or depends on a row, including inside COALESCE and CASE.
+        absorbing = isinstance(value, exp.Or)
         a, b = _boolean_constant(value.this), _boolean_constant(value.expression)
+        if a is absorbing or b is absorbing:
+            return absorbing
         if a is not None and b is not None:
-            return a and b if isinstance(value, exp.And) else a or b
+            return not absorbing
     return None
+
+
+def _same_boolean_result(left: exp.Expr, right: exp.Expr) -> bool:
+    if left == right:
+        return True
+    known = _boolean_constant(left)
+    return known is not None and known is _boolean_constant(right)
 
 
 def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
@@ -943,20 +955,24 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
         if len(args) == 1:
             return args[0], False
     if isinstance(node, exp.If):
-        if node.args["true"] == node.args.get("false"):
+        if (other := node.args.get("false")) and _same_boolean_result(node.args["true"], other):
             return node.args["true"], False
-        test = _boolean_constant(node.this)
+        test = False if _null_operand(node.this) else _boolean_constant(node.this)
         if test is not None and (arm := node.args.get("true" if test else "false")):
             return arm, False
     if isinstance(node, exp.Case):
         default = node.args.get("default")
         for branch in node.args["ifs"]:
             condition = branch.this
+            if _null_operand(condition) or (node.this is not None and _null_operand(node.this)):
+                continue
             if node.this is not None:
                 condition = exp.EQ(this=node.this.copy(), expression=condition.copy())
             test = _boolean_constant(condition)
             if test is None:
-                if default is not None and all(b.args["true"] == default for b in node.args["ifs"]):
+                if default is not None and all(
+                    _same_boolean_result(b.args["true"], default) for b in node.args["ifs"]
+                ):
                     return default, False
                 break
             if test:
@@ -1020,6 +1036,16 @@ def _null_operand(node: exp.Expr) -> bool:
     node = node.unnest()
     while isinstance(node, exp.Cast):
         node = node.this.unnest()
+    if isinstance(node, exp.Case):
+        arms = [branch.args["true"] for branch in node.args["ifs"]]
+        if default := node.args.get("default"):
+            arms.append(default)
+        return all(_null_operand(arm) for arm in arms)
+    if isinstance(node, exp.If):
+        other = node.args.get("false")
+        return _null_operand(node.args["true"]) and (other is None or _null_operand(other))
+    if isinstance(node, exp.Coalesce):
+        return all(_null_operand(arg) for arg in node.iter_expressions())
     return isinstance(node, exp.Null)
 
 
@@ -1049,10 +1075,6 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
     # form agree, without conflating equal names in different relations.
     columns = {typed_columns.get(id(c), c) for c in operand.find_all(exp.Column)}
     if not columns or _boolean_constant(operand) is not None:
-        return True
-    if isinstance(operand, (exp.Or, exp.And)) and any(
-        _boolean_constant(arg) is isinstance(operand, exp.Or) for arg in operand.flatten()
-    ):
         return True
     condition = _filter_of(operand)
     if condition is None:
