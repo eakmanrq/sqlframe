@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import itertools
 import logging
 import sys
 import typing as t
@@ -33,9 +34,16 @@ from sqlframe.base.readerwriter import _BaseDataFrameReader, _BaseDataFrameWrite
 from sqlframe.base.sql_formatter import SQLArgs, SQLStringFormatter, bind_parameters
 from sqlframe.base.table import _BaseTable
 from sqlframe.base.transforms import (
+    alias_pivoted_ctes,
+    mark_spark_pivots,
+    mark_stars_next_to_pivots,
     name_pivots,
+    order_pivot_outputs,
     parse_preserving_bracket_offsets,
+    rename_lambda_parameters,
+    sqlglot_version,
     unnest_subqueries_without_pivots,
+    use_spark_nulls_in_pivots,
 )
 from sqlframe.base.udf import _BaseUDFRegistration
 from sqlframe.base.util import (
@@ -497,6 +505,8 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
     ) -> DF:
         dialect = Dialect.get_or_raise(dialect or self.input_dialect)
         expression = parse_preserving_bracket_offsets(sqlQuery, dialect)
+        original = expression
+        positional = False
 
         preserve_nested_ctes = dialect == self.input_dialect and any(
             with_expression.parent is not expression
@@ -552,19 +562,68 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                 ),
                 dialect=self.input_dialect,
             )
-        if self._is_duckdb and isinstance(dialect, sqlglot.dialects.Hive):
+        has_ambiguous_names = False
+        if self._is_duckdb:
             views = {
                 table.name: self.temp_views[table.name].expression.named_selects
                 for table in expression.find_all(exp.Table)
                 if table.name in self.temp_views
             }
             # The view can be taken for a CTE with the same name. An error is better than its rows
-            if not any(cte.alias in views for cte in expression.find_all(exp.CTE)):
-                name_pivots(expression, views, self.catalog.get_columns, qualify)
+            has_ambiguous_names = any(cte.alias in views for cte in expression.find_all(exp.CTE))
+            if isinstance(dialect, sqlglot.dialects.Hive):
+                if not has_ambiguous_names:
+                    name_pivots(expression, views, self.catalog.get_columns, qualify)
+                mark_spark_pivots(expression)
+                rename_lambda_parameters(expression, itertools.chain(*views.values()))
+            if isinstance(dialect, sqlglot.dialects.Hive):
+                if expression.find(exp.Pivot):
+                    self._mark_pivot_lineage(expression)
+                # Infer grouping casts from registered types only. Never
+                # bind or execute a late source to discover its schema.
+                for pivot in expression.find_all(exp.Pivot):
+                    source = pivot.parent
+                    if (
+                        isinstance(source, exp.Table)
+                        and pivot.find(exp.Cast, exp.Sum)
+                        and source.name not in views
+                        and not any(
+                            cte.alias == source.name for cte in expression.find_all(exp.CTE)
+                        )
+                    ):
+                        schema = self.catalog._schema
+                        pivot.meta["spark_group_types"] = {
+                            name.lower(): schema.get_column_type(source, name).this
+                            for name in schema.column_names(source)
+                        }
+                positional = order_pivot_outputs(
+                    expression,
+                    original,
+                    lambda table: views.get(table.name) or self.catalog._schema.column_names(table),
+                )
+                # Column lists rename the output after sorting. Qualifying
+                # the inner ORDER BY with those names loses its input.
+                for cte in expression.find_all(exp.CTE):
+                    if (
+                        cte.alias_column_names
+                        and cte.this.args.get("order")
+                        and any(
+                            p.meta.get("spark_numeric_values") for p in cte.this.find_all(exp.Pivot)
+                        )
+                    ):
+                        expression.meta["spark_positional_list"] = True
+                # Keep ambiguous references and positional lists intact for the engine.
+                if expression.meta.get("spark_ambiguous") or expression.meta.get(
+                    "spark_positional_list"
+                ):
+                    qualify = False
+            mark_stars_next_to_pivots(expression)
         if qualify:
             expression = qualify_func(
                 expression,
                 dialect=dialect,
+                expand_stars=not positional,
+                validate_qualify_columns=not positional,
                 quote_identifiers=False,
                 identify=False,
                 schema=self.catalog._schema,
@@ -574,7 +633,9 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             expression_ctes = {cte.alias_or_name: cte for cte in expression.ctes}  # type: ignore
             ctes_to_add = []
             for table in expression.find_all(exp.Table):
-                if not (df := self.temp_views.get(table.name)):
+                if table.meta.get("spark_cte_binding") or not (
+                    df := self.temp_views.get(table.name)
+                ):
                     continue
                 replacement_mapping[table] = df.expression.ctes[-1].alias_or_name
                 for cte in df.expression.ctes:
@@ -586,16 +647,25 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
 
             def replace_temp_view_name_with_cte(node: exp.Expression) -> exp.Expression:
                 if isinstance(node, exp.Table):
-                    if node in replacement_mapping:
+                    if not node.meta.get("spark_cte_binding") and node in replacement_mapping:
                         node.set("this", exp.to_identifier(replacement_mapping[node]))
                 return node
 
             if replacement_mapping:
                 expression = expression.transform(replace_temp_view_name_with_cte)
+            if has_ambiguous_names:
+                for pivot in expression.find_all(exp.Pivot):
+                    pivot.set("has_other_values", True)
 
         if isinstance(expression, exp.Select):
             df = self._create_df(expression)
             df = df._convert_leaf_to_cte()
+            # Selecting two equal display names by name from the new
+            # leaf would read the first field twice. Carry both by position.
+            if positional and not expression.is_star:
+                names = [item.alias_or_name.lower() for item in expression.selects]
+                if len(names) != len(set(names)) and all(names):
+                    df.expression.set("expressions", [exp.Star()])
         elif isinstance(expression, (exp.Create, exp.Insert)):
             select_expression = expression.expression.copy()
             if isinstance(expression, exp.Insert):
@@ -667,7 +737,16 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         skip_normalization: bool = False,
         skip_rows: bool = False,
     ) -> t.List[Row]:
+        preserve_sum = False
         for expression in ensure_list(expressions):
+            preserve_sum = (
+                self._is_duckdb
+                and isinstance(expression, exp.Expr)
+                and any(
+                    p.args.get("spark_pivot") and p.find(exp.Sum) is not None
+                    for p in expression.find_all(exp.Pivot)
+                )
+            )
             if isinstance(expression, exp.Expression):
                 sql = (
                     expression.sql(dialect=self.execution_dialect)
@@ -695,6 +774,17 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             )
             for x in case_sensitive_cols
         ]
+        if preserve_sum:
+            # The generic row factory normalizes Decimal to float. A Spark
+            # decimal sum may carry more significant digits than a double.
+            from sqlframe.base.types import Row
+
+            rows = []
+            for values in result:
+                converted = Row(*(self._to_value(value) for value in values))
+                converted.__fields__ = columns
+                rows.append(converted)
+            return rows
         return [self._to_row(columns, row) for row in result]
 
     def _prepare_result_rows(
@@ -739,6 +829,127 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             pretty=pretty,
         )
 
+    def _mark_pivot_lineage(self, expression: exp.Expr) -> None:
+        """Keep input restrictions and range provenance across qualification.
+
+        A filtered local relation can disappear before comparison folding.
+        A range is different, even when its output is statically empty.
+        Resolve CTEs in the scope containing each reference, before flattening.
+        """
+        from sqlglot.optimizer.scope import traverse_scope
+        from sqlglot.optimizer.simplify import simplify
+
+        # Only cast comparisons use these bounds. Leave ordinary pivot
+        # resolution to the normal CTE and temporary view handling.
+        if not any(p.find(exp.Cast) for p in expression.find_all(exp.Pivot)):
+            return
+        scopes = {id(scope.expression): scope for scope in traverse_scope(expression)}
+        if self.temp_views:
+            # A SQL CTE shadows a same-name session view only in its scope.
+            for scope in scopes.values():
+                for table in scope.tables:
+                    if (
+                        not table.db
+                        and table.name in scope.cte_sources
+                        and table.name in self.temp_views
+                    ):
+                        table.meta["spark_cte_binding"] = True
+        for pivot in expression.find_all(exp.Pivot):
+            source = pivot.parent
+            visited: t.Set[int] = set()
+            restricted = False
+            in_view = False
+            fields: t.Set[str] = set()
+            open_fields = True
+            stages: t.List[t.Tuple[bool, int, t.Optional[int]]] = []
+
+            def mark_bound(rows: int) -> None:
+                # Walk from producer to consumer. In Spark a LIMIT supplies
+                # its own maximum, even if the input has a tighter bound.
+                for eliminated, offset, cap in reversed(stages):
+                    rows = 0 if eliminated else max(0, rows - offset)
+                    if cap is not None:
+                        rows = cap
+                used = {col.name.lower() for col in pivot.find_all(exp.Column)}
+                # A global aggregate still produces a row on empty input.
+                if not rows and fields - used:
+                    pivot.meta["spark_empty_range"] = True
+
+            while source is not None and id(source) not in visited:
+                visited.add(id(source))
+                if isinstance(source, exp.Table):
+                    fn = source.this
+                    if isinstance(fn, exp.ReadParquet):
+                        # File scans do not carry VALUES-style pruning facts.
+                        restricted = False
+                        break
+                    if isinstance(fn, exp.Anonymous) and fn.name.lower() == "range":
+                        args = fn.expressions
+                        if 1 <= len(args) <= 4 and all(x.is_int for x in args[:3]):
+                            numbers = [int(x.sql()) for x in args[:3]]
+                            start, end = (0, numbers[0]) if len(numbers) == 1 else numbers[:2]
+                            step = numbers[2] if len(numbers) == 3 else 1
+                            if step:
+                                mark_bound(max(0, -((start - end) // step)))
+                        restricted = False
+                        break
+                    owner = scopes.get(id(source.find_ancestor(exp.Select)))
+                    cte = owner.cte_sources.get(source.name) if owner and not source.db else None
+                    if cte:
+                        select = cte.expression
+                    elif not in_view and not source.db and source.name in self.temp_views:
+                        # A retained plan is already closed over the views it
+                        # used. Never resolve its sources against later views.
+                        in_view = True
+                        select = self.temp_views[source.name].expression
+                        scopes.update((id(s.expression), s) for s in traverse_scope(select))
+                    else:
+                        break
+                elif isinstance(source, exp.Subquery):
+                    select = source.this
+                else:
+                    break
+                if not isinstance(select, exp.Select):
+                    break
+                if any(
+                    select.args.get(k) for k in ("joins", "group", "having", "qualify", "distinct")
+                ) or any(item.find(exp.AggFunc, exp.Window) for item in select.expressions):
+                    break
+                if open_fields:
+                    fields.update(
+                        item.alias_or_name.lower()
+                        for item in select.expressions
+                        if not item.is_star and item.alias_or_name
+                    )
+                    open_fields = select.is_star
+                where = select.args.get("where")
+                condition = simplify(where.this.copy()) if where else exp.true()
+                limit, offset = select.args.get("limit"), select.args.get("offset")
+                cap = int(limit.expression.sql()) if limit and limit.expression.is_int else None
+                skip = int(offset.expression.sql()) if offset and offset.expression.is_int else 0
+                # Spark uses a literal FALSE as a cardinality bound before
+                # folding constant comparisons. A final LIMIT 0 can prune
+                # validation in the latter case only.
+                eliminated = bool(where and where.this.unnest() == exp.false())
+                if not eliminated and condition == exp.false():
+                    pivot.meta["spark_folded_filter"] = True
+                stages.append((eliminated, skip, cap))
+                origin = select.args.get("from_")
+                if not origin:
+                    restricted = False
+                    mark_bound(1)
+                    break
+                if condition != exp.true() or cap == 0:
+                    restricted = True
+                source = origin.this
+            if restricted:
+                pivot.meta["spark_restricted_input"] = True
+
+    def _get_pivot_aggregate_types(
+        self, expression: exp.Expr, pivot: exp.Pivot
+    ) -> t.Optional[t.List[t.Optional[exp.DataType]]]:
+        return None
+
     def _optimize(
         self,
         expression: exp.Expr,
@@ -749,6 +960,11 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         normalize_identifiers(expression, dialect=dialect)
         rules: t.List[t.Any] = list(OPTIMIZER_RULES)
         if self._is_duckdb and expression.find(exp.Pivot):
+            if sqlglot_version() < (30, 33):
+                use_spark_nulls_in_pivots(
+                    expression, self._get_pivot_aggregate_types, rewrite=False
+                )
+                alias_pivoted_ctes(expression)
             rules[rules.index(unnest_subqueries)] = unnest_subqueries_without_pivots
         if quote_identifiers:
             quote_identifiers_func(expression, dialect=dialect)
