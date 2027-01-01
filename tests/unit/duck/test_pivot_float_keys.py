@@ -2596,13 +2596,15 @@ def test_sum_without_integral_digits(session, late, sign, cast):
     _assert_pivot_sum(session, q, data, late, 0, "BIGINT")
 
 
-def _check_pivot_aggregate(session, mode, rows, aggregates, expected, schema, overflow=None):
+def _check_pivot_aggregate(
+    session, mode, rows, aggregates, expected, schema, overflow=None, projection="*"
+):
     conn = session._conn
     create = f"CREATE TABLE t AS SELECT * FROM (VALUES {rows}) v(x,y)"
     if mode != "late":
         conn.execute(create)
         session.catalog.add_table("t", session.catalog.get_columns("t"))
-    query = f"SELECT * FROM t PIVOT({aggregates} FOR y IN (1.0 AS a))"
+    query = f"SELECT {projection} FROM t PIVOT({aggregates} FOR y IN (1.0 AS a))"
     df = session.sql(query, dialect="spark", qualify=mode == "qualified")
     statements = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
     if mode == "late":
@@ -2731,4 +2733,69 @@ def test_capped_decimal_cast_in_bare_sum(session, mode):
         (decimal.Decimal("0.0"),),
         [("a", "DECIMAL(38,1)")],
         overflow="Overflow in addition",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
+@pytest.mark.parametrize(
+    "sibling", ["TRY_CAST(MAX(x) AS INT)", "CAST(MAX(x) AS BIGINT)", "COUNT(*)"]
+)
+def test_projected_pivot_sum_overflow(session, mode, edge, step, sibling):
+    rows = f"(CAST('{edge}' AS BIGINT), CAST(1 AS DOUBLE)), ({step},1), ({-step},1)"
+    _check_pivot_aggregate(
+        session,
+        mode,
+        rows,
+        f"SUM(x) AS s, {sibling} AS m",
+        None,
+        [("a_s", "BIGINT")],
+        overflow="Overflow in HUGEINT addition",
+        projection="a_s",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "projection, expected, schema",
+    [
+        ("a_s", (3,), [("a_s", "BIGINT")]),
+        ("a_m", (3,), [("a_m", "INTEGER")]),
+        ("*", (3, 3), [("a_s", "BIGINT"), ("a_m", "INTEGER")]),
+    ],
+)
+def test_projected_pivot_sum_types(session, mode, projection, expected, schema):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST(3 AS BIGINT), CAST(1 AS DOUBLE))",
+        "SUM(x) AS s, TRY_CAST(MAX(x) AS INT) AS m",
+        expected,
+        schema,
+        projection=projection,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "projection, sibling, second, expected, dtype",
+    [
+        ("a_s", "CAST(MAX(x) AS INT)", -1, 2**63 - 1, "BIGINT"),
+        ("a_m", "TRY_CAST(MAX(x) AS INT)", 1, None, "INTEGER"),
+        ("a_m", "COUNT(*)", 1, 3, "BIGINT"),
+    ],
+)
+def test_projected_pivot_sum_unused(session, mode, projection, sibling, second, expected, dtype):
+    # A projected SUM must not evaluate an unused narrowing cast, or vice versa.
+    rows = (
+        f"(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), ({second},1), ({-second},1)"
+    )
+    _check_pivot_aggregate(
+        session,
+        mode,
+        rows,
+        f"SUM(x) AS s, {sibling} AS m",
+        (expected,),
+        [(projection, dtype)],
+        projection=projection,
     )
