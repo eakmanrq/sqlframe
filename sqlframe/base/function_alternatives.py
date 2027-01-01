@@ -64,41 +64,29 @@ def substring_with_nonnegative_length(
     column = Column.ensure_col(str)
     start = pos if isinstance(pos, Column) else lit(pos)
     length_column = length if isinstance(length, Column) else lit(length)
-    # Spark returns an empty string for a negative length; DuckDB returns a single character
-    # from before the start position instead.
-    clamped = when(length_column < lit(0), lit(0)).otherwise(length_column)
-    length_expression = clamped.column_expression
-    length_expression_tree = length_column.column_expression
-    if not isinstance(length_expression_tree, (expression.Literal, expression.Column)) and not (
-        length_expression_tree.find(expression.Column)
+    # Spark returns an empty string for a negative length; DuckDB returns a single character from
+    # before the start position instead. Only a literal or a plain column is clamped: the clamp
+    # repeats the length, and DuckDB does not fold a volatile expression such as nextval().
+    if isinstance(
+        length_column.column_expression, (expression.Literal, expression.Neg, expression.Column)
     ):
-        # The clamp puts the length in both branches of the CASE, so an expression with a side
-        # effect, such as nextval(), would run twice. When the length does not read the row, bind
-        # it once by evaluating it in a subquery instead of twice in the CASE.
-        bound = Column("__sqlframe_length")
-        length_expression = expression.Subquery(
-            this=expression.select(
-                when(bound < lit(0), lit(0)).otherwise(bound).column_expression
-            ).from_(
-                expression.select(
-                    expression.alias_(length_expression_tree, "__sqlframe_length")
-                ).subquery("__sqlframe_length_source")
-            )
-        )
+        length_column = when(length_column < lit(0), lit(0)).otherwise(length_column)
     rewritten = Column.invoke_expression_over_column(
         column,
         expression.Substring,
         start=start.column_expression,
-        length=length_expression,
+        length=length_column.column_expression,
     )
     # The auto-generated name comes from the first identifier in the expression, and the clamp
     # puts the string ahead of the length. Name the column the way the plain rewrite would, so two
-    # unnamed substring calls on the same string do not end up with the same name.
-    original_name = (
-        Column.ensure_col(str).substr(pos, length).column_expression.find(expression.Identifier)
-    )
+    # unnamed substring calls do not end up with the same name.
+    original = Column.ensure_col(str).substr(pos, length).column_expression
+    original_name = original.find(expression.Identifier)
     if original_name:
         return rewritten.alias(re.sub(r"\W", "_", f"substring__{original_name.name}__"))
+    original_literal = original.find(expression.Literal)
+    if original_literal:
+        return rewritten.alias(re.sub(r"\W", "_", f"substring__{original_literal.this}__"))
     return rewritten
 
 

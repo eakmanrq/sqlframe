@@ -2311,6 +2311,43 @@ def test_substring_evaluates_a_volatile_length_once(get_session_and_func, get_fu
     assert session._conn.execute("SELECT currval('substring_length_seq')").fetchone()[0] == 1
 
 
+def test_substring_keeps_the_aggregate_context(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the DuckDB rewrite is what changed the context")
+    lit = get_func("lit", session)
+    count = get_func("count", session)
+    df = session.range(3)
+    # A length built from an aggregate keeps the query at one row.
+    assert df.select(substring(lit("abcdef"), 2, count("*")).alias("x")).collect() == [Row(x="bcd")]
+
+
+def test_substring_evaluates_a_volatile_length_once_per_row(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the clamp that repeats the length is the DuckDB one")
+    expr = get_func("expr", session)
+    session._conn.execute("CREATE SEQUENCE substring_row_seq START 1")
+    df = session.createDataFrame([("abcdef", 0), ("abcdef", 0), ("abcdef", 0)], ("s", "n"))
+    rows = df.select(
+        substring("s", 2, expr("n + nextval('substring_row_seq')")).alias("x")
+    ).collect()
+    assert [row.x for row in rows] == ["b", "bc", "bcd"]
+    assert session._conn.execute("SELECT currval('substring_row_seq')").fetchone()[0] == 3
+
+
+def test_substring_names_literal_columns_apart(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("names the DuckDB rewrite changes")
+    lit = get_func("lit", session)
+    length = get_func("length", session)
+    n = length(lit("x"))
+    out = session.range(1).select(substring(lit("abc"), 2, n), substring(lit("xyz"), 2, n))
+    assert out.columns == ["substring__abc__", "substring__xyz__"]
+    assert out.select(*out.columns).first() == Row(substring__abc__="b", substring__xyz__="y")
+
+
 def test_substring_names_unnamed_columns_from_the_length(get_session_and_func, get_func):
     session, substring = get_session_and_func("substring")
     if not isinstance(session, DuckDBSession):
