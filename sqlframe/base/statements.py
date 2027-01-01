@@ -675,7 +675,10 @@ def _widen_real_arrays(node: exp.Expr, node_map: t.Dict[int, exp.Expr]) -> None:
 
 def _needs_integer_elements(value: exp.Expr) -> bool:
     """Whether the array resolves a common type before a scalar lookup can restore LONG."""
+    depth = 0
     while isinstance(parent := value.parent, (exp.Paren, exp.Array, exp.Lambda, exp.Transform)):
+        if isinstance(parent, (exp.Array, exp.Transform)):
+            depth += 1
         # A DOUBLE here could round a BIGINT in a sibling element (even
         # another subarray) before we select it.
         if isinstance(parent, exp.Array) and len(parent.expressions) > 1:
@@ -685,10 +688,10 @@ def _needs_integer_elements(value: exp.Expr) -> bool:
         value = parent
     if isinstance(parent, exp.EQ) and isinstance(parent.parent, exp.Update):
         return False
-    # A single index can defer the cast until after selection. A function
-    # or branch combining arrays must see the LONG elements up front.
+    # Only scalar indexing can defer the cast. A slice or an index into
+    # nested arrays leaves an array for the next operation (e.g. LIST_MIN).
     if isinstance(parent, exp.Bracket):
-        return any(isinstance(e, exp.Slice) for e in parent.expressions)
+        return depth > 1 or any(isinstance(e, exp.Slice) for e in parent.expressions)
     return isinstance(parent, (exp.Predicate, exp.Func, exp.DPipe))
 
 
