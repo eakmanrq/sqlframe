@@ -293,15 +293,18 @@ A rounded DOUBLE NaN or infinity stores as NULL in DECIMAL.
 SQLFrame preserves the integer result in comparisons and arithmetic, including after indexing
 a constructed array or the result of `transform`. CASE and COALESCE combine integer
 arrays before comparison or indexing without promoting their elements to DOUBLE. For example,
-`floor(v) + 1` with `v = 9007199254740992.0` gives `9007199254740993`. Subtracting one from
-the minimum BIGINT can raise a native arithmetic overflow. Spark raises an error with ANSI mode
-on and wraps to the maximum BIGINT with ANSI mode off.
+`floor(v) + 1` with `v = 9007199254740992.0` gives `9007199254740993`.
 
-For unscaled `floor` and `ceil`, NaN becomes zero and NULL stays NULL. DuckDB keeps its native result
-for infinities and values outside the signed 64-bit range. Spark clamps these results to the nearest
-limit with ANSI mode off and raises an overflow error with ANSI mode on. A condition such as
-`floor(v) > 1e20` can therefore select different rows. Storing the result in an integer column can
-raise a DuckDB conversion error after SQLFrame submits the statement.
+For unscaled `floor` and `ceil`, NaN becomes zero and NULL stays NULL. If a comparison,
+an array or a calculation consumes the result, SQLFrame uses Spark's non-ANSI LONG
+semantics. Infinities and out-of-range values clamp to the nearest signed 64-bit limit.
+Integer arithmetic wraps at each operation. For example, subtracting one from the
+minimum LONG gives the maximum LONG, so `floor(v) - 1 < 0` is false at that minimum.
+Spark with ANSI enabled raises on overflow.
+
+When an assignment stores just `floor(v)` or `ceil(v)`, DuckDB keeps its native result for
+infinities and values outside the LONG range. Storing that direct result in an integer
+column can raise a DuckDB conversion error during execution.
 
 #### Update Statement
 The `update` method of the `Table` class is equivalent to the `UPDATE table_name` statement used in standard `sql`.

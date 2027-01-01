@@ -25,9 +25,11 @@ from tests.statement_checks import (
     check_floor_ceil,
     check_indexed_long,
     check_integer_intermediates,
+    check_long_calculation,
     check_mixed_rounding,
     check_refused,
     check_repeated_assignment,
+    check_rounded_arithmetic,
     check_rounded_array_consumer,
     check_rounding_precision,
     check_sibling_functions,
@@ -2953,7 +2955,8 @@ def test_rounded_array_consumer(session, sent):
     check_rounded_array_consumer(session, sent, F, "slice")
 
 
-def test_array_min_rounded_double(session, sent):
+@pytest.mark.parametrize("compact", [False, True])
+def test_array_min_rounded_double(session, sent, compact):
     session._execute("""
         CREATE TABLE sample(id INT, a INT[], m MAP(INT,INT), v DOUBLE, va DOUBLE[], n DECIMAL(24,2));
         INSERT INTO sample VALUES
@@ -2963,7 +2966,8 @@ def test_array_min_rounded_double(session, sent):
             (4,[30],MAP {1:1},'NaN',[1.0],NULL)
     """)
     t = session.table("sample")
-    value = F.array_min(F.coalesce(F.array(t.v), t.va))
+    values = F.coalesce(F.array(t.v), t.va)
+    value = F.array_min(F.array_compact(values) if compact else values)
     sent.clear()
     t.update({"n": F.round(value * 1)}, where=(t.a[0] == 30) & (t.m[1] == 1)).execute()
     # A genuine DOUBLE follows Spark's decimal conversion even for a minimum.
@@ -2974,3 +2978,142 @@ def test_array_min_rounded_double(session, sent):
         (4, None),
     ]
     assert sum(s.startswith("UPDATE") for s in sent) == 1
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        lambda t, a: F.array_min(F.array_compact(a)),
+        lambda t, a: F.expr("array_min(array_compact(array(floor(v))))"),
+        lambda t, a: F.expr("array_min(nullif(array(floor(v)), array(cast(0 as bigint))))"),
+    ],
+    ids=["compact", "compact_sql", "nullif"],
+)
+def test_compacted_extremum(session, sent, item):
+    check_rounded_array_consumer(session, sent, F, item)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        lambda t, a: F.array_min(F.array(a)[0]),
+        lambda t, a: F.expr("array_min(array(array(floor(v)))[0])"),
+    ],
+    ids=["api", "sql"],
+)
+def test_nested_extremum(session, sent, item):
+    check_rounded_array_consumer(session, sent, F, item)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        lambda t, a: F.array_remove(a, 0)[0],
+        lambda t, a: F.expr("array_remove(array(floor(v)),0)[0]"),
+        lambda t, a: F.array_compact(a)[0],
+        lambda t, a: F.expr("array_compact(array(floor(v)))[0]"),
+    ],
+    ids=["remove", "remove_sql", "compact", "compact_sql"],
+)
+def test_removed_array_element(session, sent, item):
+    check_rounded_array_consumer(session, sent, F, item)
+
+
+def test_untranslated_array_union(session, sent):
+    session._execute("""
+        CREATE TABLE choices(id INT, a INT[], m MAP(INT, INT), ba BIGINT[]);
+        INSERT INTO choices VALUES (1,[30],MAP {1:1},NULL),(2,[7],MAP {1:1},NULL)
+    """)
+    t = session.table("choices")
+    check_stopped(
+        session,
+        sent,
+        "choices",
+        lambda: t.update(
+            {"ba": F.expr("array_union(array(1), array(1))")},
+            where=(t.a[0] == 30) & (t.m[1] == 1),
+        ),
+        "array_union",
+    )
+
+
+def test_array_remove_common_type(session, sent):
+    session._execute("""
+        CREATE TABLE samples(id INT, a INT[], m MAP(INT, INT), v DOUBLE, b BIGINT, n DECIMAL(24,2));
+        INSERT INTO samples VALUES
+            (1,[30],MAP {1:1},9007199254740992,9007199254740993,NULL),
+            (2,[30],MAP {1:1},-9007199254740992,-9007199254740993,NULL),
+            (3,[7],MAP {1:1},1,1,NULL),
+            (4,[30],MAP {1:1},'576460752303423616',0,NULL),
+            (5,[30],MAP {1:1},'-576460752303423616',0,NULL)
+    """)
+    t = session.table("samples")
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    value = F.expr("round(array_remove(array(floor(v)), cast(0 as double))[0] * 1)")
+    if SQLGLOT_VERSION < (30, 34):
+        check_stopped(
+            session, sent, "samples", lambda: t.update({"n": value}, where=gate), "array_remove"
+        )
+        return
+    sent.clear()
+    t.update({"n": value.copy()}, where=gate.copy()).execute()
+    assert stored(session, "samples", "id,n") == [
+        (1, 2**53),
+        (2, -(2**53)),
+        (3, None),
+        (4, 576460752303423620),
+        (5, -576460752303423620),
+    ]
+    # A DOUBLE argument widens the array, so Spark also widens b for equality.
+    t.delete(gate & (value == t.b)).execute()
+    assert stored(session, "samples", "id") == [(3,), (4,), (5,)]
+    assert sum(s.startswith(("DELETE", "UPDATE")) for s in sent) == 2
+
+
+@pytest.mark.parametrize("operation", ["positive", "negative", "minimum"])
+def test_rounded_arithmetic(session, sent, operation):
+    check_rounded_arithmetic(session, sent, F, operation)
+
+
+def test_long_calculation(session, sent):
+    check_long_calculation(session, sent, F)
+
+
+def test_malformed_json_object_keys(session, sent):
+    session._execute("""
+        CREATE TABLE docs(id INT, r INT[], k MAP(INT, INT), j VARCHAR);
+        INSERT INTO docs VALUES
+            (1,[1],MAP {1:1},''),
+            (2,[1],MAP {1:1},'{"a":1,"b":2,"c":3}'),
+            (3,[0],MAP {1:1},'{"x":1,"y":2,"z":3}'),
+            (4,[1],MAP {1:1},'oops'),
+            (5,[1],MAP {1:1},NULL)
+    """)
+    t = session.table("docs")
+    sent.clear()
+    t.delete((t.r[0] > 0) & (t.k[1] > 0) & ~(F.size(F.json_object_keys(t.j)) != 3)).execute()
+    assert stored(session, "docs", "id") == [(1,), (3,), (4,), (5,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
+
+
+def test_newly_bound_sql_does_not_fall_back_to_unknown_lookup(session, sent):
+    session._execute("""
+        CREATE TABLE with_inputs(id INT, a INT[], m MAP(INT, INT), v DOUBLE,
+            ba BIGINT[], n DECIMAL(24, 2));
+        INSERT INTO with_inputs VALUES
+            (1,[30],MAP {1:1},9007199254740992,[7],0),
+            (2,[7],MAP {1:1},-9007199254740992,[7],999)
+    """)
+    t = session.table("with_inputs")
+    check_stopped(
+        session,
+        sent,
+        "with_inputs",
+        lambda: t.update(
+            {"n": F.round(F.expr("array_insert(ba, 1, floor(v))[0]") * 1)},
+            where=(t.a[0] == 30) & (t.m[1] == 1),
+        ),
+        "Can't tell if",
+    )
+    t.update({"n": F.expr("floor(v)")}, where=(t.a[0] == 30) & (t.m[1] == 1)).execute()
+    assert stored(session, "with_inputs", "id,n") == [(1, 9007199254740992), (2, 999)]

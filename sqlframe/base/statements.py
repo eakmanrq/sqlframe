@@ -75,6 +75,7 @@ JSONS = (exp.DataType.Type.JSON, exp.DataType.Type.JSONB)
 UNKNOWN = exp.DataType.Type.UNKNOWN
 UNBOUND_UPDATE_COLUMN = "unbound_update_column"
 MERGE_INNER_COLUMN = "merge_inner_column"
+BOUND_UPDATE_INPUT = "bound_update_input"
 _SPARK_WHITESPACE = r" \t\n\x0b\f\r"
 _SPARK_DIGITS = "0-9"
 _INTERNAL_TABLE_ALIAS = re.compile(r"t\d{6,9}|r[0-9a-f]{32}")
@@ -1768,6 +1769,24 @@ def _rewrite_postgres_round_double(node: exp.Round) -> exp.Expr:
 
 
 _ROUNDING = (exp.Floor, exp.Ceil, exp.Round)
+_LONG_ARITHMETIC = (exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)
+
+
+def _wrap_long(node: exp.Expr) -> exp.Expr:
+    """Evaluate one LONG operation in an exact wider type, then wrap as in non-ANSI Spark."""
+    # A product of two signed 64-bit values fits DECIMAL(38, 0). Widen
+    # before the operation so even a predicate can't overflow or be
+    # simplified as if subtraction always preserved the ordering.
+    calculation = node.copy()
+    calculation.set("this", exp.cast(calculation.this, "decimal(38,0)"))
+    half = exp.Literal.number(2**63)
+    width = exp.Literal.number(2**64)
+    shifted = exp.Add(this=calculation, expression=half.copy())
+    # Both engines give a negative remainder for negative dividends.
+    remainder = exp.Mod(this=exp.paren(shifted, copy=False), expression=width.copy())
+    positive = exp.Add(this=remainder, expression=width.copy())
+    residue = exp.Mod(this=exp.paren(positive, copy=False), expression=width)
+    return exp.cast(exp.Sub(this=residue, expression=half), "bigint")
 
 
 def _rounded_float_result(value: exp.Expr) -> t.Optional[bool]:
@@ -1831,7 +1850,10 @@ def _widen_real_arrays(node: exp.Expr, node_map: t.Dict[int, exp.Expr]) -> None:
 
 def _needs_integer_elements(value: exp.Expr) -> bool:
     """Whether the array resolves a common type before a scalar lookup can restore LONG."""
+    depth = 0
     while isinstance(parent := value.parent, (exp.Paren, exp.Array, exp.Lambda, exp.Transform)):
+        if isinstance(parent, (exp.Array, exp.Transform)):
+            depth += 1
         # A DOUBLE here could round a BIGINT in a sibling element (even
         # another subarray) before we select it.
         if isinstance(parent, exp.Array) and len(parent.expressions) > 1:
@@ -1841,10 +1863,10 @@ def _needs_integer_elements(value: exp.Expr) -> bool:
         value = parent
     if isinstance(parent, exp.EQ) and isinstance(parent.parent, exp.Update):
         return False
-    # A single index can defer the cast until after selection. A function
-    # or branch combining arrays must see the LONG elements up front.
+    # Only scalar indexing can defer the cast. A slice or an index into
+    # nested arrays leaves an array for the next operation (e.g. LIST_MIN).
     if isinstance(parent, exp.Bracket):
-        return any(isinstance(e, exp.Slice) for e in parent.expressions)
+        return depth > 1 or any(isinstance(e, exp.Slice) for e in parent.expressions)
     return isinstance(parent, (exp.Predicate, exp.Func, exp.DPipe))
 
 
@@ -1853,58 +1875,6 @@ def _outside_long(value: exp.Expr) -> exp.Expr:
         exp.LT(this=value.copy(), expression=exp.Literal.number(-(2**63))),
         exp.GTE(this=value.copy(), expression=exp.Literal.number(2**63)),
     )
-
-
-def _exact_floor_operands(statement: exp.Expr, targets: t.Dict[int, exp.DataType]) -> None:
-    """Compute with LONGs in range and retain the native extreme-value path.
-
-    A CASE around just the operand would promote its BIGINT arm back to
-    DOUBLE. Branch at the comparison or destination, after doing the math.
-    """
-    guards: t.Dict[int, t.Tuple[exp.Expr, exp.Expr, t.List[exp.Expr]]] = {}
-    types = {
-        id(value.unalias()): targets[i]
-        for i, value in enumerate(_get_values(statement))
-        if i in targets
-    }
-    for case in reversed(list(statement.find_all(exp.Case, exp.Bracket))):
-        if not case.meta.get("floor_long"):
-            continue
-        result: exp.Expr = case
-        calculated = False
-        while isinstance(
-            parent := result.parent, (exp.Paren, exp.Add, exp.Sub, exp.Mul, exp.Abs, exp.Neg)
-        ):
-            calculated |= not isinstance(parent, exp.Paren)
-            result = parent
-        if isinstance(parent, exp.Predicate) and not (
-            isinstance(parent, exp.EQ) and isinstance(parent.parent, exp.Update)
-        ):
-            result = parent
-        elif not calculated and (
-            id(result) in types
-            or isinstance(parent, (exp.Cast, exp.Alias, exp.Tuple, exp.Select))
-            or isinstance(parent, (exp.Array, exp.Lambda))
-            and not _needs_integer_elements(case)
-            or isinstance(parent, exp.EQ)
-            and isinstance(parent.parent, exp.Update)
-        ):
-            # A direct assignment already converts to the target type.
-            continue
-        if isinstance(result, exp.Predicate) or (calculated and id(result) in types):
-            if id(result) not in guards:
-                guards[id(result)] = (result, result.copy(), [])
-            guards[id(result)][2].append(_outside_long(case))
-        case.replace(exp.cast(case.copy(), "bigint"))
-    for expression, native, outside in reversed(guards.values()):
-        exact = expression.copy()
-        target = types.get(id(expression))
-        if target and not isinstance(expression, exp.Predicate):
-            native = exp.Cast(this=native, to=target.copy())
-            exact = exp.Cast(this=exact, to=target.copy())
-        expression.replace(
-            exp.Case(ifs=[exp.If(this=exp.or_(*outside), true=native)], default=exact)
-        )
 
 
 def _wide_rounded_double(value: exp.Expr, postgres: bool) -> exp.Expr:
@@ -2060,27 +2030,34 @@ def _as_decimal(
     return converted
 
 
-def _rewrite_floor_ceil_nan(node: exp.Expr) -> exp.Expr:
-    """
-    Wrap `FLOOR(x)` / `CEIL(x)` on floats so NaN returns 0, matching Spark (ANSI off and on).
-
-    Infinite inputs and values outside signed 64-bit integer range intentionally keep native
-    DuckDB/Postgres behavior (including native integer-target overflow errors), rather than being
-    clamped or refused.
-    """
-    arg = node.this.copy()
-    return exp.Case(
-        ifs=[
-            exp.If(
-                this=exp.EQ(
-                    this=exp.paren(arg, copy=False),
-                    expression=exp.cast(exp.Literal.string("NaN"), "double"),
+def _rewrite_floor_ceil(node: exp.Expr, *, direct: bool) -> exp.Expr:
+    """Only a direct write keeps the native extreme. Consumers read Spark's LONG."""
+    arg = exp.paren(node.this.copy(), copy=False)
+    branches = [
+        exp.If(
+            this=exp.EQ(this=arg.copy(), expression=exp.cast(exp.Literal.string("NaN"), "double")),
+            true=exp.Literal.number(0),
+        )
+    ]
+    result = node.copy()
+    if not direct:
+        # No DOUBLE reaches this CASE's result type. In particular, the
+        # largest LONG cannot be represented by a DOUBLE. Check NaN first
+        # because both engines order it above positive infinity.
+        branches.extend(
+            [
+                exp.If(
+                    this=exp.GTE(this=arg.copy(), expression=exp.Literal.number(2**63)),
+                    true=exp.cast(exp.Literal.number(2**63 - 1), "bigint"),
                 ),
-                true=exp.Literal.number(0),
-            )
-        ],
-        default=node.copy(),
-    )
+                exp.If(
+                    this=exp.LT(this=arg, expression=exp.Literal.number(-(2**63))),
+                    true=exp.cast(exp.Literal.number(-(2**63)), "bigint"),
+                ),
+            ]
+        )
+        result = exp.cast(result, "bigint")
+    return exp.Case(ifs=branches, default=result)
 
 
 def _is_regex_list_function(node: exp.Expr) -> bool:
@@ -2133,6 +2110,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     # These statements failed or were wrong before, so there is no earlier result to keep.
     is_new = (
         rounded_elements
+        or any(BOUND_UPDATE_INPUT in col.meta for col in prepared.find_all(exp.Column))
         or had_ambiguous_parameter(prepared, session.input_dialect)
         or (prepared != statement and to_sql(prepared) != to_sql(statement))
     )
@@ -2226,7 +2204,6 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     rewrite_rounding = False
     decimal_casts: t.Dict[int, t.Tuple[exp.Cast, bool]] = {}
     decimal_targets: t.Dict[int, t.Tuple[exp.DataType, bool]] = {}
-    integer_results: t.Dict[int, exp.DataType] = {}
     for part, condition in checks:
         for node in part.walk():
             if _is_regex_list_function(node):
@@ -2242,11 +2219,13 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 prepared_node = node_map.get(id(node))
                 if prepared_node is not None and not isinstance(prepared_node.parent, exp.Cast):
                     float_rewrites[id(prepared_node)] = prepared_node
-            if isinstance(node, exp.Bracket) and _indexed_values(node) and _is_integer_result(node):
-                # Keep native values inside the container. Convert the element
-                # where it is consumed, outside the scope of a lambda parameter.
-                if (element := node_map.get(id(node))) is not None:
-                    element.meta["floor_long"] = True
+            if (
+                isinstance(node, _LONG_ARITHMETIC)
+                and _is_integer_result(node)
+                and any(isinstance(x, (exp.Floor, exp.Ceil)) for x in _get_operands(node))
+                and (calculation := node_map.get(id(node))) is not None
+            ):
+                calculation.meta["wrap_long"] = True
             if isinstance(node, _ROUNDING) and _is_whole(node):
                 keep_integer = _is_integer_result(_rounding_input(node))
                 operand = _rounding_input(node)
@@ -2341,6 +2320,25 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                                     )
             if session._is_duckdb:
                 _widen_real_arrays(node, node_map)
+                if isinstance(node, exp.JSONKeys) and (keys := node_map.get(id(node))) is not None:
+                    # JSON_KEYS parses VARCHAR eagerly, even for a malformed
+                    # document whose keys Spark would return as NULL.
+                    keys.set("this", exp.TryCast(this=keys.this, to=exp.DataType.build("json")))
+                if (
+                    isinstance(node, exp.ArrayRemove)
+                    and (
+                        node.expression.is_type(exp.DataType.Type.DOUBLE)
+                        or node.expression.meta.get("is_double")
+                    )
+                    and (elements := _array_inputs(node.this))
+                    and all(isinstance(x, exp.Null) or _is_integer_result(x) for x in elements)
+                    and (remove := node_map.get(id(node))) is not None
+                ):
+                    # LIST_FILTER compares in DOUBLE but otherwise returns
+                    # the original LONG elements. Spark widens the array too.
+                    remove.set(
+                        "this", exp.Cast(this=remove.this, to=exp.DataType.build("array<double>"))
+                    )
             if (
                 isinstance(node, exp.ArrayContains)
                 and isinstance(node.this, exp.Array)
@@ -2389,8 +2387,6 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         ):
             if col_name is not None:
                 target_type = target_types.get(_normalize(col_name, engine))
-                if target_type and _is_integer_result(typed_val):
-                    integer_results[index] = target_type
                 # DuckDB rounds the exact literal 1.005 to 1.01 for DECIMAL. Forcing
                 # it through binary DOUBLE first would store 1.00 instead.
                 if target_type and target_type.is_type(exp.DataType.Type.DECIMAL):
@@ -2469,6 +2465,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 lookup.set("this", exp.Paren(this=lookup.this))
         _protect_postgres_multidimensional(checks, json_chains, node_map, session)
     # Rewrite inside out. A surrounding function or cast copies its input.
+    direct = {id(value.unalias().unnest()) for value in _get_values(prepared)}
     for rounding in reversed(list(prepared.find_all(*_ROUNDING)) if rewrite_rounding else []):
         if "keep_integer" not in rounding.meta:
             continue
@@ -2477,11 +2474,11 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         elif isinstance(rounding, exp.Round):
             rounding.replace(_rewrite_postgres_round_double(rounding))
         else:
-            corrected = _rewrite_floor_ceil_nan(rounding)
-            corrected.meta["floor_long"] = True
-            rounding.replace(corrected)
+            rounding.replace(_rewrite_floor_ceil(rounding, direct=id(rounding) in direct))
     if rewrite_rounding:
-        _exact_floor_operands(prepared, integer_results)
+        for operation in reversed(list(prepared.find_all(*_LONG_ARITHMETIC))):
+            if operation.meta.get("wrap_long"):
+                operation.replace(_wrap_long(operation))
     for cast, rounded in reversed(decimal_casts.values()):
         cast.replace(
             _as_decimal(

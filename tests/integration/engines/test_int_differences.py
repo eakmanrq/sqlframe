@@ -2286,7 +2286,65 @@ def test_rounded_array_consumer_type(session):
 
 def test_rounded_array_consumer_sql_functions(session):
     if not isinstance(session, PostgresSession):
-        pytest.skip("Postgres requires a subquery or subscript instead of a function call")
-    for sql in ("array_min(a)", "array_max(a)", "slice(a, 1, 2)"):
+        pytest.skip("These Spark functions have no direct Postgres equivalent")
+    for sql in (
+        "array_min(a)",
+        "array_max(a)",
+        "slice(a, 1, 2)",
+        "array_compact(a)",
+        "array_distinct(a)",
+        "array_except(a, a)",
+        "array_intersect(a, a)",
+        "json_object_keys(j)",
+        "sort_array(a)",
+        "array_sort(a)",
+    ):
         call = sqlglot.parse_one(sql, dialect="spark")
         assert get_unverified_function_difference(call, session, is_condition=False)
+
+
+@pytest.mark.parametrize(
+    "array",
+    [
+        "array_compact(array({value}))",
+        "nullif(array({value}), array(cast(0 as bigint)))",
+    ],
+)
+def test_rounded_array_origin(session, array):
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("DuckDB extrema over a transformed array")
+    for value, integral in (
+        ("floor(cast(d as double))", True),
+        ("ceil(cast(d as double))", True),
+        ("cast(d as double)", False),
+    ):
+        sql = f"round(array_min({array.format(value=value)}) * 1)"
+        expression = sqlglot.parse_one(sql, dialect="spark")
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
+        assert _is_integer_result(expression) is integral, expression
+
+
+@pytest.mark.parametrize(
+    "removed, keeps_long",
+    [("0", True), ("cast(0 as bigint)", True), ("cast(0 as double)", False)],
+)
+def test_removed_array_origin(session, removed, keeps_long):
+    if not isinstance(session, (DuckDBSession, PostgresSession)):
+        pytest.skip("DuckDB and Postgres write checks")
+    for value, integral in (
+        ("floor(cast(d as double))", keeps_long),
+        ("ceil(cast(d as double))", keeps_long),
+        ("cast(d as double)", False),
+    ):
+        expression = sqlglot.parse_one(
+            f"round(array_remove(array({value}), {removed})[0] * 1)", dialect="spark"
+        )
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
+        assert _is_integer_result(expression) is integral, expression
+
+
+def test_parsed_array_union_in_statement(session):
+    if not isinstance(session, (DuckDBSession, PostgresSession)):
+        pytest.skip("DuckDB and Postgres write checks")
+    call = sqlglot.parse_one("array_union(array(1), array(2))", dialect="spark")
+    assert get_unverified_function_difference(call, session, is_condition=False)
