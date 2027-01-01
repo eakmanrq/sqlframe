@@ -3037,7 +3037,11 @@ def test_untranslated_array_union(session, sent):
     )
 
 
-def test_array_remove_common_type(session, sent):
+@pytest.mark.parametrize(
+    "removed, amount",
+    [("double", 576460752303423620), ("float", 576460752303423490)],
+)
+def test_array_remove_common_type(session, sent, removed, amount):
     session._execute("""
         CREATE TABLE samples(id INT, a INT[], m MAP(INT, INT), v DOUBLE, b BIGINT, n DECIMAL(24,2));
         INSERT INTO samples VALUES
@@ -3049,7 +3053,7 @@ def test_array_remove_common_type(session, sent):
     """)
     t = session.table("samples")
     gate = (t.a[0] == 30) & (t.m[1] == 1)
-    value = F.expr("round(array_remove(array(floor(v)), cast(0 as double))[0] * 1)")
+    value = F.expr(f"round(array_remove(array(floor(v)), cast(0 as {removed}))[0] * 1)")
     if SQLGLOT_VERSION < (30, 34):
         check_stopped(
             session, sent, "samples", lambda: t.update({"n": value}, where=gate), "array_remove"
@@ -3061,13 +3065,55 @@ def test_array_remove_common_type(session, sent):
         (1, 2**53),
         (2, -(2**53)),
         (3, None),
-        (4, 576460752303423620),
-        (5, -576460752303423620),
+        (4, amount),
+        (5, -amount),
     ]
-    # A DOUBLE argument widens the array, so Spark also widens b for equality.
+    # Both FLOAT and DOUBLE coerce the array and b before equality.
     t.delete(gate & (value == t.b)).execute()
     assert stored(session, "samples", "id") == [(3,), (4,), (5,)]
     assert sum(s.startswith(("DELETE", "UPDATE")) for s in sent) == 2
+
+
+@pytest.mark.parametrize("array", ["ba", "array(b)"])
+def test_remove_double_from_bigint_array(session, sent, array):
+    session._execute("""
+        CREATE TABLE prices(id INT, a INT[], m MAP(INT, INT), b BIGINT, ba BIGINT[], n DECIMAL(24,2));
+        INSERT INTO prices SELECT id, [IF(id=5, 7, 30)], MAP {1:1}, b, [b], NULL
+        FROM (VALUES (1, 9007199254740991), (2, 9007199254740997),
+                     (3, -9007199254740991), (4, -9007199254740997), (5, 42)) AS pairs(id,b)
+    """)
+    t = session.table("prices")
+    value = F.expr(f"round(array_remove({array}, cast(0 as double))[0] * 1)")
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    if SQLGLOT_VERSION < (30, 34):
+        check_stopped(
+            session, sent, "prices", lambda: t.update({"n": value}, where=gate), "array_remove"
+        )
+        return
+    sent.clear()
+    t.update({"n": value}, where=gate).execute()
+    assert stored(session, "prices", "id,n") == [
+        (1, Decimal("9007199254740991.00")),
+        (2, Decimal("9007199254740996.00")),
+        (3, Decimal("-9007199254740991.00")),
+        (4, Decimal("-9007199254740996.00")),
+        (5, None),
+    ]
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+
+
+def test_remove_keeps_unchanged_lookup(session, sent):
+    session._execute("""
+        CREATE TABLE pairs(id INT, b BIGINT, ba BIGINT[]);
+        INSERT INTO pairs VALUES (1,10,[10]), (2,20,[30])
+    """)
+    t = session.table("pairs")
+    sent.clear()
+    t.delete(
+        (t.id < 3) & (F.expr("round(array_remove(ba, cast(0 as double))[0] * 1)") == t.b)
+    ).execute()
+    assert stored(session, "pairs", "id") == [(2,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
 
 
 @pytest.mark.parametrize("operation", ["positive", "negative", "minimum"])
