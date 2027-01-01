@@ -1016,30 +1016,51 @@ def _is_ascii(value: t.Optional[exp.Expr]) -> bool:
     )
 
 
-def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
-    """Trace a scalar lookup back to the expressions that determine its element type.
-
-    All elements of a constructor contribute to its common type, even with
-    a constant index. A transform contributes its body, never its input array.
-    """
-    if not isinstance(value, exp.Bracket) or len(value.expressions) != 1:
+def _array_inputs(array: exp.Expr) -> t.List[exp.Expr]:
+    """Possible values of one element, before the engine picks a common type."""
+    array = array.unnest()
+    if isinstance(array, exp.Array):
+        return array.expressions
+    if isinstance(array, exp.Null):
+        return [array]
+    if isinstance(array, exp.Transform) and isinstance(array.expression, exp.Lambda):
+        body = array.expression.this.unnest()
+        if body == array.expression.expressions[0]:
+            return _array_inputs(array.this)
+        return [body]
+    if isinstance(array, (exp.ArraySort, SORT_ARRAY, exp.ArrayFilter, exp.Reverse)):
+        return _array_inputs(array.this)
+    if isinstance(array, (exp.ArrayAppend, exp.ArrayPrepend)):
+        return [*_array_inputs(array.this), array.expression]
+    if isinstance(array, exp.Bracket) and len(array.expressions) == 1:
+        arrays = _array_inputs(array.this)
+    elif isinstance(array, (*CHOOSES, exp.Concat, exp.ArrayConcat)):
+        arrays = _result_inputs(array)
+    else:
+        # A stored array contributes the element's declared type, not the
+        # (possibly already widened) type of the conditional or constructor.
+        dtype = array if isinstance(array, exp.DataType) else array.type
+        if dtype and dtype.is_type(ARRAY) and dtype.expressions:
+            return [dtype.expressions[0]]
         return []
-    if isinstance(value.expressions[0], exp.Slice):
-        return []
-    source = value.this.unnest()
-    arrays = _indexed_values(source) if isinstance(source, exp.Bracket) else [source]
-    results: t.List[exp.Expr] = []
-    for array in arrays:
-        array = array.unnest()
-        if isinstance(array, exp.Array):
-            results.extend(array.expressions)
-        elif isinstance(array, exp.Transform) and isinstance(array.expression, exp.Lambda):
-            results.append(array.expression.this)
-        else:
+    results = []
+    for branch in arrays:
+        items = _array_inputs(branch)
+        if not items:
             return []
-    if not any(item.find(exp.Floor, exp.Ceil, exp.Round) for item in results):
-        return []
+        results.extend(items)
     return results
+
+
+def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
+    """Trace rounded inputs through all branches of an array lookup."""
+    if isinstance(value, exp.Bracket):
+        if len(value.expressions) != 1 or isinstance(value.expressions[0], exp.Slice):
+            return []
+    elif not isinstance(value, (exp.ArrayMin, exp.ArrayMax)):
+        return []
+    items = _array_inputs(value.this)
+    return items if any(item.find(exp.Floor, exp.Ceil, exp.Round) for item in items) else []
 
 
 def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
