@@ -6,6 +6,7 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from sqlframe.base import types
 from sqlframe.base.util import (
+    _duckdb_timestamp_to_micros,
     quote_preserving_alias_or_name,
     spark_to_sqlglot,
     sqlglot_to_spark,
@@ -77,6 +78,24 @@ def test_quote_preserving_alias_or_name(expression: t.Union[exp.Column, exp.Alia
 )
 def test_sqlglot_to_spark(dtype: str, expected: types.DataType):
     assert sqlglot_to_spark(exp.DataType.build(dtype)) == expected
+
+
+def test_duckdb_timestamp_ns_to_micros_with_nul_padding():
+    value = "1970-01-01 00:00:00." + "\x00" * 6 + "5"
+
+    assert _duckdb_timestamp_to_micros(value, "TIMESTAMP_NS") == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "type_name"),
+    [
+        ("1970-01-01 00:00:00.\x005", "TIMESTAMP"),
+        ("1970-01-01 00:00:00.1\x005", "TIMESTAMP_NS"),
+    ],
+)
+def test_duckdb_timestamp_to_micros_rejects_invalid_text(value: str, type_name: str):
+    with pytest.raises(ValueError, match=f"xxhash64 cannot hash the {type_name} value"):
+        _duckdb_timestamp_to_micros(value, type_name)
 
 
 @pytest.mark.parametrize(

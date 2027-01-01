@@ -720,6 +720,10 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
             pretty=pretty,
         )
 
+    def _get_optimizer_rules(self, expression: exp.Expr) -> t.List[t.Callable[..., exp.Expr]]:
+        """Return the optimization rules supported by this session for the query."""
+        return list(OPTIMIZER_RULES)
+
     def _optimize(
         self,
         expression: exp.Expr,
@@ -728,7 +732,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
     ) -> exp.Expr:
         dialect = dialect or self.input_dialect
         normalize_identifiers(expression, dialect=dialect)
-        rules = list(OPTIMIZER_RULES)
+        rules = self._get_optimizer_rules(expression)
         if quote_identifiers:
             quote_identifiers_func(expression, dialect=dialect)
         else:
