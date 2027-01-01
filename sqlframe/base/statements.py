@@ -1019,6 +1019,10 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 decimal_casts[id(cast)] = (cast, rounded)
             if session._is_duckdb:
                 _widen_real_arrays(node, node_map)
+                if isinstance(node, exp.JSONKeys) and (keys := node_map.get(id(node))) is not None:
+                    # JSON_KEYS parses VARCHAR eagerly, even for a malformed
+                    # document whose keys Spark would return as NULL.
+                    keys.set("this", exp.TryCast(this=keys.this, to=exp.DataType.build("json")))
                 if (
                     isinstance(node, exp.ArrayRemove)
                     and (
