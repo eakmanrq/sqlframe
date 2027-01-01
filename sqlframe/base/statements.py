@@ -613,6 +613,24 @@ def _check_destination_type(
 
 
 _ROUNDING = (exp.Floor, exp.Ceil, exp.Round)
+_LONG_ARITHMETIC = (exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)
+
+
+def _wrap_long(node: exp.Expr) -> exp.Expr:
+    """Evaluate one LONG operation in an exact wider type, then wrap as in non-ANSI Spark."""
+    # A product of two signed 64-bit values fits DECIMAL(38, 0). Widen
+    # before the operation so even a predicate can't overflow or be
+    # simplified as if subtraction always preserved the ordering.
+    calculation = node.copy()
+    calculation.set("this", exp.cast(calculation.this, "decimal(38,0)"))
+    half = exp.Literal.number(2**63)
+    width = exp.Literal.number(2**64)
+    shifted = exp.Add(this=calculation, expression=half.copy())
+    # Both engines give a negative remainder for negative dividends.
+    remainder = exp.Mod(this=exp.paren(shifted, copy=False), expression=width.copy())
+    positive = exp.Add(this=remainder, expression=width.copy())
+    residue = exp.Mod(this=exp.paren(positive, copy=False), expression=width)
+    return exp.cast(exp.Sub(this=residue, expression=half), "bigint")
 
 
 def _rounded_float_result(value: exp.Expr) -> t.Optional[bool]:
@@ -970,6 +988,13 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 prepared_node = node_map.get(id(node))
                 if prepared_node is not None and not isinstance(prepared_node.parent, exp.Cast):
                     float_rewrites[id(prepared_node)] = prepared_node
+            if (
+                isinstance(node, _LONG_ARITHMETIC)
+                and _is_integer_result(node)
+                and any(isinstance(x, (exp.Floor, exp.Ceil)) for x in _get_operands(node))
+                and (calculation := node_map.get(id(node))) is not None
+            ):
+                calculation.meta["wrap_long"] = True
             if isinstance(node, _ROUNDING) and _is_whole(node):
                 keep_integer = _is_integer_result(_rounding_input(node))
                 handle_nan = (
@@ -1130,6 +1155,10 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             rounding.replace(exp.paren(rounding.this.copy(), copy=False))
         else:
             rounding.replace(_rewrite_floor_ceil(rounding, direct=id(rounding) in direct))
+    if rounding_rewrites:
+        for operation in reversed(list(prepared.find_all(*_LONG_ARITHMETIC))):
+            if operation.meta.get("wrap_long"):
+                operation.replace(_wrap_long(operation))
     for cast, rounded in reversed(decimal_casts.values()):
         cast.replace(_as_decimal(cast.this, cast.to, rounded, safe=isinstance(cast, exp.TryCast)))
     # A function's output name belongs in SELECT, never on the RHS of SET or in VALUES.
