@@ -617,6 +617,21 @@ _ROUNDING = (exp.Floor, exp.Ceil, exp.Round)
 _LONG_ARITHMETIC = (exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)
 
 
+def _uses_rounded_long(node: exp.Expr) -> bool:
+    """Follow Spark LONG results through casts that preserve the signed value."""
+    for operand in _get_operands(node):
+        if isinstance(operand, (exp.Floor, exp.Ceil)):
+            return True
+        if (
+            isinstance(operand, exp.Cast)
+            and operand.to.is_type(exp.DataType.Type.BIGINT)
+            and _is_integer_result(operand.this)
+            and _uses_rounded_long(operand.this)
+        ):
+            return True
+    return False
+
+
 def _wrap_long(node: exp.Expr) -> exp.Expr:
     """Evaluate one LONG operation in an exact wider type, then wrap as in non-ANSI Spark."""
     # A product of two signed 64-bit values fits DECIMAL(38, 0). Widen
@@ -998,7 +1013,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             if (
                 isinstance(node, _LONG_ARITHMETIC)
                 and _is_integer_result(node)
-                and any(isinstance(x, (exp.Floor, exp.Ceil)) for x in _get_operands(node))
+                and _uses_rounded_long(node)
                 and (calculation := node_map.get(id(node))) is not None
             ):
                 calculation.meta["wrap_long"] = True
