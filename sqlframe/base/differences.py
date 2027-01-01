@@ -20,7 +20,7 @@ from functools import lru_cache
 import sqlglot
 from sqlglot import exp
 
-from sqlframe.base.lambdas import is_lambda_parameter
+from sqlframe.base.lambdas import _parameter_id, is_lambda_parameter
 
 if t.TYPE_CHECKING:
     from sqlframe.base.session import _BaseSession
@@ -1016,30 +1016,84 @@ def _is_ascii(value: t.Optional[exp.Expr]) -> bool:
     )
 
 
-def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
-    """Trace a scalar lookup back to the expressions that determine its element type.
+def _transform_source(value: exp.Expr) -> t.Optional[exp.Expr]:
+    """Find the array bound to a transform element, excluding positions and table columns."""
+    variable = _parameter_id(value)
+    if not variable and (
+        not isinstance(value, exp.Identifier) or isinstance(value.parent, exp.Column)
+    ):
+        return None
+    scope = value.find_ancestor(exp.Lambda)
+    while scope:
+        for index, parameter in enumerate(scope.expressions):
+            if variable == _parameter_id(parameter) if variable else value.name == parameter.name:
+                if index == 0 and isinstance(scope.parent, exp.Transform):
+                    return scope.parent.this
+                return None
+        scope = scope.find_ancestor(exp.Lambda)
+    return None
 
-    All elements of a constructor contribute to its common type, even with
-    a constant index. A transform contributes its body, never its input array.
-    """
-    if not isinstance(value, exp.Bracket) or len(value.expressions) != 1:
+
+def _array_inputs(array: exp.Expr) -> t.List[exp.Expr]:
+    """Possible values of one element, before the engine picks a common type."""
+    array = array.unnest()
+    if isinstance(array, exp.Array):
+        return array.expressions
+    if isinstance(array, exp.Null):
+        return [array]
+    if isinstance(array, exp.Transform) and isinstance(array.expression, exp.Lambda):
+        body = array.expression.this.unnest()
+        if _transform_source(body) is array.this:
+            return _array_inputs(array.this)
+        return [body]
+    if isinstance(array, (exp.ArraySort, SORT_ARRAY, exp.ArrayFilter, exp.Reverse)):
+        return _array_inputs(array.this)
+    if isinstance(array, (exp.ArrayAppend, exp.ArrayPrepend)):
+        return [*_array_inputs(array.this), array.expression]
+    if isinstance(array, exp.Bracket) and len(array.expressions) == 1:
+        arrays = _array_inputs(array.this)
+    elif isinstance(array, (*CHOOSES, exp.Concat, exp.ArrayConcat)):
+        arrays = _result_inputs(array)
+    else:
+        # A stored array contributes the element's declared type, not the
+        # (possibly already widened) type of the conditional or constructor.
+        dtype = array if isinstance(array, exp.DataType) else array.type
+        if dtype and dtype.is_type(ARRAY) and dtype.expressions:
+            return [dtype.expressions[0]]
         return []
-    if isinstance(value.expressions[0], exp.Slice):
-        return []
-    source = value.this.unnest()
-    arrays = _indexed_values(source) if isinstance(source, exp.Bracket) else [source]
-    results: t.List[exp.Expr] = []
-    for array in arrays:
-        array = array.unnest()
-        if isinstance(array, exp.Array):
-            results.extend(array.expressions)
-        elif isinstance(array, exp.Transform) and isinstance(array.expression, exp.Lambda):
-            results.append(array.expression.this)
-        else:
+    results = []
+    for branch in arrays:
+        items = _array_inputs(branch)
+        if not items:
             return []
-    if not any(item.find(exp.Floor, exp.Ceil, exp.Round) for item in results):
-        return []
+        results.extend(items)
     return results
+
+
+def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
+    """Trace rounded inputs through all branches of an array lookup."""
+    if isinstance(value, exp.Bracket):
+        if len(value.expressions) != 1 or isinstance(value.expressions[0], exp.Slice):
+            return []
+        array = value.this
+    elif isinstance(value, (exp.ArrayMin, exp.ArrayMax)):
+        array = value.this
+    elif isinstance(value, (exp.Column, exp.Identifier)):
+        array = _transform_source(value)
+    else:
+        return []
+    if array is None:
+        return []
+    items = _array_inputs(array)
+    for item in items:
+        if item.find(exp.Floor, exp.Ceil, exp.Round):
+            return items
+        # A second transform may consume a rounded result through arithmetic
+        # on its element. A captured column of the same name is independent.
+        for ref in item.find_all(exp.Column, exp.Identifier):
+            if (source := _transform_source(ref)) and source.find(exp.Floor, exp.Ceil, exp.Round):
+                return items
+    return []
 
 
 def _get_cast_values(value: exp.Expr) -> t.List[exp.Expr]:
@@ -1783,6 +1837,12 @@ def get_unverified_function_difference(
         )
     if not isinstance(node, exp.Func):
         return None
+    if (
+        SQLGLOT_VERSION < (30, 32)
+        and isinstance(node, exp.Exists)
+        and isinstance(node.expression, exp.Lambda)
+    ):
+        return f"SQLGlot omits the lambda of `exists` {context} on this version"
     has_scale = isinstance(node, (exp.Ceil, exp.Floor)) and bool(node.args.get("decimals"))
     if (
         isinstance(node, _CORE_SQL_FUNCS) or isinstance(node, _VERIFIED_SHARED_FUNCS)

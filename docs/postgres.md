@@ -231,7 +231,10 @@ Array comparisons use the elements in order, independent of the PostgreSQL lower
 includes both sides of `IN` and `NOT IN`, `COUNT(DISTINCT array_column)`, set operations and
 grouping by a projected alias. An array membership subquery containing only NULLs gives false
 for both `IN` and `NOT IN`. With the same subquery, `NOT (id = 0 OR a IN (...))` is false
-when `id` is positive. An empty subquery gives true for `NOT IN`. Qualify correlated columns
+when `id` is positive. The surrounding predicate matters. For example, if `p` is that
+membership test, Spark simplifies `p OR NOT CAST(p AS BOOLEAN)` to true, so
+`NOT COALESCE(p OR NOT CAST(p AS BOOLEAN), FALSE)` stores false and selects no rows.
+An empty subquery gives true for `NOT IN`. Qualify correlated columns
 with a visible relation and list the columns of ambiguous star projections explicitly.
 
 Unscaled rounding preserves exact BIGINT inputs. A `round` inside a CASE condition leaves integer
@@ -240,12 +243,16 @@ conversion to NUMERIC. For `round(DOUBLE)` the conversion follows the significan
 with PySpark 4.3.0 on Java 17. For example, rounding a DOUBLE value of `576460752303423616`
 and storing it as NUMERIC gives `576460752303423620` on Java 17 and `576460752303423600` on
 Java 21. For larger values, the conversion uses the binary spacing of the input and decimal
-arithmetic. It is independent of `extra_float_digits`. A rounded DOUBLE NaN or infinity stores
+arithmetic. It is independent of `extra_float_digits`. For example, `1.9342813113834084e25`
+rounds into NUMERIC as `19342813113834083000000000` on the Java 17 reference, one billion
+below the Java 21 value. A rounded DOUBLE NaN or infinity stores
 as NULL in NUMERIC. An explicit `TRY_CAST` of a whole
 rounded value to a narrower NUMERIC returns NULL when it cannot fit.
 
 SQLFrame keeps integer precision in comparisons and arithmetic on the results of `floor`
-and `ceil`, including after indexing a constructed array. Subtracting one from the minimum
+and `ceil`. A CASE or COALESCE combining a constructed array with a BIGINT array preserves
+integer elements before comparison or indexing, including in lower-bound checks.
+Subtracting one from the minimum
 BIGINT can raise a native arithmetic overflow.
 Spark raises an error with ANSI mode on and wraps to the maximum BIGINT with ANSI mode off.
 

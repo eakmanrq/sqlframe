@@ -2061,6 +2061,14 @@ def test_stored_value_allowlist_and_floor_ceil_extremes(session):
             if (r := get_unverified_function_difference(node, session, is_condition=False))
         ]
 
+    if is_pg or is_duck:
+        membership = F.expr("exists(array(floor(d)), x -> x = 1)")
+        reasons = stored_unverified(membership)
+        if SQLGLOT_VERSION < (30, 32):
+            assert any("`exists`" in reason and "lambda" in reason for reason in reasons)
+        else:
+            assert not reasons
+
     # 1. Unverified functions in stored values must report `for affected stored values` (not `conditions`).
     unverified_vals = [
         (F.md5("s"), "md5"),
@@ -2237,12 +2245,21 @@ def test_rounded_lookup_type(session):
     for item in (
         F.array(F.floor(d))[0],
         F.array(F.array(F.ceil(d)))[0][0],
+        F.when(d > 0, F.array(F.floor(d))).otherwise(F.array(F.lit(1)))[0],
+        F.coalesce(F.array(F.ceil(d)), F.array(F.floor(d)))[0],
+        F.coalesce(F.transform(F.array(d), lambda x: F.floor(x)), F.array(F.lit(0)))[0],
+        F.transform(F.transform(F.array(d), lambda x: F.floor(x)), lambda x: x + 0)[0],
+        F.transform(F.coalesce(F.array(F.ceil(d)), F.array(F.lit(0))), lambda x: x)[0],
         F.transform(F.array(d), lambda x: F.floor(x))[0],
     ):
         value = F.round(item * 1).expression.unalias()
         ContainerTypeAnnotator(schema=MappingSchema()).annotate(value)
         assert _is_integer_result(value), value
-    for item in (F.array(F.floor(d), d)[0], F.transform(F.array(d), lambda x: F.round(x))[0]):
+    for item in (
+        F.array(F.floor(d), d)[0],
+        F.transform(F.array(d), lambda x: F.round(x))[0],
+        F.coalesce(F.array(F.floor(d)), F.array(d))[0],
+    ):
         value = F.round(item * 1).expression.unalias()
         ContainerTypeAnnotator(schema=MappingSchema()).annotate(value)
         assert not _is_integer_result(value), value

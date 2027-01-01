@@ -17,11 +17,13 @@ from sqlframe.postgres import functions as F
 from tests.statement_checks import (
     READS_TYPES,
     check,
+    check_array_branches,
     check_floor_ceil,
     check_indexed_long,
     check_integer_intermediates,
     check_mixed_rounding,
     check_refused,
+    check_repeated_assignment,
     check_rounding_precision,
     check_sibling_functions,
     check_stopped,
@@ -3379,3 +3381,88 @@ def test_compound_subquery(session, sent):
     assert stored(session, "member_dst", "k AS id,x") == expected
     t.update({"x": F.expr(f"{p} IS FALSE")}, where=_array_json_condition(t)).execute()
     assert stored(session, "members") == [(1, True), (2, True), (3, True), (4, None)]
+
+
+def test_array_branches(session, sent):
+    check_array_branches(session, sent, F)
+
+
+def test_complementary_membership(session, sent):
+    session._execute("""
+        CREATE TABLE candidates(id INT, a INT[], j JSONB, x BOOLEAN);
+        INSERT INTO candidates VALUES
+            (1,ARRAY[30],'[1]',NULL),(2,ARRAY[30],'[1]',NULL),(3,ARRAY[7],'[1]',NULL);
+        CREATE TABLE lookup_keys(lb INT[]);
+        INSERT INTO lookup_keys VALUES (NULL);
+        CREATE TABLE selected_keys AS SELECT id AS k,x FROM candidates WHERE id<>2
+    """)
+    t, dst = session.table("candidates"), session.table("selected_keys")
+    p = "(a IN (SELECT lb FROM lookup_keys))"
+    either = f"({p} OR NOT CAST({p} AS BOOLEAN))"
+    expr = f"NOT COALESCE({either}, FALSE)"
+    expected = [(1, False), (2, False), (3, None)]
+    sent.clear()
+    for sql in (
+        expr,
+        f"({either}) IS FALSE",
+        f"NOT (NOT {p} OR CAST({p} AS BOOLEAN))",
+        f"NOT (CASE WHEN 1=1 THEN {p} ELSE FALSE END)",
+        f"NOT (CASE WHEN 4 > 3 THEN {p} ELSE TRUE END)",
+        f"NOT (CASE TRUE WHEN TRUE THEN {p} ELSE FALSE END)",
+        f"NOT (id = 0 OR {p} = (1 + 1 = 2))",
+        f"NOT ({p} OR NOT (CAST({p} AS BOOLEAN) AND TRUE))",
+        f"NOT ({p} OR NOT (CAST({p} AS BOOLEAN) OR FALSE))",
+        f"NOT ({p} OR CAST({p} AS BOOLEAN) = FALSE)",
+        f"NOT (CASE WHEN id > 0 THEN {p} ELSE {p} END)",
+        f"NOT COALESCE(NULL, {p})",
+        f"NOT ({p} OR NOT CAST((a IN (SELECT k.lb FROM lookup_keys k)) AS BOOLEAN))",
+    ):
+        t.delete(_array_json_condition(t) & F.expr(sql)).execute()
+        assert stored(session, "candidates", "id") == [(1,), (2,), (3,)]
+        t.update({"x": F.expr(sql)}, where=_array_json_condition(t)).execute()
+        assert stored(session, "candidates") == expected
+        session._execute("UPDATE candidates SET x=NULL")
+    # Here COALESCE observes the value, so its fallback changes the result.
+    t.update({"x": F.expr(f"NOT COALESCE({p}, FALSE)")}, where=_array_json_condition(t)).execute()
+    assert stored(session, "candidates") == [(1, True), (2, True), (3, None)]
+    t.update({"x": F.expr(f"NOT (id<>2 AND {p}=(1=1))")}, where=_array_json_condition(t)).execute()
+    assert stored(session, "candidates") == [(1, False), (2, True), (3, None)]
+    # Spark factors the common id test before simplifying the two complements.
+    mixed = f"NOT (({p} OR id = 1) AND (id = 1 OR NOT CAST({p} AS BOOLEAN)))"
+    session._execute("UPDATE candidates SET x=NULL")
+    t.update({"x": F.expr(mixed)}, where=_array_json_condition(t)).execute()
+    assert stored(session, "candidates") == [(1, False), (2, True), (3, None)]
+    dst.merge(
+        t,
+        dst.k == t.id,
+        [
+            WhenMatched(_array_json_condition(t)).update({"x": F.expr(expr)}),
+            WhenNotMatched(_array_json_condition(t)).insert({"k": t.id, "x": F.expr(expr)}),
+        ],
+    ).execute()
+    assert sum(s.startswith("MERGE") for s in sent) == 1
+    assert stored(session, "selected_keys", "k AS id,x") == expected
+
+
+def test_mixed_array_branches(session, sent):
+    session._execute("""
+        CREATE TABLE mixed_readings(id INT, a INT[], j JSONB, v DOUBLE PRECISION, ba BIGINT[],
+            va DOUBLE PRECISION[], x BOOLEAN);
+        INSERT INTO mixed_readings VALUES
+            (1,ARRAY[30],'[1]',9007199254740992,'[0:0]={9007199254740993}', ARRAY[2.5], NULL),
+            (2,ARRAY[30],'[1]',2.5,ARRAY[3],ARRAY[2.5],NULL),
+            (3,ARRAY[7],'[1]',1,ARRAY[1],ARRAY[1.0],NULL)
+    """)
+    t = session.table("mixed_readings")
+    array = F.when(t.id == 1, F.array(F.ceil(t.v))).otherwise(t.va)
+    sent.clear()
+    # With a DOUBLE array in a result arm, Spark widens both operands.
+    t.update({"x": array.copy() == t.ba}, where=_array_json_condition(t)).execute()
+    assert stored(session, "mixed_readings") == [(1, True), (2, False), (3, None)]
+    t.delete(_array_json_condition(t) & (t.ba == array)).execute()
+    assert stored(session, "mixed_readings", "id") == [(2,), (3,)]
+    assert sum(s.startswith("DELETE") for s in sent) == 1
+
+
+def test_repeated_assignment(session, sent):
+    check_repeated_assignment(session, sent, F)

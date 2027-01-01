@@ -21,11 +21,13 @@ from sqlframe.duckdb.table import DuckDBTable
 from tests.statement_checks import (
     READS_TYPES,
     check,
+    check_array_branches,
     check_floor_ceil,
     check_indexed_long,
     check_integer_intermediates,
     check_mixed_rounding,
     check_refused,
+    check_repeated_assignment,
     check_rounding_precision,
     check_sibling_functions,
     check_stopped,
@@ -977,6 +979,10 @@ def test_exists_in_sql(session, sent):
     if SQLGLOT_VERSION >= (30, 32):  # Older versions leave the condition of exists() out.
         check(session, "nulls", in_sql("NOT coalesce(exists(a, x -> x = 10), false)"), [1])
         check(session, "nulls", in_sql("exists(a, x -> x = 10)"), [2])
+    else:
+        check_refused(
+            session, sent, "nulls", in_sql("exists(a, x -> x = 10)"), "lambda of `exists`"
+        )
 
 
 def test_slice_in_sql(session, sent):
@@ -3458,3 +3464,47 @@ def test_merge_with_indexed_lambda_parameter(session, sent):
         (2, 2, True),
         (3, None, None),
     ]
+
+
+def test_array_branches(session, sent):
+    check_array_branches(session, sent, F)
+
+
+def test_repeated_assignment(session, sent):
+    check_repeated_assignment(session, sent, F)
+
+
+def test_stored_transform_branch(session, sent):
+    session._execute("""
+        CREATE TABLE nested_values(id INT, a INT[], m MAP(INT, INT), va DOUBLE[], ba BIGINT[],
+            x BIGINT, z BOOLEAN, n DECIMAL(24,2), i INT);
+        INSERT INTO nested_values VALUES
+            (1,[30],MAP {1:1},[9007199254740992],[9007199254740993],11,NULL,NULL,0),
+            (2,[30],MAP {1:1},[576460752303423616],[576460752303423616],11,NULL,NULL,0),
+            (3,[7],MAP {1:1},[1],[1],11,NULL,NULL,0)
+    """)
+    t = session.table("nested_values")
+    selected = F.coalesce(F.transform(t.va, lambda x: F.floor(x)), t.ba)
+    sent.clear()
+    t.update(
+        {"z": t.ba == selected.copy(), "n": F.round(selected[0] * 1), "i": t.a[0] + t.m[1]},
+        where=t.id < 3,
+    ).execute()
+    assert sum(s.startswith("UPDATE") for s in sent) == 1
+    assert stored(session, "nested_values", "id,z,n,i") == [
+        (1, False, 2**53, 31),
+        (2, True, 576460752303423616, 31),
+        (3, None, None, 0),
+    ]
+    inner = F.transform(t.va, lambda x: F.ceil(x))
+    for elements in (
+        F.transform(inner.copy(), lambda x: x + 0),
+        F.transform(F.coalesce(inner.copy(), t.ba), lambda x: x),
+    ):
+        session._execute("UPDATE nested_values SET n=NULL")
+        t.update({"n": F.round(elements[0] * 1)}, where=t.id < 3).execute()
+        assert stored(session, "nested_values", "id,n") == [
+            (1, 2**53),
+            (2, 576460752303423616),
+            (3, None),
+        ]

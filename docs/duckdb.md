@@ -286,10 +286,13 @@ on Java 17, including near the BIGINT limits. For a DOUBLE value of `57646075230
 storing `round(v)` gives `576460752303423620` on that JVM and `576460752303423600` on Java 21.
 Storing `round(floor(v) + 0)` keeps the exact integer on both JVMs. Beyond BIGINT, SQLFrame
 uses the binary spacing and integer arithmetic to avoid precision loss in DOUBLE text.
+For example, `1.9342813113834084e25` rounds into DECIMAL as `19342813113834083000000000`
+on the Java 17 reference, one billion below the Java 21 value.
 A rounded DOUBLE NaN or infinity stores as NULL in DECIMAL.
 
 SQLFrame preserves the integer result in comparisons and arithmetic, including after indexing
-a constructed array or the result of `transform`. For example,
+a constructed array or the result of `transform`. CASE and COALESCE combine integer
+arrays before comparison or indexing without promoting their elements to DOUBLE. For example,
 `floor(v) + 1` with `v = 9007199254740992.0` gives `9007199254740993`. Subtracting one from
 the minimum BIGINT can raise a native arithmetic overflow. Spark raises an error with ANSI mode
 on and wraps to the maximum BIGINT with ANSI mode off.

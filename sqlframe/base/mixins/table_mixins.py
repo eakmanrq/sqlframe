@@ -129,6 +129,10 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
             val.expression.find(exp.Bracket) for _, val in values
         )
         for key, val_column in values:
+            # One Column can feed several destinations. Bind each copy in
+            # the table scope before applying destination-specific casts.
+            if has_lookup and (self.session._is_duckdb or self.session._is_postgres):
+                val_column = val_column.copy()
             key_column: Column = self._ensure_and_normalize_col(key)
             key_expr = list(key_column.expression.find_all(exp.Column))
             if len(key_expr) > 1:

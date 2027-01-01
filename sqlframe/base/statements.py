@@ -29,6 +29,7 @@ from sqlglot.schema import MappingSchema
 
 from sqlframe.base.differences import (
     CASE_INSENSITIVE,
+    COMPARISONS,
     DIFFERENCE,
     IS_RIGHT,
     LONG_HEX,
@@ -36,6 +37,7 @@ from sqlframe.base.differences import (
     PATTERN_PART,
     SQLGLOT_VERSION,
     _array_comparison,
+    _array_inputs,
     _array_leaves,
     _get_cast_values,
     _get_duckdb_version,
@@ -864,36 +866,162 @@ def _get_unnest_arrays(select: exp.Select) -> t.List[exp.Expr]:
     return arrays
 
 
-def _membership_negated(node: exp.Expr) -> bool:
-    """Trace the polarity of an IN subquery through Spark's boolean predicates.
+def _integer_constant(value: exp.Expr) -> t.Optional[int]:
+    """Fold exact integer arithmetic only when even an INT would not overflow."""
+    value = value.unnest()
+    if value.is_int:
+        return int(value.to_py())
+    if not isinstance(value, (exp.Add, exp.Sub, exp.Mul)):
+        return None
+    left, right = _integer_constant(value.this), _integer_constant(value.expression)
+    if left is None or right is None:
+        return None
+    if isinstance(value, exp.Add):
+        result = left + right
+    elif isinstance(value, exp.Sub):
+        result = left - right
+    else:
+        result = left * right
+    return result if -(2**31) <= result < 2**31 else None
 
-    A NULL match satisfies neither IN nor NOT IN. Push the enclosing negation
-    down through AND and OR before choosing the fallback for this leaf. Stop
-    at consumers such as IS NULL and CASE, which observe the boolean value.
+
+def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
+    """Fold only predicates whose truth is independent of types and rows."""
+    value = value.unnest()
+    if isinstance(value, exp.Boolean):
+        return value.this
+    if isinstance(value, exp.Not):
+        test = _boolean_constant(value.this)
+        return None if test is None else not test
+    if isinstance(value, exp.Cast) and value.to.is_type(exp.DataType.Type.BOOLEAN):
+        return _boolean_constant(value.this)
+    if compare := COMPARISONS.get(type(value)):
+        left, right = _integer_constant(value.this), _integer_constant(value.expression)
+        if left is not None and right is not None:
+            return compare(left, right)
+        a, b = _boolean_constant(value.this), _boolean_constant(value.expression)
+        if a is not None and b is not None:
+            return compare(a, b)
+    if isinstance(value, (exp.And, exp.Or)):
+        a, b = _boolean_constant(value.this), _boolean_constant(value.expression)
+        if a is not None and b is not None:
+            return a and b if isinstance(value, exp.And) else a or b
+    return None
+
+
+def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
+    """If Spark can reduce a boolean expression to one input, return it and its polarity."""
+    if isinstance(node, exp.Not):
+        return node.this, True
+    if isinstance(node, exp.Paren) or (
+        isinstance(node, exp.Cast) and node.to.is_type(exp.DataType.Type.BOOLEAN)
+    ):
+        return node.this, False
+    if isinstance(node, (exp.And, exp.Or)):
+        identity = isinstance(node, exp.And)
+        for left, right in ((node.this, node.expression), (node.expression, node.this)):
+            if _boolean_constant(right) is identity:
+                return left, False
+    if isinstance(node, (exp.EQ, exp.NEQ)) and not isinstance(node.parent, exp.Update):
+        for left, right in ((node.this, node.expression), (node.expression, node.this)):
+            if (test := _boolean_constant(right)) is not None:
+                return left, test == isinstance(node, exp.NEQ)
+    if isinstance(node, exp.Coalesce):
+        args = [arg for arg in node.iter_expressions() if not isinstance(arg.unnest(), exp.Null)]
+        if len(args) == 1:
+            return args[0], False
+    if isinstance(node, exp.If):
+        test = _boolean_constant(node.this)
+        if test is not None and (arm := node.args.get("true" if test else "false")):
+            return arm, False
+    if isinstance(node, exp.Case):
+        default = node.args.get("default")
+        for branch in node.args["ifs"]:
+            condition = branch.this
+            if node.this is not None:
+                condition = exp.EQ(this=node.this.copy(), expression=condition.copy())
+            test = _boolean_constant(condition)
+            if test is None:
+                if default is not None and all(b.args["true"] == default for b in node.args["ifs"]):
+                    return default, False
+                break
+            if test:
+                return branch.args["true"], False
+        else:
+            if default is not None:
+                return default, False
+    return None
+
+
+def _predicate_key(node: exp.Expr) -> t.Tuple[exp.Expr, bool]:
+    inverted = False
+    while part := _predicate_input(node):
+        node, reverse = part
+        inverted ^= reverse
+    if isinstance(node, exp.In) and (query := node.args.get("query")):
+        # A local alias does not change a simple, single-source membership
+        # test. Never strip qualifiers across joins or nested query scopes.
+        select = query.unnest()
+        source = select.args.get("from_")
+        if (
+            isinstance(select, exp.Select)
+            and source
+            and isinstance(source.this, exp.Table)
+            and source.this.alias
+            and not source.this.alias_column_names
+            and not select.args.get("joins")
+            and not select.find(exp.Subquery)
+        ):
+            alias = source.this.alias
+            node = node.copy()
+            inner = node.args["query"].unnest()
+            inner.args["from_"].this.set("alias", None)
+            for col in inner.find_all(exp.Column):
+                if col.table == alias:
+                    col.set("table", None)
+    return node, inverted
+
+
+def _complements(parent: exp.Expr, membership: exp.Expr) -> bool:
+    """Spark can factor common terms before it simplifies a pair of complements."""
+    lhs, rhs = parent.this.unnest(), parent.expression.unnest()
+    a, reverse_a = _predicate_key(lhs)
+    b, reverse_b = _predicate_key(rhs)
+    if a == b and reverse_a != reverse_b:
+        return True
+    # (p OR q) AND (q OR NOT p) reduces to q. Only p and its
+    # complement disappear. The polarity of q still matters.
+    operation = exp.Or if isinstance(parent, exp.And) else exp.And
+    if not isinstance(lhs, operation) or not isinstance(rhs, operation):
+        return False
+    left = {_predicate_key(term) for term in lhs.flatten()}
+    right = {_predicate_key(term) for term in rhs.flatten()}
+    if len(left - right) != 1 or len(right - left) != 1:
+        return False
+    key, inverted = next(iter(left - right))
+    return (key, not inverted) in right - left and key == _predicate_key(membership)[0]
+
+
+def _membership_negated(node: exp.Expr) -> bool:
+    """Trace an IN subquery through the surrounding Spark predicate.
+
+    A NULL match satisfies neither IN nor NOT IN. Spark simplifies complements
+    and constant branches before pushing negation through AND and OR. Stop at
+    consumers such as IS NULL and nonconstant CASE that observe the value.
     """
+    membership = node
     negated = False
     while (parent := node.parent) is not None:
-        if isinstance(parent, exp.Not):
-            negated = not negated
-        elif isinstance(parent, (exp.EQ, exp.NEQ)) and not isinstance(parent.parent, exp.Update):
-            other = parent.expression if node is parent.this else parent.this
-            literal = other.unnest()
-            if not isinstance(literal, exp.Boolean):
-                break
-            if literal.this == isinstance(parent, exp.NEQ):
-                negated = not negated
-        elif isinstance(parent, (exp.And, exp.Or)):
-            # Spark simplifies complementary predicates before turning an
-            # IN subquery into an existence check.
-            a, b = parent.this.unnest(), parent.expression.unnest()
-            if (isinstance(a, exp.Not) and a.this.unnest() == b) or (
-                isinstance(b, exp.Not) and b.this.unnest() == a
-            ):
+        if isinstance(parent, exp.If) and isinstance(parent.parent, exp.Case):
+            parent = parent.parent
+        if isinstance(parent, (exp.And, exp.Or)):
+            if _complements(parent, membership):
                 return False
-        elif not isinstance(parent, exp.Paren) and not (
-            isinstance(parent, exp.Cast) and parent.to.is_type(exp.DataType.Type.BOOLEAN)
-        ):
-            break
+        else:
+            part = _predicate_input(parent)
+            if not part or part[0] != node:
+                break
+            negated ^= part[1]
         node = parent
     return negated
 
@@ -926,6 +1054,27 @@ def _type_null_projections(
                         _type_null_projections(inner, dtype, node_map)
 
 
+def _mixed_rounded_arrays(comparison: exp.Expr) -> bool:
+    """A DOUBLE result arm widens the whole array comparison in Spark."""
+    if not comparison.find(exp.Floor, exp.Ceil):
+        return False
+    groups = [_array_inputs(op) for op in _array_comparison(comparison)]
+    if len(groups) < 2 or not all(groups):
+        return False
+    integer = floating = False
+    for group in groups:
+        for item in group:
+            if isinstance(item, exp.Null):
+                continue
+            if _is_integer_result(item):
+                integer = True
+            elif item.is_type(exp.DataType.Type.DOUBLE):
+                floating = True
+            else:
+                return False
+    return integer and floating
+
+
 def _protect_postgres_multidimensional(
     checks: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr]]],
     json_chains: t.Dict[
@@ -952,6 +1101,7 @@ def _protect_postgres_multidimensional(
         t.Tuple[str, t.Any]
     ] = []  # ("json", ...) or ("array", (prepared_chain, typed_chain))
     memberships: t.List[exp.Expr] = []
+    widen: t.List[exp.Expr] = []
     rebase_exprs: t.List[exp.Expr] = []
     seen_rebase: t.Set[int] = set()
     rebase_projs: t.List[exp.Expr] = []
@@ -1152,6 +1302,8 @@ def _protect_postgres_multidimensional(
 
             # Collect Postgres array operands needing `(arr)[:]` rebasing for non-1 lower bounds.
             if isinstance(node, _ARRAY_CMP_OPS) and not isinstance(node.parent, exp.Update):
+                if _mixed_rounded_arrays(node) and (comparison := node_map.get(id(node))):
+                    widen.append(comparison)
                 if isinstance(node, exp.Between):
                     for op in (node.this, node.args.get("low"), node.args.get("high")):
                         _add_rebase(op)
@@ -1331,6 +1483,11 @@ def _protect_postgres_multidimensional(
         _rebase_select_projection(prep_proj)
     for prep_expr in reversed(rebase_exprs):
         prep_expr.replace(_rebase_pg_array(prep_expr))
+    for comparison in reversed(widen):
+        for operand in _array_comparison(comparison):
+            operand.replace(
+                exp.Cast(this=operand.copy(), to=_array_of(exp.DataType.build("double")))
+            )
     predicates = [(predicate, _membership_negated(predicate)) for predicate in memberships]
     for predicate, negated in reversed(predicates):
         fallback = exp.true() if negated else exp.false()
@@ -1545,12 +1702,16 @@ def _needs_integer_elements(value: exp.Expr) -> bool:
         # another subarray) before we select it.
         if isinstance(parent, exp.Array) and len(parent.expressions) > 1:
             return True
+        if isinstance(parent, exp.Transform) and parent.this is value:
+            return True
         value = parent
     if isinstance(parent, exp.EQ) and isinstance(parent.parent, exp.Update):
         return False
-    return isinstance(parent, (exp.Predicate, exp.ArrayContains)) or (
-        isinstance(parent, exp.Anonymous) and parent.name.upper() == "ANY"
-    )
+    # A single index can defer the cast until after selection. A function
+    # or branch combining arrays must see the LONG elements up front.
+    if isinstance(parent, exp.Bracket):
+        return any(isinstance(e, exp.Slice) for e in parent.expressions)
+    return isinstance(parent, (exp.Predicate, exp.Func, exp.DPipe))
 
 
 def _outside_long(value: exp.Expr) -> exp.Expr:
@@ -1619,17 +1780,26 @@ def _wide_rounded_double(value: exp.Expr, postgres: bool) -> exp.Expr:
     binary64 magnitude down by one representable value, including at powers
     of two. Find the coarsest decimal rounding strictly inside half that gap.
     Only two steps are needed: the powers of ten above and below the gap.
+
+    At a gap of 2**32 the Java 17 reference sometimes picks the lower
+    billion instead of the nearest one. Typed Spark inserts over a full
+    decimal period (10**10 / gcd(10**10, 2**32) consecutive significands)
+    give 947366400 as the last residue rounding up and 947366912 as the
+    first rounding down. Apply that boundary only after trying 10 billion.
     """
     measure = """
         SELECT x, ABS(x - x * CAST('0.9999999999999999' AS DOUBLE PRECISION)) AS spacing
         FROM (SELECT :amount AS x) AS input_value
     """
+    lower_billion = "spacing = 4294967296 AND ABS(n) % 1000000000 >= 947366912"
     if postgres:
         # The significand fits BIGINT. Rebuild the power-of-two factor in
         # NUMERIC without passing through extra_float_digits or a float cast.
         conversion = """
             SELECT CASE WHEN ABS(n - ROUND(n, -digits)) < spacing / 2
-                        THEN ROUND(n, -digits) ELSE ROUND(n, 1 - digits) END
+                        THEN ROUND(n, -digits)
+                        WHEN {lower_billion} THEN TRUNC(n, 1 - digits)
+                        ELSE ROUND(n, 1 - digits) END
             FROM (
                 SELECT CAST(x / spacing AS BIGINT)
                            * POWER(CAST(2 AS NUMERIC), CAST(ROUND(LN(spacing) / LN(2)) AS INT)) AS n,
@@ -1644,7 +1814,7 @@ def _wide_rounded_double(value: exp.Expr, postgres: bool) -> exp.Expr:
             SELECT CAST(SIGN(x) AS BIGINT) * (n +
                 CASE WHEN r * 2 < spacing THEN -r
                      WHEN (10 * step - r) * 2 < spacing THEN 10 * step - r
-                     WHEN (r % step) * 2 < step THEN -(r % step)
+                     WHEN (r % step) * 2 < step OR ({lower_billion}) THEN -(r % step)
                      ELSE step - (r % step) END)
             FROM (
                 SELECT x, n, spacing, step, n % (step * 10) AS r
@@ -1657,7 +1827,10 @@ def _wide_rounded_double(value: exp.Expr, postgres: bool) -> exp.Expr:
         """
     # A correlated scalar subquery evaluates the operand in its own scope
     # and lets the arithmetic reuse it without copying the user's expression.
-    query = parse_one(conversion.format(measure=measure), read="postgres" if postgres else "duckdb")
+    query = parse_one(
+        conversion.format(measure=measure, lower_billion=lower_billion),
+        read="postgres" if postgres else "duckdb",
+    )
     # DuckDB can bind a column in :amount to its own SELECT alias.
     names = {item.name.lower() for item in value.find_all(exp.Identifier)}
     alias = "x"
@@ -1905,7 +2078,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
     float_rewrites: t.Dict[int, exp.Expr] = {}
-    rounding_rewrites: t.Dict[int, t.Tuple[exp.Expr, bool]] = {}
+    rewrite_rounding = False
     decimal_casts: t.Dict[int, t.Tuple[exp.Cast, bool]] = {}
     decimal_targets: t.Dict[int, t.Tuple[exp.DataType, bool]] = {}
     integer_results: t.Dict[int, exp.DataType] = {}
@@ -1946,7 +2119,10 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 )
                 prepared_node = node_map.get(id(node))
                 if prepared_node is not None and (keep_integer or handle_float):
-                    rounding_rewrites[id(prepared_node)] = (prepared_node, keep_integer)
+                    # A Postgres origin check may copy this operand into
+                    # several branches. Carry the decision with each copy.
+                    prepared_node.meta["keep_integer"] = keep_integer
+                    rewrite_rounding = True
             if (
                 isinstance(node, exp.Cast)
                 and node.to.is_type(exp.DataType.Type.DECIMAL)
@@ -2128,10 +2304,21 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     for prepared_float in float_rewrites.values():
         prepared_float.replace(exp.cast(prepared_float.copy(), "double"))
     if session._is_postgres and checks:
+        # Postgres requires parentheses around a function result before
+        # subscripting it, including calls copied into lower-bound guards.
+        for lookup in lookups:
+            if (
+                rewrite_rounding
+                and isinstance(lookup.this, exp.Func)
+                and not isinstance(lookup.this, exp.Array)
+            ):
+                lookup.set("this", exp.Paren(this=lookup.this))
         _protect_postgres_multidimensional(checks, json_chains, node_map, session)
     # Rewrite inside out. A surrounding function or cast copies its input.
-    for rounding, keep_integer in reversed(rounding_rewrites.values()):
-        if keep_integer:
+    for rounding in reversed(list(prepared.find_all(*_ROUNDING)) if rewrite_rounding else []):
+        if "keep_integer" not in rounding.meta:
+            continue
+        if rounding.meta["keep_integer"]:
             rounding.replace(exp.paren(_rounding_input(rounding).copy(), copy=False))
         elif isinstance(rounding, exp.Round):
             rounding.replace(_rewrite_postgres_round_double(rounding))
@@ -2139,7 +2326,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             corrected = _rewrite_floor_ceil_nan(rounding)
             corrected.meta["floor_long"] = True
             rounding.replace(corrected)
-    if rounding_rewrites:
+    if rewrite_rounding:
         _exact_floor_operands(prepared, integer_results)
     for cast, rounded in reversed(decimal_casts.values()):
         cast.replace(
