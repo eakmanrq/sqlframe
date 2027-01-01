@@ -677,7 +677,13 @@ def check_repeated_assignment(session, sent, F):
     column = t.x
     sent.clear()
     with pytest.raises(ValueError, match="Column `x` does not exist in the table"):
-        t.update({"d": column, "c": column}, where=(t.id < 3) & unchanged).execute()
+        t.update({"d": column, "c": column}, where=(t.id < 3) & unchanged.copy()).execute()
+    # Binding a separate SQL input cannot resolve the shared column.
+    column = F.round(t.x)
+    with pytest.raises(ValueError, match="Column `x` does not exist in the table"):
+        t.update(
+            {"d": column, "c": column, "n": F.expr("floor(x)")}, where=(t.id < 3) & unchanged
+        ).execute()
     assert not any(s.startswith("UPDATE") for s in sent)
     assert stored(session, "readings_by_scale", "id,n,d,c") == [
         (1, 0, 0, 0),
