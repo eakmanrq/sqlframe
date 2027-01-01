@@ -3603,7 +3603,9 @@ def test_membership_scope(session, sent):
     assert stored(session, "candidates", "id") == [(1,), (2,), (3,)]
 
 
-@pytest.mark.parametrize("operation", ["positive", "negative", "minimum"])
+@pytest.mark.parametrize(
+    "operation", ["positive", "negative", "minimum", "cast", "sql_floor", "sql_ceil"]
+)
 def test_rounded_arithmetic(session, sent, operation):
     check_rounded_arithmetic(session, sent, F, operation)
 
@@ -3614,6 +3616,7 @@ def test_rounded_arithmetic(session, sent, operation):
         "array_compact(array(1, cast(null as int)))",
         "array_distinct(array(1, 1))",
         "sort_array(array(1))",
+        "map_keys(map(1,1))",
         "array_union(array(1), array(1))",
     ],
 )
@@ -3664,6 +3667,50 @@ def test_removed_array_element(session, sent, item):
         ("NOT CASE WHEN COALESCE(TRUE, id > 0) THEN {p} ELSE TRUE END", [], [False, False]),
         ("NOT (CASE WHEN id > 0 THEN TRUE ELSE TRUE END = {p})", [], [False, False]),
         ("NOT ({p} = COALESCE(id > 0, TRUE))", [1, 2], [True, True]),
+        ("NOT ({p} = CASE WHEN id > 0 THEN TRUE ELSE 1 = 1 END)", [], [False, False]),
+        ("NOT ({p} = IF(id > 0, TRUE, NOT FALSE))", [], [False, False]),
+        (
+            "NOT ({p} = CASE WHEN CAST(NULL AS BOOLEAN) THEN id = 0 ELSE TRUE END)",
+            [],
+            [False, False],
+        ),
+        ("NOT ({p} = COALESCE(id > 0 OR TRUE, id > 0))", [], [False, False]),
+        ("NOT (COALESCE(id > 0 OR TRUE, FALSE) = {p})", [], [False, False]),
+        ("NOT ({p} <> COALESCE(FALSE AND id > 0, id > 0))", [], [False, False]),
+        (
+            "NOT ({p} = CASE WHEN id > 0 THEN 4 = 4 ELSE COALESCE(CAST(NULL AS BOOLEAN), TRUE) END)",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p} = COALESCE(CASE WHEN id > 0 THEN CAST(NULL AS BOOLEAN) ELSE CAST(NULL AS BOOLEAN) END, TRUE))",
+            [],
+            [False, False],
+        ),
+        ("((id = 1 OR id = 1) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        (
+            "((id = 1 AND a[0] = 30) OR (1 = id AND id <> 4)) AND NOT ({p} = (id > 0))",
+            [],
+            [True, False],
+        ),
+        ("(id = 1 OR id = 1 + 0) AND NOT ({p} = (id > 0))", [], [True, False]),
+        ("NOT (id <> 1 AND id <> 1) AND NOT ({p} = (id > 0))", [], [True, False]),
+        ("(id = 1 OR id = 2) AND NOT ({p} = (id > 0))", [1, 2], [True, True]),
+        (
+            "(id = 1 AND NOT ({p} = (id > 0))) OR (id > 1 AND NOT ({p} = (id > 0)))",
+            [2],
+            [True, True],
+        ),
+        ("NOT ({p} = (CAST(id AS INT) >= id))", [], [True, True]),
+        ("NOT ({p} = (id + 0 >= id))", [], [True, True]),
+        ("NOT ({p} = (1 * id >= id))", [], [True, True]),
+        ("NOT ({p} = ((id >= id) AND TRUE))", [], [True, True]),
+        ("NOT ({p} = COALESCE(id >= id, FALSE))", [], [True, True]),
+        ("NOT ({p} = CASE WHEN id >= id THEN TRUE ELSE FALSE END)", [], [True, True]),
+        ("NOT ({p} = (CAST(id AS BIGINT) >= id))", [1, 2], [True, True]),
+        ("NOT ({p} = (id + 0L >= id))", [1, 2], [True, True]),
+        ("NOT ({p} = (id - 0 >= id))", [1, 2], [True, True]),
+        ("NOT ({p} = (id + 1 >= id + 1))", [1, 2], [True, True]),
     ],
 )
 def test_membership_local_constraints(session, sent, predicate, matches, values):
@@ -3722,3 +3769,72 @@ def test_membership_local_constraints(session, sent, predicate, matches, values)
     t.delete(selected()).execute()
     assert stored(session, "alternatives", "id") == [(i,) for i in (1, 2, 3) if i not in matches]
     assert sum(s.startswith(("DELETE", "UPDATE", "MERGE")) for s in sent) == 5
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "map_keys(map(1,1))",
+        "arrays_zip(array(1),array(2))",
+        "regexp_extract_all('abc','(a)',1)",
+        "split('abc','x')",
+    ],
+)
+def test_untranslated_predicate(session, sent, call):
+    session._execute("""
+        CREATE TABLE batches(id INT, a INT[], j JSONB, ba BIGINT[]);
+        INSERT INTO batches VALUES (1, ARRAY[30], '[1]', NULL), (2, ARRAY[7], '[1]', NULL);
+        CREATE TABLE placed AS SELECT id, ba FROM batches WHERE id=1
+    """)
+    t = session.table("batches")
+    dst = session.table("placed")
+
+    def condition():
+        return _array_json_condition(t) & (F.size(F.expr(call)) == 1)
+
+    reason = "for affected write conditions"
+    check_stopped(session, sent, "batches", lambda: t.delete(condition()), reason)
+    check_stopped(
+        session, sent, "batches", lambda: t.update({"ba": t.ba}, where=condition()), reason
+    )
+    check_stopped(
+        session,
+        sent,
+        "placed",
+        lambda: dst.merge(t, (dst.id == t.id) & condition(), [WhenMatched().update({"ba": t.ba})]),
+        reason,
+    )
+    check_stopped(
+        session,
+        sent,
+        "placed",
+        lambda: dst.merge(t, dst.id == t.id, [WhenMatched(condition()).update({"ba": t.ba})]),
+        reason,
+    )
+
+
+def test_untranslated_later_insert(session, sent):
+    session._execute("""
+        CREATE TABLE batches(id INT, a INT[], j JSONB);
+        INSERT INTO batches VALUES (1, ARRAY[30], '[1]'), (2, ARRAY[30], '[1]'), (3, ARRAY[7], '[1]');
+        CREATE TABLE placed(id INT, ba BIGINT[]);
+        INSERT INTO placed VALUES (1, NULL)
+    """)
+    t = session.table("batches")
+    dst = session.table("placed")
+    check_stopped(
+        session,
+        sent,
+        "placed",
+        lambda: dst.merge(
+            t,
+            dst.id == t.id,
+            [
+                WhenMatched(_array_json_condition(t)).update({"ba": F.array(F.lit(1))}),
+                WhenNotMatched(_array_json_condition(t)).insert(
+                    {"id": t.id, "ba": F.expr("map_keys(map(1,1))")}
+                ),
+            ],
+        ),
+        "for affected stored values",
+    )

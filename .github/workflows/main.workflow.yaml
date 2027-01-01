@@ -9,6 +9,7 @@ on:
       - 'scripts/**'
       - 'Makefile'
       - 'pyproject.toml'
+      - 'renovate.json'
       - 'scripts/test-trino.sh'
   pull_request:
     types:
@@ -21,6 +22,7 @@ on:
     - 'scripts/**'
     - 'Makefile'
     - 'pyproject.toml'
+    - 'renovate.json'
     - 'scripts/test-trino.sh'
     - 'uv.lock'
 jobs:

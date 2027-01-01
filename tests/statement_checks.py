@@ -804,16 +804,43 @@ def check_rounded_arithmetic(session, sent, F, operation):
         value = F.floor(t.v) - 1024
         expected = [2**63 - 1 - 1024, 1025, 999, 0, 0, 0]
         predicate = value > expected[0]
-    elif operation == "minimum":
+    elif operation in ("minimum", "cast", "sql_floor", "sql_ceil"):
         gate = gate & t.id.isin(2, 3, 6)
-        value = F.floor(t.v) - 1
-        expected = [0, 2048, 999, 0, 0, 2**63 - 1]
+        if operation == "minimum":
+            value = F.floor(t.v) - 1
+        elif operation == "cast":
+            value = F.floor(t.v).cast("bigint") - 1
+        else:
+            fn = "floor" if operation == "sql_floor" else "ceil"
+            value = F.expr(f"cast({fn}(v) as bigint) - 1")
+        expected = [0, 2049 if operation == "sql_ceil" else 2048, 999, 0, 0, 2**63 - 1]
         predicate = value < 0
     else:
         gate = gate & t.id.isin(2, 3, 4, 5)
         value = F.ceil(t.v) + 1024
         expected = [0, 3074, 999, -(2**63) + 1024, -1025, 0]
         predicate = value < expected[3]
+    if operation in ("cast", "sql_floor", "sql_ceil") and isinstance(t, MergeSupportMixin):
+        session._execute("""
+            CREATE TABLE fees(k INT, amount DECIMAL(38,0));
+            INSERT INTO fees VALUES (3, 999), (6, 0)
+        """)
+        dst = session.table("fees")
+        sent.clear()
+        dst.merge(
+            t,
+            dst.k == t.id,
+            [
+                WhenMatched(gate.copy()).update({"amount": value.copy()}),
+                WhenNotMatched(gate.copy()).insert({"k": t.id, "amount": value.copy()}),
+            ],
+        ).execute()
+        assert stored(session, "fees", "k AS id,amount") == [
+            (2, expected[1]),
+            (3, 999),
+            (6, 2**63 - 1),
+        ]
+        assert sum(sql.startswith("MERGE") for sql in sent) == 1
     sent.clear()
     t.delete(gate.copy() & (predicate.copy() | (t.id == 2))).execute()
     assert stored(session, "arith", "id") == [(1,), (3,), (4,), (5,), (6,)]

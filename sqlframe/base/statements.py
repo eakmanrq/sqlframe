@@ -69,6 +69,7 @@ from sqlframe.base.transforms import (
 
 if t.TYPE_CHECKING:
     from sqlframe.base.session import _BaseSession
+    from sqlframe.duckdb.session import DuckDBSession
 
 ARRAY = exp.DataType.Type.ARRAY
 JSONS = (exp.DataType.Type.JSON, exp.DataType.Type.JSONB)
@@ -926,10 +927,22 @@ def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
         if a is not None and b is not None:
             return compare(a, b)
     if isinstance(value, (exp.And, exp.Or)):
+        # An absorbing operand decides the result even if the other side
+        # is NULL or depends on a row, including inside COALESCE and CASE.
+        absorbing = isinstance(value, exp.Or)
         a, b = _boolean_constant(value.this), _boolean_constant(value.expression)
+        if a is absorbing or b is absorbing:
+            return absorbing
         if a is not None and b is not None:
-            return a and b if isinstance(value, exp.And) else a or b
+            return not absorbing
     return None
+
+
+def _same_boolean_result(left: exp.Expr, right: exp.Expr) -> bool:
+    if left == right:
+        return True
+    known = _boolean_constant(left)
+    return known is not None and known is _boolean_constant(right)
 
 
 def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
@@ -954,20 +967,24 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
         if len(args) == 1:
             return args[0], False
     if isinstance(node, exp.If):
-        if node.args["true"] == node.args.get("false"):
+        if (other := node.args.get("false")) and _same_boolean_result(node.args["true"], other):
             return node.args["true"], False
-        test = _boolean_constant(node.this)
+        test = False if _null_operand(node.this) else _boolean_constant(node.this)
         if test is not None and (arm := node.args.get("true" if test else "false")):
             return arm, False
     if isinstance(node, exp.Case):
         default = node.args.get("default")
         for branch in node.args["ifs"]:
             condition = branch.this
+            if _null_operand(condition) or (node.this is not None and _null_operand(node.this)):
+                continue
             if node.this is not None:
                 condition = exp.EQ(this=node.this.copy(), expression=condition.copy())
             test = _boolean_constant(condition)
             if test is None:
-                if default is not None and all(b.args["true"] == default for b in node.args["ifs"]):
+                if default is not None and all(
+                    _same_boolean_result(b.args["true"], default) for b in node.args["ifs"]
+                ):
                     return default, False
                 break
             if test:
@@ -1031,6 +1048,16 @@ def _null_operand(node: exp.Expr) -> bool:
     node = node.unnest()
     while isinstance(node, exp.Cast):
         node = node.this.unnest()
+    if isinstance(node, exp.Case):
+        arms = [branch.args["true"] for branch in node.args["ifs"]]
+        if default := node.args.get("default"):
+            arms.append(default)
+        return all(_null_operand(arm) for arm in arms)
+    if isinstance(node, exp.If):
+        other = node.args.get("false")
+        return _null_operand(node.args["true"]) and (other is None or _null_operand(other))
+    if isinstance(node, exp.Coalesce):
+        return all(_null_operand(arg) for arg in node.iter_expressions())
     return isinstance(node, exp.Null)
 
 
@@ -1047,6 +1074,65 @@ def _filter_of(node: exp.Expr) -> t.Optional[exp.Expr]:
     return None
 
 
+def _identity_column(
+    key: exp.Expr, typed_columns: t.Dict[int, exp.Column], *, binding: bool = False
+) -> t.Optional[exp.Column]:
+    """Strip integer identities, preserving type changes in self-comparisons."""
+    key = key.unnest()
+    if isinstance(key, exp.Column):
+        return typed_columns.get(id(key), key)
+    # Spark removes neutral addends and factors in a filter. It
+    # retains subtraction and arithmetic that promotes the column.
+    if isinstance(key, (exp.Add, exp.Mul)) or (binding and isinstance(key, exp.Sub)):
+        identity = 1 if isinstance(key, exp.Mul) else 0
+        for expr, literal in ((key.this, key.expression), (key.expression, key.this)):
+            if _integer_constant(literal) == identity and (binding or literal.unnest().is_int):
+                return _identity_column(expr, typed_columns, binding=binding)
+            if isinstance(key, exp.Sub):
+                break
+    if isinstance(key, exp.Cast) and (column := _identity_column(key.this, typed_columns)):
+        if column.is_type(key.to):
+            return column
+        # Only a lossless widening can expose the input equality. A
+        # widening is still a distinct operand for Spark's x >= x fold.
+        if (
+            binding
+            and column.is_type(exp.DataType.Type.SMALLINT, exp.DataType.Type.INT)
+            and key.to.is_type(
+                exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.DOUBLE
+            )
+        ):
+            return column
+    return None
+
+
+def _filter_self_comparison(test: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> bool:
+    """Recognize comparisons Spark can simplify only in a filter."""
+    while True:
+        if part := _predicate_input(test):
+            test = part[0]
+        elif isinstance(test, exp.Coalesce):
+            # A comparison of the same column may be simplified under
+            # COALESCE when Spark infers it cannot be NULL in this filter.
+            test = test.this
+        elif (
+            isinstance(test, exp.Case)
+            and test.this is None
+            and len(test.args["ifs"]) == 1
+            and (default := test.args.get("default")) is not None
+            and _boolean_constant(default) is False
+            and _boolean_constant(test.args["ifs"][0].args["true"]) is True
+        ):
+            test = test.args["ifs"][0].this
+        else:
+            break
+    return (
+        type(test) in COMPARISONS
+        and (left := _identity_column(test.this, typed_columns)) is not None
+        and left == _identity_column(test.expression, typed_columns)
+    )
+
+
 def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> bool:
     """Spark can propagate a required equality to other terms of the same filter.
 
@@ -1061,75 +1147,48 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
     columns = {typed_columns.get(id(c), c) for c in operand.find_all(exp.Column)}
     if not columns or _boolean_constant(operand) is not None:
         return True
-    if isinstance(operand, (exp.Or, exp.And)) and any(
-        _boolean_constant(arg) is isinstance(operand, exp.Or) for arg in operand.flatten()
-    ):
-        return True
     condition = _filter_of(operand)
     if condition is None:
         return False
-    while isinstance(operand, exp.Not):
-        operand = operand.this.unnest()
-    if (
-        type(operand) in COMPARISONS
-        and isinstance(left := operand.this.unnest(), exp.Column)
-        and isinstance(right := operand.expression.unnest(), exp.Column)
-        and typed_columns.get(id(left), left) == typed_columns.get(id(right), right)
-    ):
+    if _filter_self_comparison(operand, typed_columns):
         return True
 
-    # The same expression can occur under different constraints on either
-    # side of an OR. Track the actual occurrence, not structural equality.
+    # An alternative containing the actual occurrence can constrain it
+    # locally. Other alternatives constrain it only if they agree on a
+    # value, not just the column name.
     path = set()
     current = operand
     while current is not condition and current.parent is not None:
         path.add(id(current))
         current = current.parent
 
-    def bind(key: exp.Expr, value: exp.Expr) -> None:
+    def bind(key: exp.Expr, value: exp.Expr) -> t.Set[t.Tuple[exp.Column, exp.Expr]]:
         if value.find(exp.Column, exp.Query, exp.AggFunc, exp.Window, exp.Lambda):
-            return
-        key = key.unnest()
-        if isinstance(key, (exp.Add, exp.Sub, exp.Mul)):
-            identity = 1 if isinstance(key, exp.Mul) else 0
-            if _integer_constant(key.expression) == identity:
-                key = key.this.unnest()
-            elif not isinstance(key, exp.Sub) and _integer_constant(key.this) == identity:
-                key = key.expression.unnest()
-        if isinstance(key, exp.Cast):
-            # Only a lossless widening can expose the input equality.
-            column = typed_columns.get(id(key.this.unnest()))
-            if (
-                column
-                and column.is_type(exp.DataType.Type.SMALLINT, exp.DataType.Type.INT)
-                and key.to.is_type(
-                    exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.DOUBLE
-                )
-            ):
-                columns.discard(column)
-        elif isinstance(key, exp.Column):
-            columns.discard(typed_columns.get(id(key), key))
+            return set()
+        if (column := _identity_column(key, typed_columns, binding=True)) is None:
+            return set()
+        if (number := _integer_constant(value)) is not None:
+            value = exp.Literal.number(number)
+        return {(column, value.unnest())}
 
-    def required(test: exp.Expr, negated: bool = False) -> None:
+    def required(test: exp.Expr, negated: bool = False) -> t.Set[t.Tuple[exp.Column, exp.Expr]]:
         test = test.unnest()
         if isinstance(test, exp.Not):
-            required(test.this, not negated)
-        elif isinstance(test, exp.Or if negated else exp.And):
-            required(test.this, negated)
-            required(test.expression, negated)
-        elif isinstance(test, exp.And if negated else exp.Or):
-            # Only the alternative containing this operand can constrain it.
+            return required(test.this, not negated)
+        if isinstance(test, exp.Or if negated else exp.And):
+            return required(test.this, negated) | required(test.expression, negated)
+        if isinstance(test, exp.And if negated else exp.Or):
             for branch in (test.this, test.expression):
                 if id(branch) in path:
-                    required(branch, negated)
-        elif isinstance(test, (exp.NEQ, exp.NullSafeNEQ) if negated else (exp.EQ, exp.NullSafeEQ)):
-            bind(test.this, test.expression)
-            bind(test.expression, test.this)
-        elif not negated and isinstance(test, exp.In) and len(set(test.expressions)) == 1:
-            bind(test.this, test.expressions[0])
+                    return required(branch, negated)
+            return required(test.this, negated) & required(test.expression, negated)
+        if isinstance(test, (exp.NEQ, exp.NullSafeNEQ) if negated else (exp.EQ, exp.NullSafeEQ)):
+            return bind(test.this, test.expression) | bind(test.expression, test.this)
+        if not negated and isinstance(test, exp.In) and len(set(test.expressions)) == 1:
+            return bind(test.this, test.expressions[0])
+        return set()
 
-    required(condition)
-    return not columns
+    return columns <= {column for column, _ in required(condition)}
 
 
 def _constant_branch(
@@ -1808,6 +1867,21 @@ _ROUNDING = (exp.Floor, exp.Ceil, exp.Round)
 _LONG_ARITHMETIC = (exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)
 
 
+def _uses_rounded_long(node: exp.Expr) -> bool:
+    """Follow Spark LONG results through casts that preserve the signed value."""
+    for operand in _get_operands(node):
+        if isinstance(operand, (exp.Floor, exp.Ceil)):
+            return True
+        if (
+            isinstance(operand, exp.Cast)
+            and operand.to.is_type(exp.DataType.Type.BIGINT)
+            and _is_integer_result(operand.this)
+            and _uses_rounded_long(operand.this)
+        ):
+            return True
+    return False
+
+
 def _wrap_long(node: exp.Expr) -> exp.Expr:
     """Evaluate one LONG operation in an exact wider type, then wrap as in non-ANSI Spark."""
     # A product of two signed 64-bit values fits DECIMAL(38, 0). Widen
@@ -2229,6 +2303,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     checks = [(part, part) for *_, part in conditions if affected]
     checks += [(part, None) for *_, part in checked_values]
     node_map = {id(typed_node): node for typed_node, node in typed_nodes}
+    json_keys: t.List[t.Tuple[exp.JSONKeys, exp.Expr]] = []
     pattern_rewrites: t.List[t.Tuple[exp.Expr, str]] = []
     float_rewrites: t.Dict[int, exp.Expr] = {}
     rewrite_rounding = False
@@ -2252,7 +2327,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             if (
                 isinstance(node, _LONG_ARITHMETIC)
                 and _is_integer_result(node)
-                and any(isinstance(x, (exp.Floor, exp.Ceil)) for x in _get_operands(node))
+                and _uses_rounded_long(node)
                 and (calculation := node_map.get(id(node))) is not None
             ):
                 calculation.meta["wrap_long"] = True
@@ -2351,24 +2426,26 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             if session._is_duckdb:
                 _widen_real_arrays(node, node_map)
                 if isinstance(node, exp.JSONKeys) and (keys := node_map.get(id(node))) is not None:
-                    # JSON_KEYS parses VARCHAR eagerly, even for a malformed
-                    # document whose keys Spark would return as NULL.
-                    keys.set("this", exp.TryCast(this=keys.this, to=exp.DataType.build("json")))
+                    json_keys.append((node, keys))
                 if (
                     isinstance(node, exp.ArrayRemove)
                     and (
-                        node.expression.is_type(exp.DataType.Type.DOUBLE)
+                        node.expression.is_type(*exp.DataType.FLOAT_TYPES)
                         or node.expression.meta.get("is_double")
                     )
                     and (elements := _array_inputs(node.this))
                     and all(isinstance(x, exp.Null) or _is_integer_result(x) for x in elements)
                     and (remove := node_map.get(id(node))) is not None
                 ):
-                    # LIST_FILTER compares in DOUBLE but otherwise returns
-                    # the original LONG elements. Spark widens the array too.
-                    remove.set(
-                        "this", exp.Cast(this=remove.this, to=exp.DataType.build("array<double>"))
+                    # LIST_FILTER otherwise keeps the original LONG elements.
+                    # Coerce before comparing as Spark also rounds to FLOAT
+                    # before removal when that is the common element type.
+                    target = (
+                        "array<float>"
+                        if node.expression.is_type(exp.DataType.Type.FLOAT)
+                        else "array<double>"
                     )
+                    remove.set("this", exp.Cast(this=remove.this, to=exp.DataType.build(target)))
             if (
                 isinstance(node, exp.ArrayContains)
                 and isinstance(node.this, exp.Array)
@@ -2479,6 +2556,34 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         raise _refuse(problem)
     if problem:
         return statement
+    if json_keys:
+        # DuckDB accepts trailing commas and rejects trailing content. A
+        # tolerant cast to JSON can therefore silently change the selected rows.
+        for node, keys in json_keys:
+            if not node.this.is_type(
+                *exp.DataType.TEXT_TYPES, exp.DataType.Type.JSON, exp.DataType.Type.NULL
+            ):
+                raise _refuse(
+                    f"Cannot verify json_object_keys in `{_clean_display_sql(keys, session.input_dialect)}` "
+                    "against Spark because its input is not known to be text or JSON."
+                )
+        duckdb = t.cast("DuckDBSession", session)
+        parser = duckdb._json_keys_function
+        # The connection may have been passed to SQLFrame with an active
+        # transaction that predates registration.
+        if (
+            parser is None
+            or not duckdb._conn.execute(
+                "SELECT 1 FROM duckdb_functions() WHERE function_name = ?", [parser]
+            ).fetchone()
+        ):
+            raise _refuse(
+                f"Cannot verify json_object_keys in `{_clean_display_sql(json_keys[0][1], session.input_dialect)}` "
+                "against Spark because the DuckDB "
+                "connection cannot see the Spark JSON parser."
+            )
+        for _, keys in json_keys:
+            keys.replace(exp.Anonymous(this=parser, expressions=[keys.this]))
     for prepared_pattern, normalized in pattern_rewrites:
         prepared_pattern.set("this", normalized)
     for prepared_float in float_rewrites.values():
