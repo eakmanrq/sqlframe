@@ -2311,3 +2311,22 @@ def test_rounded_array_origin(session, array):
         expression = sqlglot.parse_one(sql, dialect="spark")
         ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
         assert _is_integer_result(expression) is integral, expression
+
+
+@pytest.mark.parametrize(
+    "removed, keeps_long",
+    [("0", True), ("cast(0 as bigint)", True), ("cast(0 as double)", False)],
+)
+def test_removed_array_origin(session, removed, keeps_long):
+    if not isinstance(session, (DuckDBSession, PostgresSession)):
+        pytest.skip("DuckDB and Postgres write checks")
+    for value, integral in (
+        ("floor(cast(d as double))", keeps_long),
+        ("ceil(cast(d as double))", keeps_long),
+        ("cast(d as double)", False),
+    ):
+        expression = sqlglot.parse_one(
+            f"round(array_remove(array({value}), {removed})[0] * 1)", dialect="spark"
+        )
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
+        assert _is_integer_result(expression) is integral, expression
