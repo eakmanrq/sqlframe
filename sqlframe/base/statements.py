@@ -72,6 +72,7 @@ if t.TYPE_CHECKING:
 ARRAY = exp.DataType.Type.ARRAY
 UNKNOWN = exp.DataType.Type.UNKNOWN
 UNBOUND_UPDATE_COLUMN = "unbound_update_column"
+BOUND_UPDATE_INPUT = "bound_update_input"
 _SPARK_WHITESPACE = r" \t\n\x0b\f\r"
 _SPARK_DIGITS = "0-9"
 _INTERNAL_TABLE_ALIAS = re.compile(r"t\d{6,9}|r[0-9a-f]{32}")
@@ -920,6 +921,7 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     # These statements failed or were wrong before, so there is no earlier result to keep.
     is_new = (
         rounded_elements
+        or any(BOUND_UPDATE_INPUT in col.meta for col in prepared.find_all(exp.Column))
         or had_ambiguous_parameter(prepared, session.input_dialect)
         or (prepared != statement and to_sql(prepared) != to_sql(statement))
     )
