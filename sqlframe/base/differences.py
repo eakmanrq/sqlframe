@@ -1128,24 +1128,25 @@ def _indexed_values(value: exp.Expr, *, include_coercions: bool = False) -> t.Li
         return []
     if array is None:
         return []
+    # A transform can introduce a new element type in its body, or
+    # consume one through its input array. ARRAY_REMOVE coerces every
+    # survivor to the comparison type even if the list annotation still
+    # says BIGINT. Use that information for numeric analysis without
+    # turning a coercion alone into a reason to rewrite a lookup.
+    tracked: t.Tuple[t.Type[exp.Expr], ...] = (exp.Floor, exp.Ceil, exp.Round)
+    if include_coercions:
+        tracked += (exp.ArrayRemove,)
     items = _array_inputs(array)
     for item in items:
-        # ARRAY_REMOVE coerces the surviving elements to the comparison
-        # type. The array annotation can still describe the original list,
-        # even when an outer ROUND reads a FLOAT or DOUBLE.
-        # A coercion by itself doesn't activate a rewrite of an unchanged lookup.
         if (
             include_coercions
             and isinstance(item.parent, exp.ArrayRemove)
             and item.arg_key == "expression"
-        ):
+        ) or item.find(*tracked):
             return items
-        if item.find(exp.Floor, exp.Ceil, exp.Round):
-            return items
-        # A second transform may consume a rounded result through arithmetic
-        # on its element. A captured column of the same name is independent.
+        # A captured column of the same name is independent.
         for ref in item.find_all(exp.Column, exp.Identifier):
-            if (source := _transform_source(ref)) and source.find(exp.Floor, exp.Ceil, exp.Round):
+            if (source := _transform_source(ref)) and source.find(*tracked):
                 return items
     return []
 
