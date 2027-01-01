@@ -57,6 +57,40 @@ def collect_set_from_list_distinct(col: ColumnOrName) -> Column:
     return collect_list(Column(expression.Distinct(expressions=[Column(col).column_expression])))
 
 
+def substring_with_nonnegative_length(
+    str: ColumnOrName, pos: t.Union[int, Column], length: t.Union[int, Column]
+) -> Column:
+    lit = get_func_from_session("lit")
+    when = get_func_from_session("when")
+    column = Column.ensure_col(str)
+    start = pos if isinstance(pos, Column) else lit(pos)
+    length_column = length if isinstance(length, Column) else lit(length)
+    # Spark returns an empty string for a negative length; DuckDB returns a single character from
+    # before the start position instead. Only a literal or a plain column is clamped: the clamp
+    # repeats the length, and DuckDB does not fold a volatile expression such as nextval().
+    if isinstance(
+        length_column.column_expression, (expression.Literal, expression.Neg, expression.Column)
+    ):
+        length_column = when(length_column < lit(0), lit(0)).otherwise(length_column)
+    rewritten = Column.invoke_expression_over_column(
+        column,
+        expression.Substring,
+        start=start.column_expression,
+        length=length_column.column_expression,
+    )
+    # The auto-generated name comes from the first identifier in the expression, and the clamp
+    # puts the string ahead of the length. Name the column the way the plain rewrite would, so two
+    # unnamed substring calls do not end up with the same name.
+    original = Column.ensure_col(str).substr(pos, length).column_expression
+    original_name = original.find(expression.Identifier)
+    if original_name:
+        return rewritten.alias(re.sub(r"\W", "_", f"substring__{original_name.name}__"))
+    original_literal = original.find(expression.Literal)
+    if original_literal:
+        return rewritten.alias(re.sub(r"\W", "_", f"substring__{original_literal.this}__"))
+    return rewritten
+
+
 def to_timestamp_with_time_zone(col: ColumnOrName, format: t.Optional[str] = None) -> Column:
     from sqlframe.base.session import _BaseSession
 

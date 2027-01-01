@@ -1955,6 +1955,19 @@ def test_substring(get_session_and_func):
     assert df.select(substring(df.s, 1, 2).alias("s")).first()[0] == "ab"
 
 
+def test_substring_negative_length(get_session_and_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
+        pytest.skip("a negative length is only matched to Spark on DuckDB so far")
+    df = session.createDataFrame(
+        [(1, "abcdef", -1), (2, "abcdef", None), (3, "abcdef", 3)], ("id", "s", "n")
+    )
+    literal = df.select(substring(df.s, 2, -1).alias("v")).collect()
+    assert [row.v for row in literal] == ["", "", ""]
+    rows = df.select("id", substring(df.s, 2, df.n).alias("v")).orderBy("id").collect()
+    assert [row.v for row in rows] == ["", None, "bcd"]
+
+
 def test_substring_index(get_session_and_func):
     session, substring_index = get_session_and_func("substring_index")
     df = session.createDataFrame([("a.b.c.d",)], ["s"])
@@ -2282,6 +2295,68 @@ def test_arrays_overlap(get_session_and_func, get_func):
         arrays_overlap(lit(["a", "b"]), lit(["b", "c"])).alias("value"),
         arrays_overlap(lit(["a"]), lit(["b", "c"])).alias("value2"),
     ).collect() == [Row(value=True, value2=False)]
+
+
+def test_substring_evaluates_a_volatile_length_once(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the clamp that repeats the length is the DuckDB one")
+    expr = get_func("expr", session)
+    session._conn.execute("CREATE SEQUENCE substring_length_seq START 1")
+    df = session.createDataFrame([("abcdef",)], ("s",))
+    # Spark returns an empty string for a negative length, so the length is clamped. Clamping it
+    # twice would evaluate the sequence a second time and change the length from 1 to -1.
+    row = df.select(substring("s", 2, expr("3 - 2 * nextval('substring_length_seq')"))).first()
+    assert row[0] == "b"
+    assert session._conn.execute("SELECT currval('substring_length_seq')").fetchone()[0] == 1
+
+
+def test_substring_keeps_the_aggregate_context(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the DuckDB rewrite is what changed the context")
+    lit = get_func("lit", session)
+    count = get_func("count", session)
+    df = session.range(3)
+    # A length built from an aggregate keeps the query at one row.
+    assert df.select(substring(lit("abcdef"), 2, count("*")).alias("x")).collect() == [Row(x="bcd")]
+
+
+def test_substring_evaluates_a_volatile_length_once_per_row(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the clamp that repeats the length is the DuckDB one")
+    expr = get_func("expr", session)
+    session._conn.execute("CREATE SEQUENCE substring_row_seq START 1")
+    df = session.createDataFrame([("abcdef", 0), ("abcdef", 0), ("abcdef", 0)], ("s", "n"))
+    rows = df.select(
+        substring("s", 2, expr("n + nextval('substring_row_seq')")).alias("x")
+    ).collect()
+    assert [row.x for row in rows] == ["b", "bc", "bcd"]
+    assert session._conn.execute("SELECT currval('substring_row_seq')").fetchone()[0] == 3
+
+
+def test_substring_names_literal_columns_apart(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("names the DuckDB rewrite changes")
+    lit = get_func("lit", session)
+    length = get_func("length", session)
+    n = length(lit("x"))
+    out = session.range(1).select(substring(lit("abc"), 2, n), substring(lit("xyz"), 2, n))
+    assert out.columns == ["substring__abc__", "substring__xyz__"]
+    assert out.select(*out.columns).first() == Row(substring__abc__="b", substring__xyz__="y")
+
+
+def test_substring_names_unnamed_columns_from_the_length(get_session_and_func, get_func):
+    session, substring = get_session_and_func("substring")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("names the DuckDB rewrite changes")
+    upper = get_func("upper", session)
+    df = session.createDataFrame([("abcdef", 1, 3)], ("s", "n", "m"))
+    out = df.select(substring(upper("s"), 2, df.n), substring(upper("s"), 2, df.m))
+    assert out.columns == ["substring__n__", "substring__m__"]
+    assert out.select(*out.columns).first() == Row(substring__n__="B", substring__m__="BCD")
 
 
 def test_slice(get_session_and_func, get_func):
