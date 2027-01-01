@@ -21,6 +21,7 @@ from sqlglot.schema import MappingSchema
 
 from sqlframe.base.differences import (
     SQLGLOT_VERSION,
+    _is_double,
     _is_integer_result,
     get_difference,
     get_unverified_function_difference,
@@ -2348,3 +2349,15 @@ def test_parsed_array_union_in_statement(session):
         pytest.skip("DuckDB and Postgres write checks")
     call = sqlglot.parse_one("array_union(array(1), array(2))", dialect="spark")
     assert get_unverified_function_difference(call, session, is_condition=False)
+
+
+@pytest.mark.parametrize("removed", ["double", "float", "bigint"])
+def test_remove_numeric_coercion(session, removed):
+    if not isinstance(session, (DuckDBSession, PostgresSession)):
+        pytest.skip("DuckDB and Postgres write checks")
+    for array in ("array(cast(b as bigint))", "cast(ba as array<bigint>)"):
+        expression = sqlglot.parse_one(
+            f"round(array_remove({array}, cast(0 as {removed}))[0] * 1)", dialect="spark"
+        )
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
+        assert _is_double(expression.this) is (removed != "bigint"), expression
