@@ -3543,26 +3543,19 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     if not isinstance(key, exp.Column):
         return
 
-    # A single signed SUM has the same BIGINT result contract as a
-    # composed aggregate. Use the same checked pre-group operation.
-    sum_domain = (
-        _pivot_sum_domain(pivot.expressions[0], pivot) if len(pivot.expressions) == 1 else False
-    )
-    # Stage a synthetic cast for planning only. Every early return must
-    # leave the original aggregate and its public type intact.
+    # Resolve demand per aggregate. COUNT and other siblings must not
+    # disable the checked accumulator or change SUM's public result type.
     expressions = pivot.expressions
-    if sum_domain is not False:
-        expressions = [exp.cast(expressions[0].copy(), "BIGINT")]
-    # Identify the cast by what it encloses. An input cast under MAX
-    # is part of the sibling, not a cast of an aggregate result.
+    sums = [item for item in expressions if _pivot_sum_domain(item.unalias(), pivot) is not False]
+    # An input cast under MAX or SUM is not a cast of the aggregate.
     values = [
         item
         for item in expressions
         if any(c.this.find(exp.AggFunc) for c in item.find_all(exp.Cast))
     ]
-    if len(values) != 1:
+    if len(values) > 1 or not (values or sums):
         return
-    value = values[0]
+    value = (values or sums)[0]
     unresolved = []
     for i, item in enumerate(expressions):
         if item is value:
@@ -3588,6 +3581,10 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
         elif kind not in _SPARK_PIVOT_FIRST_TYPES:
             return
     body = value.unalias()
+    if not values:
+        # Use a temporary target for planning only. The checked aggregates
+        # already return their own bound types, including late decimals.
+        body = exp.cast(body.copy(), "BIGINT")
     cast = body.find(exp.Cast)
     aggregates = _top_level_aggregates(body)
     # Compute the whole operand, not just an individual aggregate per
@@ -3600,7 +3597,7 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
             not _is_safe_try_cast(cast)
             or len(aggregates) > 1
             or any(_pivot_sum_domain(agg, pivot) is not False for agg in aggregates)
-            or any(_pivot_sum_domain(item.unalias(), pivot) is not False for item in expressions)
+            or sums
         )
         and cast.to.this in _PIVOT_SIGNED_INT_ORDER
         and isinstance(body, (exp.Cast, exp.Add, exp.Sub, exp.Mul, exp.Coalesce, exp.Paren))
@@ -3635,7 +3632,11 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
         for _, label, _ in entries[1]
         for item in pivot.expressions
     }
-    requested = {_pivot_public_name(pivot, value, label).lower() for _, label, _ in entries[1]}
+    requested = {
+        _pivot_public_name(pivot, item, label).lower()
+        for _, label, _ in entries[1]
+        for item in values or sums
+    }
     if owner is not None and not owner.args.get("joins"):
         # A projection that reads no strict bucket need not compute it.
         roots = [
@@ -3653,8 +3654,6 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
         ):
             return
 
-    if sum_domain is not False:
-        pivot.set("expressions", expressions)
     source = parent.copy()
     source.set("pivots", None)
     group_alias = exp.TableAlias(this=exp.to_identifier(parent.alias_or_name or "_pivot_grouped"))
@@ -3734,7 +3733,7 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     projected = []
     for index, item in enumerate(list(pivot.expressions)):
         result = field(index)
-        if item is value and sum_domain is not None:
+        if item is value and values:
             strict = (
                 _pivot_integer_result(cast, result)
                 if pivot.meta.get("spark_inline_integer_casts")
