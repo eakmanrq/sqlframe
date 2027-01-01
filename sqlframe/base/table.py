@@ -8,6 +8,7 @@ from sqlglot.expressions import _to_s
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.dataframe import DF, SESSION, BaseDataFrame
+from sqlframe.base.lambdas import had_ambiguous_parameter
 
 if sys.version_info >= (3, 11):
     from typing import Self
@@ -183,6 +184,14 @@ class LazyExpression:
     ):
         self._expression = expression
         self._session = session
+        if session._is_duckdb and had_ambiguous_parameter(expression, session.input_dialect):
+            # Its lambda runs with the right parameter now, but DuckDB counts the positions in an
+            # array from 1 and has other functions that can select other rows than Spark's.
+            raise ValueError(
+                "On DuckDB, update(), delete() and merge() can't use a lambda whose parameter has "
+                "the name of a column that it uses or of an SQL keyword. Give the parameter "
+                "another name."
+            )
 
     def execute(self) -> t.List["Row"]:
         return self._session._collect(self._expression)
