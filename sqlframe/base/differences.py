@@ -1048,7 +1048,20 @@ def _array_inputs(array: exp.Expr) -> t.List[exp.Expr]:
         return [body]
     if _get_name(array) == "LIST_SLICE" and array.expressions:
         return _array_inputs(array.expressions[0])
-    if isinstance(array, (exp.ArraySort, SORT_ARRAY, exp.ArrayFilter, exp.Reverse, exp.ArraySlice)):
+    # These operators can drop elements or replace the whole array with NULL.
+    # NULLIF compares its second argument but only returns the first.
+    if isinstance(
+        array,
+        (
+            exp.ArraySort,
+            SORT_ARRAY,
+            exp.ArrayFilter,
+            exp.Reverse,
+            exp.ArraySlice,
+            exp.ArrayCompact,
+            exp.Nullif,
+        ),
+    ):
         return _array_inputs(array.this)
     if isinstance(array, (exp.ArrayAppend, exp.ArrayPrepend)):
         return [*_array_inputs(array.this), array.expression]
