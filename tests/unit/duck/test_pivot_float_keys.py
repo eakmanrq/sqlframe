@@ -2683,7 +2683,9 @@ def test_count_sibling_checks_sum_type(session, mode):
 @pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
 @pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
 @pytest.mark.parametrize("cancel_first", [False, True])
-@pytest.mark.parametrize("operand", ["x DIV 1", "CAST(x AS DECIMAL(38,1))"])
+@pytest.mark.parametrize(
+    "operand", ["x DIV 1", "x DIV CAST(1 AS DECIMAL(2,0))", "CAST(x AS DECIMAL(38,1))"]
+)
 def test_operand_sum_checks_before_try_cast(session, mode, edge, step, cancel_first, operand):
     if "DIV" in operand:
         second = -step if cancel_first else step
@@ -2798,4 +2800,30 @@ def test_projected_pivot_sum_unused(session, mode, projection, sibling, second, 
         (expected,),
         [(projection, dtype)],
         projection=projection,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "x, divisor, expected",
+    [
+        ("CAST(5 AS BIGINT)", "CAST(3 AS DECIMAL(2,0))", 1),
+        ("CAST(-5 AS BIGINT)", "CAST(3 AS DECIMAL(2,0))", -1),
+        ("CAST('9223372036854775807' AS BIGINT)", "CAST(3 AS DECIMAL(2,0))", 3074457345618258602),
+        ("CAST('-9223372036854775808' AS BIGINT)", "CAST(-3 AS DECIMAL(2,0))", 3074457345618258602),
+        ("CAST('9223372036854775807.99' AS DECIMAL(22,2))", "3", 3074457345618258602),
+        ("CAST('5.7' AS DECIMAL(3,1))", "CAST(-1.9 AS DECIMAL(3,1))", -3),
+        ("CAST(5 AS BIGINT)", "CAST(-1.25 AS DECIMAL(3,2))", -4),
+        ("CAST(5 AS BIGINT)", "-3", -1),
+        ("CAST(NULL AS BIGINT)", "CAST(3 AS DECIMAL(2,0))", None),
+    ],
+)
+def test_operand_sum_integral_division(session, mode, x, divisor, expected):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        f"({x}, CAST(1 AS DOUBLE))",
+        f"SUM(x DIV {divisor}) AS s, COUNT(*) AS n",
+        (expected, 1),
+        [("a_s", "BIGINT"), ("a_n", "BIGINT")],
     )
