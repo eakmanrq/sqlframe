@@ -21,9 +21,11 @@ from tests.statement_checks import (
     check_floor_ceil,
     check_indexed_long,
     check_integer_intermediates,
+    check_long_calculation,
     check_mixed_rounding,
     check_refused,
     check_repeated_assignment,
+    check_rounded_arithmetic,
     check_rounded_array_consumer,
     check_rounding_precision,
     check_sibling_functions,
@@ -3487,6 +3489,10 @@ def test_rounded_array_consumer(session, sent, operation):
         ("NOT ({p} <> CAST('false' AS BOOLEAN))", False),
         ("NOT ({p} = (NULL IS NULL))", False),
         ("NOT ({p} = COALESCE(NULL, TRUE))", False),
+        ("NOT ({p} = COALESCE(TRUE, id > 0))", False),
+        ("NOT ({p} = CASE WHEN id > 0 THEN TRUE ELSE TRUE END)", False),
+        ("NOT (CASE WHEN id > 0 THEN TRUE ELSE TRUE END = {p})", False),
+        ("NOT CASE WHEN COALESCE(TRUE, id > 0) THEN {p} ELSE TRUE END", False),
         ("NOT CASE WHEN CAST(1 AS SMALLINT) = 1 THEN {p} ELSE TRUE END", False),
         ("NOT ({p} = (4 / 3 > 1))", False),
         ("NOT ({p} = (ABS(-1) = 1))", False),
@@ -3595,3 +3601,124 @@ def test_membership_scope(session, sent):
         "binding",
     )
     assert stored(session, "candidates", "id") == [(1,), (2,), (3,)]
+
+
+@pytest.mark.parametrize("operation", ["positive", "negative", "minimum"])
+def test_rounded_arithmetic(session, sent, operation):
+    check_rounded_arithmetic(session, sent, F, operation)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "array_compact(array(1, cast(null as int)))",
+        "array_distinct(array(1, 1))",
+        "sort_array(array(1))",
+        "array_union(array(1), array(1))",
+    ],
+)
+def test_untranslated_array_assignment(session, sent, expression):
+    session._execute("""
+        CREATE TABLE choices(id INT, a INT[], j JSONB, ba BIGINT[]);
+        INSERT INTO choices VALUES (1,ARRAY[30],'[1]',NULL),(2,ARRAY[7],'[1]',NULL)
+    """)
+    t = session.table("choices")
+    check_stopped(
+        session,
+        sent,
+        "choices",
+        lambda: t.update(
+            {"a": F.array(F.lit(2)), "ba": F.expr(expression)},
+            where=_array_json_condition(t),
+        ),
+        "for affected stored values",
+    )
+
+
+def test_long_calculation(session, sent):
+    check_long_calculation(session, sent, F)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        lambda t, a: F.array_remove(a, 0)[0],
+        lambda t, a: F.expr("array_remove(array(floor(v)),0)[0]"),
+    ],
+    ids=["api", "sql"],
+)
+def test_removed_array_element(session, sent, item):
+    check_rounded_array_consumer(session, sent, F, item)
+
+
+@pytest.mark.parametrize(
+    "predicate, matches, values",
+    [
+        ("(id = 1 AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        ("id = 2 OR (NOT ({p} = (id > 0)) AND 1 = id)", [2], [True, True]),
+        ("NOT ({p} = (id >= id))", [], [True, True]),
+        ("NOT ({p} = (id <= id))", [], [True, True]),
+        ("NOT ({p} = (NOT (id < id)))", [], [True, True]),
+        ("id = 1 OR NOT ({p} = (id > 0))", [1, 2], [True, True]),
+        ("NOT ({p} = COALESCE(TRUE, id > 0))", [], [False, False]),
+        ("NOT CASE WHEN COALESCE(TRUE, id > 0) THEN {p} ELSE TRUE END", [], [False, False]),
+        ("NOT (CASE WHEN id > 0 THEN TRUE ELSE TRUE END = {p})", [], [False, False]),
+        ("NOT ({p} = COALESCE(id > 0, TRUE))", [1, 2], [True, True]),
+    ],
+)
+def test_membership_local_constraints(session, sent, predicate, matches, values):
+    session._execute("""
+        CREATE TABLE alternatives(id INT, a INT[], j JSONB, x BOOLEAN);
+        INSERT INTO alternatives VALUES
+            (1,ARRAY[30],'[1]',NULL),(2,ARRAY[30],'[1]',NULL),(3,ARRAY[7],'[1]',NULL);
+        CREATE TABLE possible(lb INT[]);
+        INSERT INTO possible VALUES (NULL);
+        CREATE TABLE chosen AS SELECT id AS k, x FROM alternatives;
+        CREATE TABLE actions AS SELECT * FROM chosen WHERE k <> 2;
+        CREATE TABLE results AS SELECT * FROM chosen WHERE k <> 2
+    """)
+    t = session.table("alternatives")
+    chosen = session.table("chosen")
+    actions = session.table("actions")
+    results = session.table("results")
+    sql = predicate.format(p="(a IN (SELECT lb FROM possible WHERE lb IS NULL))")
+
+    def selected():
+        return _array_json_condition(t) & F.expr(sql)
+
+    sent.clear()
+    # A filter can propagate an equality to another term in the same AND.
+    # A value in a projection or assignment is evaluated without that constraint.
+    t.update({"x": F.expr(sql)}, where=_array_json_condition(t)).execute()
+    expected = list(enumerate([*values, None], 1))
+    assert stored(session, "alternatives") == expected
+    results.merge(
+        t,
+        results.k == t.id,
+        [
+            WhenMatched(_array_json_condition(t)).update({"x": F.expr(sql)}),
+            WhenNotMatched(_array_json_condition(t)).insert({"k": t.id, "x": F.expr(sql)}),
+        ],
+    ).execute()
+    assert stored(session, "results", "k AS id,x") == expected
+    chosen.merge(
+        t,
+        (chosen.k == t.id) & selected(),
+        [WhenMatched().update({"x": F.lit(True)})],
+    ).execute()
+    filtered = [(i, True if i in matches else None) for i in (1, 2, 3)]
+    assert stored(session, "chosen", "k AS id,x") == filtered
+    actions.merge(
+        t,
+        actions.k == t.id,
+        [
+            WhenMatched(selected()).update({"x": F.lit(True)}),
+            WhenNotMatched(selected()).insert({"k": t.id, "x": F.lit(True)}),
+        ],
+    ).execute()
+    assert stored(session, "actions", "k AS id,x") == [
+        row for row in filtered if row[0] != 2 or 2 in matches
+    ]
+    t.delete(selected()).execute()
+    assert stored(session, "alternatives", "id") == [(i,) for i in (1, 2, 3) if i not in matches]
+    assert sum(s.startswith(("DELETE", "UPDATE", "MERGE")) for s in sent) == 5

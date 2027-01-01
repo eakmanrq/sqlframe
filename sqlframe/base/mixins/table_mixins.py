@@ -14,7 +14,7 @@ from sqlglot.helper import object_to_dict
 
 from sqlframe.base.column import Column
 from sqlframe.base.lambdas import has_lambda_parameter, is_lambda_parameter
-from sqlframe.base.statements import MERGE_INNER_COLUMN, UNBOUND_UPDATE_COLUMN
+from sqlframe.base.statements import BOUND_UPDATE_INPUT, MERGE_INNER_COLUMN, UNBOUND_UPDATE_COLUMN
 from sqlframe.base.table import (
     DF,
     Clause,
@@ -172,6 +172,10 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                     local_input
                     or col_expr.table == self.expression.args["from_"].this.alias_or_name
                 ):
+                    if local_input:
+                        # Parsed SQL used to fail binding here. It has no
+                        # working fallback if another lookup is unresolved.
+                        col_expr.meta[BOUND_UPDATE_INPUT] = True
                     col_expr.set("table", exp.to_identifier(self_name))
                 elif (
                     has_lookup

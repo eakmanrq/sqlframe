@@ -1048,9 +1048,24 @@ def _array_inputs(array: exp.Expr) -> t.List[exp.Expr]:
         return [body]
     if _get_name(array) == "LIST_SLICE" and array.expressions:
         return _array_inputs(array.expressions[0])
-    if isinstance(array, (exp.ArraySort, SORT_ARRAY, exp.ArrayFilter, exp.Reverse, exp.ArraySlice)):
+    # These operators can drop elements or replace the whole array with NULL.
+    # NULLIF compares its second argument but only returns the first.
+    if isinstance(
+        array,
+        (
+            exp.ArraySort,
+            SORT_ARRAY,
+            exp.ArrayFilter,
+            exp.Reverse,
+            exp.ArraySlice,
+            exp.ArrayCompact,
+            exp.Nullif,
+        ),
+    ):
         return _array_inputs(array.this)
-    if isinstance(array, (exp.ArrayAppend, exp.ArrayPrepend)):
+    # Spark coerces both operands to a common element type even for REMOVE.
+    # Removing a DOUBLE from an array of LONGs widens the remaining elements.
+    if isinstance(array, (exp.ArrayAppend, exp.ArrayPrepend, exp.ArrayRemove)):
         return [*_array_inputs(array.this), array.expression]
     if isinstance(array, exp.Bracket) and len(array.expressions) == 1:
         if isinstance(array.expressions[0], exp.Slice):
@@ -1699,13 +1714,6 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.ArrayAppend,
         exp.ArrayPrepend,
         exp.ArrayConcat,
-        exp.ArrayDistinct,
-        getattr(exp, "ArrayUnion", None),
-        exp.ArrayExcept,
-        exp.ArrayIntersect,
-        exp.ArraySort,
-        SORT_ARRAY,
-        exp.ArrayCompact,
         exp.ArrayToString,
         exp.ArrayAgg,
         exp.ArrayUniqueAgg,
@@ -1718,7 +1726,6 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.GenerateSeries,
         exp.MapKeys,
         getattr(exp, "MapConcat", None),
-        exp.JSONKeys,
         exp.RegexpSplit,
         exp.RegexpExtractAll,
         getattr(exp, "ElementAt", None),
@@ -1746,6 +1753,16 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
 _VERIFIED_DUCKDB_ONLY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
     cls
     for cls in (
+        # These parsed Spark functions have no corresponding Postgres call.
+        # ARRAY_UNION itself is unavailable on both engines. The DuckDB
+        # API uses a separate expression, checked after lowering.
+        exp.ArrayCompact,
+        exp.ArrayDistinct,
+        exp.ArrayExcept,
+        exp.ArrayIntersect,
+        exp.JSONKeys,
+        exp.ArraySort,
+        SORT_ARRAY,
         # The Postgres API lowers these to a subquery or a bracket. Parsed
         # calls that remain as ARRAY_MIN, ARRAY_MAX or ARRAY_SLICE do not.
         exp.ArrayMax,
@@ -1760,16 +1777,15 @@ _VERIFIED_DUCKDB_ONLY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
 _VERIFIED_ANONYMOUS_SHARED = frozenset(
     {
         "ANY",
-        "ARRAY_INTERSECT",
         "ARRAY_POSITION",
-        "ARRAY_UNION",
         "ASCII",
         "CARDINALITY",
         "REGEXP_SPLIT_TO_ARRAY",
-        "SORT_ARRAY",
     }
 )
-_VERIFIED_ANONYMOUS_DUCKDB = frozenset({"GENERATE_SERIES", "LIST_SLICE", "LIST_SORT", "MAP_CONCAT"})
+_VERIFIED_ANONYMOUS_DUCKDB = frozenset(
+    {"ARRAY_INTERSECT", "GENERATE_SERIES", "LIST_SLICE", "LIST_SORT", "MAP_CONCAT"}
+)
 _VERIFIED_DATE_EXTRACT_PARTS = frozenset({"YEAR", "MONTH", "DAY"})
 # DuckDB counts boundary crossings for month/quarter/year; Postgres rounds week/quarter.
 _VERIFIED_DUCKDB_DATEDIFF_UNITS = frozenset({"DAY", "WEEK", "HOUR", "MINUTE", "SECOND"})

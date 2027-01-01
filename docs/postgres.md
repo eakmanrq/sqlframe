@@ -237,6 +237,12 @@ membership test, Spark simplifies `p OR NOT CAST(p AS BOOLEAN)` to true, so
 An empty subquery gives true for `NOT IN`. Qualify correlated columns
 with a visible relation and list the columns of ambiguous star projections explicitly.
 
+Spark can simplify a filter differently from the same expression in an assignment. For
+a NULL-only membership test `p`, `NOT (p = COALESCE(TRUE, id > 0))` stores false and
+selects no rows. With eligible ids 1 and 2, `(id = 1 AND NOT (p = (id > 0))) OR id = 2`
+selects only id 2 but stores true for both rows. SQLFrame applies the equality only
+within the first branch of that filter.
+
 Unscaled rounding preserves exact BIGINT inputs. A `round` inside a CASE condition leaves integer
 result branches intact. An in-range whole floating result passes through an exact integer before
 conversion to NUMERIC. For `round(DOUBLE)` the conversion follows the significant digits observed
@@ -252,16 +258,18 @@ rounded value to a narrower NUMERIC returns NULL when it cannot fit.
 SQLFrame keeps integer precision in comparisons and arithmetic on the results of `floor`
 and `ceil`. A CASE or COALESCE combining a constructed array with a BIGINT array preserves
 integer elements before comparison or indexing, including in lower-bound checks.
-Subtracting one from the minimum
-BIGINT can raise a native arithmetic overflow.
-Spark raises an error with ANSI mode on and wraps to the maximum BIGINT with ANSI mode off.
+Scalar text comparisons follow the PostgreSQL collation.
 
-Scalar text comparisons follow the PostgreSQL collation. Unscaled `floor` and `ceil` map NaN to
-zero, preserve NULL and keep PostgreSQL results for infinities and values outside the signed
-64-bit range. Spark clamps these results to the nearest limit in non-ANSI mode and raises an
-overflow error in ANSI mode. This can change both selected rows and stored values. Assigning an
-out-of-range result to an integer column can still raise a PostgreSQL error during execution and
-abort an open transaction.
+For unscaled `floor` and `ceil`, NaN becomes zero and NULL stays NULL. If a comparison,
+an array or a calculation consumes the result, SQLFrame uses Spark's non-ANSI LONG
+semantics. Infinities and out-of-range values clamp to the nearest signed 64-bit limit.
+Integer arithmetic wraps at each operation. For example, subtracting one from the
+minimum LONG gives the maximum LONG, so `floor(v) - 1 < 0` is false at that minimum.
+Spark with ANSI enabled raises on overflow.
+
+When an assignment stores just `floor(v)` or `ceil(v)`, PostgreSQL keeps its native result
+for infinities and values outside the LONG range. Storing that direct result in an integer
+column can raise a PostgreSQL error during execution and abort an open transaction.
 
 #### Update Statement
 The `update` method of the `Table` class is equivalent to the `UPDATE table_name` statement used in standard `sql`.
