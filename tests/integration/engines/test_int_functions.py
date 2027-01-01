@@ -769,7 +769,8 @@ def test_collect_keeps_boolean_values(get_session_and_func):
     q = df.agg(collect_list(df.v.isNotNull()).alias("l"), collect_set(df.v.isNotNull()).alias("s"))
     row = q.collect()[0]
     assert list(row.l) == [True, False]
-    assert list(row.s) == [True, False]
+    # collect_set has no order of its own.
+    assert sorted(row.s) == [False, True]
     if isinstance(session, DuckDBSession):
         relation = duckdb.sql(q.sql(dialect="duckdb"))
         assert relation is not None
@@ -781,8 +782,8 @@ def test_collect_keeps_boolean_values(get_session_and_func):
 def test_collect_in_pivot_leaves_other_aggregates_alone(get_session_and_func, get_func):
     session, collect_list = get_session_and_func("collect_list")
     first = get_func("first", session)
-    if not isinstance(session, (DuckDBSession, PySparkSession)):
-        pytest.skip("the null filter is only implemented for DuckDB so far")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("PySpark names the pivoted columns differently with two aggregations")
     df = session.createDataFrame([(1, "a", 10, [1, None])], ("g", "p", "v", "arr"))
     q = (
         df.groupBy("g")
