@@ -1063,7 +1063,9 @@ def _array_inputs(array: exp.Expr) -> t.List[exp.Expr]:
         ),
     ):
         return _array_inputs(array.this)
-    if isinstance(array, (exp.ArrayAppend, exp.ArrayPrepend)):
+    # Spark coerces both operands to a common element type even for REMOVE.
+    # Removing a DOUBLE from an array of LONGs widens the remaining elements.
+    if isinstance(array, (exp.ArrayAppend, exp.ArrayPrepend, exp.ArrayRemove)):
         return [*_array_inputs(array.this), array.expression]
     if isinstance(array, exp.Bracket) and len(array.expressions) == 1:
         if isinstance(array.expressions[0], exp.Slice):
