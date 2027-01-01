@@ -15,7 +15,7 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.schema import MappingSchema
 
 from sqlframe.base.exceptions import UnsupportedOperationError
-from sqlframe.base.transforms import ContainerTypeAnnotator
+from sqlframe.base.transforms import ContainerTypeAnnotator, separate_lambda_parameters
 from sqlframe.base.types import DataType
 from sqlframe.base.util import get_func_from_session, quote_preserving_alias_or_name
 
@@ -383,7 +383,7 @@ class Column:
         if dialect.INDEX_OFFSET and expression.find(exp.Bracket):
             expression = ContainerTypeAnnotator(
                 schema=MappingSchema(), overwrite_types=False
-            ).annotate(expression.copy())
+            ).annotate(separate_lambda_parameters(expression.copy()))
         return expression.sql(**sql_kwargs)
 
     def alias(self, name: str, *names: str) -> Column:

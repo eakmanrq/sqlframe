@@ -486,6 +486,40 @@ def test_concatenated_array_indexing_preserves_array_offsets(optimize):
 
 
 @pytest.mark.parametrize("optimize", [False, True])
+def test_concat_function_indexing_uses_whole_array(optimize):
+    session = DuckDBSession()
+    df = session.createDataFrame([([4, 5], [77, 81], {1: "uno"})], ["a", "b", "m"])
+    with_constants = F.concat("a", F.array(F.lit(6), F.lit(7)))
+    result = df.where(with_constants[2] == 6).select(
+        F.concat("a", "b")[1].alias("columns"),
+        with_constants[0].alias("first"),
+        with_constants[2].alias("constant"),
+        F.concat(F.array("m"), F.array("m"))[1][1].alias("map_key"),
+        F.concat(F.col("m")[1], F.lit("!")).alias("text"),
+    )
+
+    expected = [(5, 4, 6, "uno", "uno!")]
+    assert [tuple(r) for r in result.collect()] == expected
+    duck_sql = result.sql(dialect="duckdb", optimize=optimize)
+    assert session._conn.execute(duck_sql).fetchall() == expected
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_lookups_in_functions_that_sqlglot_types_again(optimize):
+    # SQLGlot's generator does that for these functions, and before 30.41 it forgot the types.
+    session = DuckDBSession()
+    df = session.createDataFrame([([4, 5], [77, 81], {1: 6, 2: 8})], ["a", "b", "m"])
+    result = df.select(
+        F.bit_and(F.col("m")[1]).alias("map_key"),
+        F.bit_or(F.concat("a", "b")[1]).alias("position"),
+    )
+
+    assert [tuple(r) for r in result.collect()] == [(6, 5)]
+    duck_sql = result.sql(dialect="duckdb", optimize=optimize)
+    assert session._conn.execute(duck_sql).fetchall() == [(6, 5)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
 def test_case_and_cast_array_indexing_and_isnull_expr(optimize):
     session = DuckDBSession()
     df = session.createDataFrame(
@@ -536,3 +570,94 @@ def test_exported_range_with_negative_lower_bound_keeps_upper_bound():
 
     assert session._conn.execute(result.sql(dialect="duckdb")).fetchall() == [(0,), (1,)]
     assert result.collect() == [(0,), (1,)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize(
+    "sql, idx, accessor",
+    [
+        (
+            "SELECT filter(array(NULL, map(0, 10, 1, 20)), x -> x IS NOT NULL) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT filter(array(NULL, map(0, 10, 1, 20)), x -> x IS NOT NULL) AS a",
+            0,
+            "df",
+        ),
+        (
+            "SELECT filter(array(NULL, map(0, 10, 1, 20)), x -> x IS NOT NULL)[0][0] AS v",
+            None,
+            "direct",
+        ),
+        (
+            "SELECT transform(array(NULL, map(0, 10, 1, 20)), x -> x) AS a",
+            1,
+            "col",
+        ),
+        (
+            "SELECT array_compact(array(NULL, map(0, 10, 1, 20))) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT flatten(array(array(NULL), array(map(0, 10, 1, 20)))) AS a",
+            1,
+            "col",
+        ),
+        (
+            "SELECT array_append(array(NULL), map(0, 10, 1, 20)) AS a",
+            1,
+            "col",
+        ),
+        (
+            "SELECT array_append(array(), map(0, 10, 1, 20)) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT array_prepend(array(NULL), map(0, 10, 1, 20)) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT array_prepend(array(), map(0, 10, 1, 20)) AS a",
+            0,
+            "col",
+        ),
+        (
+            "SELECT array(NULL, map(0, 10, 1, 20)) AS raw",
+            0,
+            "slice",
+        ),
+    ],
+    ids=[
+        "filter-col",
+        "filter-df",
+        "filter-direct",
+        "transform-identity",
+        "array_compact",
+        "flatten-nested-null",
+        "array_append-null",
+        "array_append-empty",
+        "array_prepend-null",
+        "array_prepend-empty",
+        "slice",
+    ],
+)
+def test_null_leading_map_array_lookup_variants(optimize, sql, idx, accessor):
+    session = DuckDBSession()
+    df = session.sql(sql)
+    if accessor == "direct":
+        result = df
+    elif accessor == "df":
+        result = df.select(df["a"][idx][0].alias("v"))
+    elif accessor == "slice":
+        result = df.select(F.slice(F.col("raw"), 2, 1)[idx][0].alias("v"))
+    else:
+        result = df.select(F.col("a")[idx][0].alias("v"))
+
+    exported = result.sql(dialect="duckdb", optimize=optimize)
+    assert session._conn.execute(exported).fetchall() == [(10,)]
+    assert result.collect() == [(10,)]

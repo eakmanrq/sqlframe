@@ -28,6 +28,17 @@ class _DuckDBV2(DuckDB):
             expression.set("colon", True)
             return super().lambda_sql(expression, *args, **kwargs)
 
+    class Parser(DuckDB.Parser):
+        FUNCTIONS = {
+            **DuckDB.Parser.FUNCTIONS,
+            # DuckDB's aggregate has no initial value, which SQLGlot <30.5 writes but can't read.
+            "REDUCE": lambda args: (
+                exp.Anonymous(this="REDUCE", expressions=args)
+                if len(args) == 2
+                else exp.Reduce.from_arg_list(args)
+            ),
+        }
+
 
 _SPARK_TIMEZONE_KEY = "spark.sql.session.timeZone"
 
@@ -126,7 +137,7 @@ class DuckDBSession(
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.
-            parsed = parse_one(generated_sql, dialect="duckdb")
+            parsed = parse_one(generated_sql, dialect=dialect)
             if parsed.find(exp.Lambda):
                 return parsed.sql(dialect=dialect)
         return generated_sql

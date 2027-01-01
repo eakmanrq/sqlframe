@@ -1,5 +1,6 @@
 import json
 import typing as t
+from importlib.metadata import version
 from unittest.mock import Mock, patch
 
 import pytest
@@ -68,6 +69,47 @@ def test_map_from_entries_integer_keys_preserved_across_dialects(
     lookup = statement.find(exp.Bracket)
     assert lookup is not None
     assert lookup.expressions == [exp.convert(key)]
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_index_of_concatenated_arrays_in_bigquery(optimize):
+    # BigQuery's CONCAT doesn't take arrays. SQLGlot knows that since 30.41.
+    pytest.importorskip("sqlglot", minversion="30.41")
+    session = StandaloneSession()
+    session.catalog.add_table("arrays", {"a": "ARRAY<INT>"})
+
+    sql = session.table("arrays").select(F.concat("a", "a")[0]).sql("bigquery", optimize=optimize)
+
+    assert "ARRAY_CONCAT(" in sql
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_lookup_in_an_indexed_array_in_postgres(optimize):
+    # SQLGlot's generator adds the parentheses in `(ARRAY[...])[1]`. Before 30.41, it then typed the
+    # array again and forgot the types in it.
+    session = StandaloneSession()
+    session.catalog.add_table("numbers", {"a": "ARRAY<INT>", "j": "JSON"})
+    df = session.table("numbers").select(F.array(F.concat("a", "a")[1], F.col("j")[1])[0])
+
+    sql = df.sql("postgres", optimize=optimize, pretty=False, quote_identifiers=False)
+
+    assert "(ARRAY[(a || a)[2], j[1]])[1]" in sql.replace("numbers.", "")
+
+
+@pytest.mark.skipif(
+    tuple(map(int, version("sqlglot").split(".")[:2])) >= (30, 41),
+    reason="SQLGlot only adds 1 to positions in known arrays since 30.41",
+)
+def test_lookup_in_a_row_in_an_indexed_array_in_postgres():
+    # Postgres also calls an array with two dimensions `INT[]`, so the type of `a[1]` is wrong.
+    session = StandaloneSession()
+    session.catalog.add_table("numbers", {"a": "ARRAY<INT>"})
+
+    sql = (
+        session.table("numbers").select(F.array(F.col("a")[1][0])[0]).sql("postgres", pretty=False)
+    )
+
+    assert '(ARRAY["numbers"."a"[2][1]])[1]' in sql
 
 
 def test_container_type_annotator_preserves_metadata_and_schema_ownership():
