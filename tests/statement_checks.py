@@ -798,6 +798,11 @@ def check_rounded_arithmetic(session, sent, F, operation):
         value = F.floor(t.v) - 1024
         expected = [2**63 - 1 - 1024, 1025, 999, 0, 0, 0]
         predicate = value > expected[0]
+    elif operation == "minimum":
+        gate = gate & t.id.isin(2, 3, 6)
+        value = F.floor(t.v) - 1
+        expected = [0, 2048, 999, 0, 0, 2**63 - 1]
+        predicate = value < 0
     else:
         gate = gate & t.id.isin(2, 3, 4, 5)
         value = F.ceil(t.v) + 1024
@@ -810,3 +815,38 @@ def check_rounded_arithmetic(session, sent, F, operation):
     t.update({"n": value}, where=gate).execute()
     assert stored(session, "arith", "id,n") == list(enumerate(expected, 1))
     assert sum(sql.startswith(("UPDATE", "DELETE")) for sql in sent) == 2
+
+
+def check_long_calculation(session, sent, F):
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE endpoints(id INT, a INT[], {key}, v DOUBLE PRECISION,
+            n BIGINT, b BOOLEAN, d DOUBLE PRECISION);
+        INSERT INTO endpoints VALUES
+            (1,ARRAY[30],{one},'Infinity',0,NULL,0),
+            (2,ARRAY[30],{one},'-Infinity',0,NULL,0),
+            (3,ARRAY[7],{one},'Infinity',0,NULL,0),
+            (4,ARRAY[30],{one},7,0,NULL,0),
+            (5,ARRAY[30],{one},NULL,0,NULL,0)
+    """)
+    t = session.table("endpoints")
+    gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+    sent.clear()
+    t.update(
+        {
+            "n": (F.floor(t.v) - t.id) * 3 + 1,
+            "b": F.ceil(t.v) + 1 > 1e20,
+            "d": F.floor(t.v) + 1,
+        },
+        where=gate,
+    ).execute()
+    # Spark 4.3 ANSI off wraps after each LONG operation.
+    assert stored(session, "endpoints", "id,n,b,d") == [
+        (1, 2**63 - 5, False, -float(2**63)),
+        (2, 2**63 - 5, False, -float(2**63)),
+        (3, 0, None, 0),
+        (4, 10, False, 8.0),
+        (5, None, None, None),
+    ]
+    assert sum(s.startswith("UPDATE") for s in sent) == 1
