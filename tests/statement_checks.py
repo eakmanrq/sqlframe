@@ -711,3 +711,61 @@ def check_repeated_assignment(session, sent, F):
         (2, -3, -3),
         (3, 2, 4),
     ]
+
+
+def check_rounded_array_consumer(session, sent, F, operation):
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE amounts(id INT, a INT[], {key}, v DOUBLE PRECISION, b BIGINT,
+            ba BIGINT[], n DECIMAL(24,2));
+        INSERT INTO amounts VALUES
+            (1,ARRAY[30],{one},9007199254740992,9007199254740993,ARRAY[1],NULL),
+            (2,ARRAY[30],{one},-9007199254740992,-9007199254740993,ARRAY[1],NULL),
+            (3,ARRAY[7],{one},1,1,ARRAY[1],NULL),
+            (4,ARRAY[30],{one},9007199254740992,9007199254740992,ARRAY[1],NULL),
+            (5,ARRAY[30],{one},'576460752303423616',0,ARRAY[1],NULL),
+            (6,ARRAY[30],{one},'9223372036854774784',0,ARRAY[1],NULL),
+            (7,ARRAY[30],{one},'-576460752303423616',0,ARRAY[1],NULL),
+            (8,ARRAY[30],{one},'-9223372036854774784',0,ARRAY[1],NULL)
+    """)
+    t = session.table("amounts")
+    gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+    array = F.array(F.floor(t.v))
+    if operation == "slice":
+        item = F.slice(array, 1, 1)[0]
+    else:
+        item = getattr(F, operation)(F.coalesce(array, t.ba))
+    rounded = F.round(item * 1)
+    expected = [
+        (1, 2**53),
+        (2, -(2**53)),
+        (3, None),
+        (4, 2**53),
+        (5, 576460752303423616),
+        (6, 9223372036854774784),
+        (7, -576460752303423616),
+        (8, -9223372036854774784),
+    ]
+    sent.clear()
+    t.update({"n": rounded.copy()}, where=gate.copy()).execute()
+    assert stored(session, "amounts", "id,n") == expected
+    if not duck:
+        session._execute(
+            "CREATE TABLE totals AS SELECT id AS k, NULL::DECIMAL(24,2) n FROM amounts WHERE id IN (1,3,5)"
+        )
+        dst = session.table("totals")
+        dst.merge(
+            t,
+            dst.k == t.id,
+            [
+                WhenMatched(gate.copy()).update({"n": rounded.copy()}),
+                WhenNotMatched(gate.copy()).insert({"k": t.id, "n": rounded.copy()}),
+            ],
+        ).execute()
+        assert stored(session, "totals", "k AS id,n") == expected
+        assert sum(s.startswith("MERGE") for s in sent) == 1
+    t.delete(gate & (rounded == t.b)).execute()
+    assert stored(session, "amounts", "id,n") == [row for row in expected if row[0] != 4]
+    assert sum(s.startswith("UPDATE") for s in sent) == 1
+    assert sum(s.startswith("DELETE") for s in sent) == 1
