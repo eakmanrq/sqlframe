@@ -10,6 +10,7 @@ from __future__ import annotations
 import typing as t
 
 import pytest
+from sqlglot import exp
 
 from sqlframe.base.differences import SQLGLOT_VERSION
 from sqlframe.base.mixins.table_mixins import MergeSupportMixin
@@ -732,7 +733,9 @@ def check_rounded_array_consumer(session, sent, F, operation):
     t = session.table("amounts")
     gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
     array = F.array(F.floor(t.v))
-    if operation == "slice":
+    if callable(operation):
+        item = operation(t, array)
+    elif operation == "slice":
         item = F.slice(array, 1, 1)[0]
     else:
         item = getattr(F, operation)(F.coalesce(array, t.ba))
@@ -748,6 +751,12 @@ def check_rounded_array_consumer(session, sent, F, operation):
         (8, -9223372036854774784),
     ]
     sent.clear()
+    if duck and SQLGLOT_VERSION < (30, 34) and item.expression.find(exp.ArrayRemove):
+        # On this version LIST_FILTER also drops NULL elements.
+        check_stopped(
+            session, sent, "amounts", lambda: t.update({"n": rounded}, where=gate), "array_remove"
+        )
+        return
     t.update({"n": rounded.copy()}, where=gate.copy()).execute()
     assert stored(session, "amounts", "id,n") == expected
     if not duck:

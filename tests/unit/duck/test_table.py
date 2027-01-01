@@ -2953,7 +2953,8 @@ def test_rounded_array_consumer(session, sent):
     check_rounded_array_consumer(session, sent, F, "slice")
 
 
-def test_array_min_rounded_double(session, sent):
+@pytest.mark.parametrize("compact", [False, True])
+def test_array_min_rounded_double(session, sent, compact):
     session._execute("""
         CREATE TABLE sample(id INT, a INT[], m MAP(INT,INT), v DOUBLE, va DOUBLE[], n DECIMAL(24,2));
         INSERT INTO sample VALUES
@@ -2963,7 +2964,8 @@ def test_array_min_rounded_double(session, sent):
             (4,[30],MAP {1:1},'NaN',[1.0],NULL)
     """)
     t = session.table("sample")
-    value = F.array_min(F.coalesce(F.array(t.v), t.va))
+    values = F.coalesce(F.array(t.v), t.va)
+    value = F.array_min(F.array_compact(values) if compact else values)
     sent.clear()
     t.update({"n": F.round(value * 1)}, where=(t.a[0] == 30) & (t.m[1] == 1)).execute()
     # A genuine DOUBLE follows Spark's decimal conversion even for a minimum.
@@ -2974,3 +2976,58 @@ def test_array_min_rounded_double(session, sent):
         (4, None),
     ]
     assert sum(s.startswith("UPDATE") for s in sent) == 1
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        lambda t, a: F.array_min(F.array_compact(a)),
+        lambda t, a: F.expr("array_min(array_compact(array(floor(v))))"),
+        lambda t, a: F.expr("array_min(nullif(array(floor(v)), array(cast(0 as bigint))))"),
+    ],
+    ids=["compact", "compact_sql", "nullif"],
+)
+def test_compacted_extremum(session, sent, item):
+    check_rounded_array_consumer(session, sent, F, item)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        lambda t, a: F.array_min(F.array(a)[0]),
+        lambda t, a: F.expr("array_min(array(array(floor(v)))[0])"),
+    ],
+    ids=["api", "sql"],
+)
+def test_nested_extremum(session, sent, item):
+    check_rounded_array_consumer(session, sent, F, item)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        lambda t, a: F.array_remove(a, 0)[0],
+        lambda t, a: F.expr("array_remove(array(floor(v)),0)[0]"),
+    ],
+    ids=["api", "sql"],
+)
+def test_removed_array_element(session, sent, item):
+    check_rounded_array_consumer(session, sent, F, item)
+
+
+def test_untranslated_array_union(session, sent):
+    session._execute("""
+        CREATE TABLE choices(id INT, a INT[], m MAP(INT, INT), ba BIGINT[]);
+        INSERT INTO choices VALUES (1,[30],MAP {1:1},NULL),(2,[7],MAP {1:1},NULL)
+    """)
+    t = session.table("choices")
+    check_stopped(
+        session,
+        sent,
+        "choices",
+        lambda: t.update(
+            {"ba": F.expr("array_union(array(1), array(1))")},
+            where=(t.a[0] == 30) & (t.m[1] == 1),
+        ),
+        "array_union",
+    )
