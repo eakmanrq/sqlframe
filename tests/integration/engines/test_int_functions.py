@@ -2346,6 +2346,42 @@ def test_date_trunc_null_format(get_session_and_func, get_func):
     assert row.date_trunc_null is None
 
 
+def test_trunc_keeps_the_column_for_an_unsupported_unit(get_session_and_func, get_func):
+    session, trunc = get_session_and_func("trunc")
+    if not isinstance(session, (DuckDBSession, PySparkSession)):
+        pytest.skip("Spark semantics are only asserted on DuckDB and PySpark")
+    max = get_func("max", session)
+    df = session.createDataFrame([("2024-03-05",), ("2024-03-06",)], ("d",))
+    # Spark returns a single null row, not one per input row: the column is still evaluated.
+    assert df.select(trunc(max("d"), "dD").alias("x")).collect() == [Row(x=None)]
+    empty = session.createDataFrame([], "d string")
+    assert empty.select(trunc(max("d"), "dD").alias("x")).collect() == [Row(x=None)]
+
+
+def test_trunc_uses_a_time_zone_free_timestamp(get_session_and_func, get_func):
+    session, trunc = get_session_and_func("trunc")
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("the TIMESTAMPTZ intermediate is DuckDB only")
+    df = session.createDataFrame([("1994-12-31",)], ("d",))
+    query = df.select(trunc("d", "MON").alias("x"))
+    original = session.conf.get("spark.sql.session.timeZone")
+    session.conf.set("spark.sql.session.timeZone", "Pacific/Kiritimati")
+    try:
+        # 1994-12-31 does not exist as a local time in Kiritimati, so a TIMESTAMPTZ intermediate
+        # moves it into January.
+        assert query.first()[0] == datetime.date(1994, 12, 1)
+        for optimize in (True, False):
+            exported = (
+                session._conn.sql(query.sql(dialect="duckdb", optimize=optimize))
+                .limit(1)
+                .fetchall()
+            )
+            assert exported
+            assert exported[0][0] == datetime.date(1994, 12, 1)
+    finally:
+        session.conf.set("spark.sql.session.timeZone", original)
+
+
 def test_trunc_keeps_date_type_in_exported_sql(get_session_and_func, get_func):
     session, trunc = get_session_and_func("trunc")
     if not isinstance(session, DuckDBSession):
