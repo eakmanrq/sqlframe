@@ -69,6 +69,7 @@ if t.TYPE_CHECKING:
 
 ARRAY = exp.DataType.Type.ARRAY
 UNKNOWN = exp.DataType.Type.UNKNOWN
+UNBOUND_UPDATE_COLUMN = "unbound_update_column"
 _SPARK_WHITESPACE = r" \t\n\x0b\f\r"
 _SPARK_DIGITS = "0-9"
 _INTERNAL_TABLE_ALIAS = re.compile(r"t\d{6,9}|r[0-9a-f]{32}")
@@ -937,7 +938,8 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         or (prepared != statement and to_sql(prepared) != to_sql(statement))
     )
 
-    if not (is_new or any(_depends_on_type(lookup, engine) for lookup in lookups)):
+    unbound = statement.meta.get(UNBOUND_UPDATE_COLUMN)
+    if not (unbound or is_new or any(_depends_on_type(lookup, engine) for lookup in lookups)):
         return statement
 
     # `_annotate` moves the parts of this copy, so find out before which ones belong together. That
@@ -974,6 +976,8 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     # A write is atomic. A corrected lookup in one assignment or clause requires
     # checking the functions in every other assignment before submitting any of it.
     affected = is_new or any(map(is_changed, conditions)) or any(map(is_changed, values))
+    if unbound and (not affected or any(problems)):
+        raise ValueError(f"Column `{unbound}` does not exist in the table.")
     checked_values = values if affected else []
     checks = [(part, part) for *_, part in conditions if affected]
     checks += [(part, None) for *_, part in checked_values]
