@@ -3895,7 +3895,9 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     projected = []
     for index, item in enumerate(list(pivot.expressions)):
         result = field(index)
-        if item is value and values:
+        # Keep the NULL placeholder for a pruned cast. Rebuilding its
+        # conversion can fail in DuckDB even when nothing reads that field.
+        if item is value and values and requested & used:
             strict = (
                 _pivot_integer_result(cast, result)
                 if pivot.meta.get("spark_inline_integer_casts")
