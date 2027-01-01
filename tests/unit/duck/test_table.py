@@ -3679,3 +3679,53 @@ def test_newly_bound_sql_does_not_fall_back_to_unknown_lookup(session, sent):
     )
     t.update({"n": F.expr("floor(v)")}, where=(t.a[0] == 30) & (t.m[1] == 1)).execute()
     assert stored(session, "with_inputs", "id,n") == [(1, 9007199254740992), (2, 999)]
+
+
+@pytest.mark.parametrize("lookup", [False, True])
+@pytest.mark.parametrize("operation", ["minimum", "remove", "nested", "floating", "widened"])
+def test_rounded_transform_elements(session, sent, lookup, operation):
+    session._execute("""
+        CREATE TABLE prices(id INT, v DOUBLE, va DOUBLE[], a INT[], m MAP(INT,INT), n DECIMAL(24,2));
+        INSERT INTO prices SELECT id, v, [v], [IF(id = 3, 7, 30)], MAP {1:1}, NULL
+        FROM (VALUES
+            (1, 576460752303423616::DOUBLE), (2, -576460752303423616::DOUBLE), (3, 42),
+            (4, 9223372036854774784::DOUBLE), (5, -9223372036854774784::DOUBLE)
+        ) t(id,v)
+    """)
+    t = session.table("prices")
+    values = F.transform(t.va, lambda v: F.floor(v))
+    if operation == "minimum":
+        item = F.array_min(F.array_compact(values))
+    elif operation == "floating":
+        item = F.array_min(F.array_compact(F.transform(t.va, lambda v: v)))
+    elif operation == "widened":
+        item = F.array_remove(values, 0.0)[0]
+    elif operation == "remove":
+        item = F.array_remove(values, 0)[0]
+    else:
+        item = F.transform(t.va, lambda y: F.array_remove(F.array(F.floor(y)), 0)[0])[0]
+    gate = (t.a[0] == 30) & (t.m[1] == 1) if lookup else t.id != 3
+    sent.clear()
+    if operation not in ("minimum", "floating") and SQLGLOT_VERSION < (30, 34):
+        check_stopped(
+            session,
+            sent,
+            "prices",
+            lambda: t.update({"n": F.round(item * 1)}, where=gate),
+            "array_remove",
+        )
+        return
+    t.update({"n": F.round(item * 1)}, where=gate).execute()
+    # Spark keeps the rounded LONG with an integral removal argument.
+    # A DOUBLE argument gives the same type as starting with DOUBLE elements.
+    floating = operation in ("floating", "widened")
+    amount = 576460752303423620 if floating else 576460752303423616
+    limit = 9223372036854774800 if floating else 9223372036854774784
+    assert stored(session, "prices", "id,n") == [
+        (1, amount),
+        (2, -amount),
+        (3, None),
+        (4, limit),
+        (5, -limit),
+    ]
+    assert sum(s.startswith("UPDATE") for s in sent) == 1
