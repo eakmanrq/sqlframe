@@ -1062,6 +1062,65 @@ def _filter_of(node: exp.Expr) -> t.Optional[exp.Expr]:
     return None
 
 
+def _identity_column(
+    key: exp.Expr, typed_columns: t.Dict[int, exp.Column], *, binding: bool = False
+) -> t.Optional[exp.Column]:
+    """Strip integer identities, preserving type changes in self-comparisons."""
+    key = key.unnest()
+    if isinstance(key, exp.Column):
+        return typed_columns.get(id(key), key)
+    # Spark removes neutral addends and factors in a filter. It
+    # retains subtraction and arithmetic that promotes the column.
+    if isinstance(key, (exp.Add, exp.Mul)) or (binding and isinstance(key, exp.Sub)):
+        identity = 1 if isinstance(key, exp.Mul) else 0
+        for expr, literal in ((key.this, key.expression), (key.expression, key.this)):
+            if _integer_constant(literal) == identity and (binding or literal.unnest().is_int):
+                return _identity_column(expr, typed_columns, binding=binding)
+            if isinstance(key, exp.Sub):
+                break
+    if isinstance(key, exp.Cast) and (column := _identity_column(key.this, typed_columns)):
+        if column.is_type(key.to):
+            return column
+        # Only a lossless widening can expose the input equality. A
+        # widening is still a distinct operand for Spark's x >= x fold.
+        if (
+            binding
+            and column.is_type(exp.DataType.Type.SMALLINT, exp.DataType.Type.INT)
+            and key.to.is_type(
+                exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.DOUBLE
+            )
+        ):
+            return column
+    return None
+
+
+def _filter_self_comparison(test: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> bool:
+    """Recognize comparisons Spark can simplify only in a filter."""
+    while True:
+        if part := _predicate_input(test):
+            test = part[0]
+        elif isinstance(test, exp.Coalesce):
+            # A comparison of the same column may be simplified under
+            # COALESCE when Spark infers it cannot be NULL in this filter.
+            test = test.this
+        elif (
+            isinstance(test, exp.Case)
+            and test.this is None
+            and len(test.args["ifs"]) == 1
+            and (default := test.args.get("default")) is not None
+            and _boolean_constant(default) is False
+            and _boolean_constant(test.args["ifs"][0].args["true"]) is True
+        ):
+            test = test.args["ifs"][0].this
+        else:
+            break
+    return (
+        type(test) in COMPARISONS
+        and (left := _identity_column(test.this, typed_columns)) is not None
+        and left == _identity_column(test.expression, typed_columns)
+    )
+
+
 def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> bool:
     """Spark can propagate a required equality to other terms of the same filter.
 
@@ -1079,68 +1138,45 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
     condition = _filter_of(operand)
     if condition is None:
         return False
-    while isinstance(operand, exp.Not):
-        operand = operand.this.unnest()
-    if (
-        type(operand) in COMPARISONS
-        and isinstance(left := operand.this.unnest(), exp.Column)
-        and isinstance(right := operand.expression.unnest(), exp.Column)
-        and typed_columns.get(id(left), left) == typed_columns.get(id(right), right)
-    ):
+    if _filter_self_comparison(operand, typed_columns):
         return True
 
-    # The same expression can occur under different constraints on either
-    # side of an OR. Track the actual occurrence, not structural equality.
+    # An alternative containing the actual occurrence can constrain it
+    # locally. Other alternatives constrain it only if they agree on a
+    # value, not just the column name.
     path = set()
     current = operand
     while current is not condition and current.parent is not None:
         path.add(id(current))
         current = current.parent
 
-    def bind(key: exp.Expr, value: exp.Expr) -> None:
+    def bind(key: exp.Expr, value: exp.Expr) -> t.Set[t.Tuple[exp.Column, exp.Expr]]:
         if value.find(exp.Column, exp.Query, exp.AggFunc, exp.Window, exp.Lambda):
-            return
-        key = key.unnest()
-        if isinstance(key, (exp.Add, exp.Sub, exp.Mul)):
-            identity = 1 if isinstance(key, exp.Mul) else 0
-            if _integer_constant(key.expression) == identity:
-                key = key.this.unnest()
-            elif not isinstance(key, exp.Sub) and _integer_constant(key.this) == identity:
-                key = key.expression.unnest()
-        if isinstance(key, exp.Cast):
-            # Only a lossless widening can expose the input equality.
-            column = typed_columns.get(id(key.this.unnest()))
-            if (
-                column
-                and column.is_type(exp.DataType.Type.SMALLINT, exp.DataType.Type.INT)
-                and key.to.is_type(
-                    exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.DOUBLE
-                )
-            ):
-                columns.discard(column)
-        elif isinstance(key, exp.Column):
-            columns.discard(typed_columns.get(id(key), key))
+            return set()
+        if (column := _identity_column(key, typed_columns, binding=True)) is None:
+            return set()
+        if (number := _integer_constant(value)) is not None:
+            value = exp.Literal.number(number)
+        return {(column, value.unnest())}
 
-    def required(test: exp.Expr, negated: bool = False) -> None:
+    def required(test: exp.Expr, negated: bool = False) -> t.Set[t.Tuple[exp.Column, exp.Expr]]:
         test = test.unnest()
         if isinstance(test, exp.Not):
-            required(test.this, not negated)
-        elif isinstance(test, exp.Or if negated else exp.And):
-            required(test.this, negated)
-            required(test.expression, negated)
-        elif isinstance(test, exp.And if negated else exp.Or):
-            # Only the alternative containing this operand can constrain it.
+            return required(test.this, not negated)
+        if isinstance(test, exp.Or if negated else exp.And):
+            return required(test.this, negated) | required(test.expression, negated)
+        if isinstance(test, exp.And if negated else exp.Or):
             for branch in (test.this, test.expression):
                 if id(branch) in path:
-                    required(branch, negated)
-        elif isinstance(test, (exp.NEQ, exp.NullSafeNEQ) if negated else (exp.EQ, exp.NullSafeEQ)):
-            bind(test.this, test.expression)
-            bind(test.expression, test.this)
-        elif not negated and isinstance(test, exp.In) and len(set(test.expressions)) == 1:
-            bind(test.this, test.expressions[0])
+                    return required(branch, negated)
+            return required(test.this, negated) & required(test.expression, negated)
+        if isinstance(test, (exp.NEQ, exp.NullSafeNEQ) if negated else (exp.EQ, exp.NullSafeEQ)):
+            return bind(test.this, test.expression) | bind(test.expression, test.this)
+        if not negated and isinstance(test, exp.In) and len(set(test.expressions)) == 1:
+            return bind(test.this, test.expressions[0])
+        return set()
 
-    required(condition)
-    return not columns
+    return columns <= {column for column, _ in required(condition)}
 
 
 def _constant_branch(
