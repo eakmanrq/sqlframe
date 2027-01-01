@@ -2361,3 +2361,22 @@ def test_remove_numeric_coercion(session, removed):
         )
         ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
         assert _is_double(expression.this) is (removed != "bigint"), expression
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "map(1,1)",
+        "map_keys(map(1,1))",
+        "arrays_zip(array(1),array(2))",
+        "regexp_extract_all('abc','(a)',1)",
+        "split('abc','x')",
+    ],
+)
+def test_dialect_specific_array_calls(session, sql):
+    if not isinstance(session, (DuckDBSession, PostgresSession)):
+        pytest.skip("DuckDB and Postgres write checks")
+    call = sqlglot.parse_one(sql, dialect="spark")
+    for condition in (True, False):
+        reason = get_unverified_function_difference(call, session, is_condition=condition)
+        assert bool(reason) is isinstance(session, PostgresSession)
