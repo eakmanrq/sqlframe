@@ -2827,3 +2827,64 @@ def test_operand_sum_integral_division(session, mode, x, divisor, expected):
         (expected, 1),
         [("a_s", "BIGINT"), ("a_n", "BIGINT")],
     )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "x, divisor, expected",
+    [
+        (2, "'0.90000000000000000000000000000000000001' AS DECIMAL(38,38)", 2),
+        (-5, "'0.50000000000000000000000000000000000000' AS DECIMAL(38,38)", -10),
+        (2**63 - 1, "'1.0000000000000000000001' AS DECIMAL(29,22)", 2**63 - 2),
+        (-(2**63), "-1 AS DECIMAL(2,0)", -(2**63)),
+    ],
+)
+def test_pivot_div_wide_decimal(session, mode, x, divisor, expected):
+    # A scaled numerator can need more than 38 digits even for a small quotient.
+    _check_pivot_aggregate(
+        session,
+        mode,
+        f"(CAST('{x}' AS BIGINT), CAST(1 AS DOUBLE))",
+        f"SUM(x DIV CAST({divisor}))",
+        (expected,),
+        [("a", "BIGINT")],
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+def test_pivot_div_signed_overflow(session, mode):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('-9223372036854775808' AS BIGINT), CAST(1 AS DOUBLE))",
+        "TRY_CAST(SUM(x DIV CAST(-1 AS BIGINT)) AS INT)",
+        None,
+        [("a", "INTEGER")],
+        overflow="Overflow in division",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "dtype, divisor, error, reason",
+    [
+        ("BIGINT", "CAST(0 AS DECIMAL(2,0))", duckdb.InvalidInputException, "DIVIDE_BY_ZERO"),
+        ("DOUBLE", "3", duckdb.BinderException, "DATATYPE_MISMATCH"),
+    ],
+)
+def test_pivot_div_invalid_inputs(session, mode, dtype, divisor, error, reason):
+    conn = session._conn
+    create = f"CREATE TABLE t AS SELECT CAST(5 AS {dtype}) AS x, CAST(1 AS DOUBLE) AS y"
+    if mode != "late":
+        conn.execute(create)
+        session.catalog.add_table("t", session.catalog.get_columns("t"))
+    query = f"SELECT * FROM t PIVOT(SUM(x DIV {divisor}) FOR y IN (1.0 AS a))"
+    df = session.sql(query, dialect="spark", qualify=mode == "qualified")
+    statements = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
+    if mode == "late":
+        conn.execute(create)
+    with pytest.raises(error, match=reason):
+        df.collect()
+    for sql in statements:
+        with pytest.raises(error, match=reason):
+            conn.execute(sql).fetchall()
