@@ -2290,3 +2290,24 @@ def test_rounded_array_consumer_sql_functions(session):
     for sql in ("array_min(a)", "array_max(a)", "slice(a, 1, 2)"):
         call = sqlglot.parse_one(sql, dialect="spark")
         assert get_unverified_function_difference(call, session, is_condition=False)
+
+
+@pytest.mark.parametrize(
+    "array",
+    [
+        "array_compact(array({value}))",
+        "nullif(array({value}), array(cast(0 as bigint)))",
+    ],
+)
+def test_rounded_array_origin(session, array):
+    if not isinstance(session, DuckDBSession):
+        pytest.skip("DuckDB extrema over a transformed array")
+    for value, integral in (
+        ("floor(cast(d as double))", True),
+        ("ceil(cast(d as double))", True),
+        ("cast(d as double)", False),
+    ):
+        sql = f"round(array_min({array.format(value=value)}) * 1)"
+        expression = sqlglot.parse_one(sql, dialect="spark")
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
+        assert _is_integer_result(expression) is integral, expression
