@@ -2596,13 +2596,15 @@ def test_sum_without_integral_digits(session, late, sign, cast):
     _assert_pivot_sum(session, q, data, late, 0, "BIGINT")
 
 
-def _check_pivot_aggregate(session, mode, rows, aggregates, expected, schema, overflow=None):
+def _check_pivot_aggregate(
+    session, mode, rows, aggregates, expected, schema, overflow=None, projection="*"
+):
     conn = session._conn
     create = f"CREATE TABLE t AS SELECT * FROM (VALUES {rows}) v(x,y)"
     if mode != "late":
         conn.execute(create)
         session.catalog.add_table("t", session.catalog.get_columns("t"))
-    query = f"SELECT * FROM t PIVOT({aggregates} FOR y IN (1.0 AS a))"
+    query = f"SELECT {projection} FROM t PIVOT({aggregates} FOR y IN (1.0 AS a))"
     df = session.sql(query, dialect="spark", qualify=mode == "qualified")
     statements = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
     if mode == "late":
@@ -2681,7 +2683,9 @@ def test_count_sibling_checks_sum_type(session, mode):
 @pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
 @pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
 @pytest.mark.parametrize("cancel_first", [False, True])
-@pytest.mark.parametrize("operand", ["x DIV 1", "CAST(x AS DECIMAL(38,1))"])
+@pytest.mark.parametrize(
+    "operand", ["x DIV 1", "x DIV CAST(1 AS DECIMAL(2,0))", "CAST(x AS DECIMAL(38,1))"]
+)
 def test_operand_sum_checks_before_try_cast(session, mode, edge, step, cancel_first, operand):
     if "DIV" in operand:
         second = -step if cancel_first else step
@@ -2732,3 +2736,160 @@ def test_capped_decimal_cast_in_bare_sum(session, mode):
         [("a", "DECIMAL(38,1)")],
         overflow="Overflow in addition",
     )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
+@pytest.mark.parametrize(
+    "sibling", ["TRY_CAST(MAX(x) AS INT)", "CAST(MAX(x) AS BIGINT)", "COUNT(*)"]
+)
+def test_projected_pivot_sum_overflow(session, mode, edge, step, sibling):
+    rows = f"(CAST('{edge}' AS BIGINT), CAST(1 AS DOUBLE)), ({step},1), ({-step},1)"
+    _check_pivot_aggregate(
+        session,
+        mode,
+        rows,
+        f"SUM(x) AS s, {sibling} AS m",
+        None,
+        [("a_s", "BIGINT")],
+        overflow="Overflow in HUGEINT addition",
+        projection="a_s",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "projection, expected, schema",
+    [
+        ("a_s", (3,), [("a_s", "BIGINT")]),
+        ("a_m", (3,), [("a_m", "INTEGER")]),
+        ("*", (3, 3), [("a_s", "BIGINT"), ("a_m", "INTEGER")]),
+    ],
+)
+def test_projected_pivot_sum_types(session, mode, projection, expected, schema):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST(3 AS BIGINT), CAST(1 AS DOUBLE))",
+        "SUM(x) AS s, TRY_CAST(MAX(x) AS INT) AS m",
+        expected,
+        schema,
+        projection=projection,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "projection, sibling, second, expected, dtype",
+    [
+        ("a_s", "CAST(MAX(x) AS INT)", -1, 2**63 - 1, "BIGINT"),
+        ("a_m", "TRY_CAST(MAX(x) AS INT)", 1, None, "INTEGER"),
+        ("a_m", "COUNT(*)", 1, 3, "BIGINT"),
+    ],
+)
+def test_projected_pivot_sum_unused(session, mode, projection, sibling, second, expected, dtype):
+    # A projected SUM must not evaluate an unused narrowing cast, or vice versa.
+    rows = (
+        f"(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), ({second},1), ({-second},1)"
+    )
+    _check_pivot_aggregate(
+        session,
+        mode,
+        rows,
+        f"SUM(x) AS s, {sibling} AS m",
+        (expected,),
+        [(projection, dtype)],
+        projection=projection,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "x, divisor, expected",
+    [
+        ("CAST(5 AS BIGINT)", "CAST(3 AS DECIMAL(2,0))", 1),
+        ("CAST(-5 AS BIGINT)", "CAST(3 AS DECIMAL(2,0))", -1),
+        ("CAST('9223372036854775807' AS BIGINT)", "CAST(3 AS DECIMAL(2,0))", 3074457345618258602),
+        ("CAST('-9223372036854775808' AS BIGINT)", "CAST(-3 AS DECIMAL(2,0))", 3074457345618258602),
+        ("CAST('9223372036854775807.99' AS DECIMAL(22,2))", "3", 3074457345618258602),
+        ("CAST('5.7' AS DECIMAL(3,1))", "CAST(-1.9 AS DECIMAL(3,1))", -3),
+        ("CAST(5 AS BIGINT)", "CAST(-1.25 AS DECIMAL(3,2))", -4),
+        ("CAST(5 AS BIGINT)", "-3", -1),
+        ("CAST(NULL AS BIGINT)", "CAST(3 AS DECIMAL(2,0))", None),
+    ],
+)
+def test_operand_sum_integral_division(session, mode, x, divisor, expected):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        f"({x}, CAST(1 AS DOUBLE))",
+        f"SUM(x DIV {divisor}) AS s, COUNT(*) AS n",
+        (expected, 1),
+        [("a_s", "BIGINT"), ("a_n", "BIGINT")],
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "x, divisor, expected",
+    [
+        (2, "'0.90000000000000000000000000000000000001' AS DECIMAL(38,38)", 2),
+        (-5, "'0.50000000000000000000000000000000000000' AS DECIMAL(38,38)", -10),
+        (2**63 - 1, "'1.0000000000000000000001' AS DECIMAL(29,22)", 2**63 - 2),
+        (-(2**63), "-1 AS DECIMAL(2,0)", -(2**63)),
+    ],
+)
+def test_pivot_div_wide_decimal(session, mode, x, divisor, expected):
+    # A scaled numerator can need more than 38 digits even for a small quotient.
+    _check_pivot_aggregate(
+        session,
+        mode,
+        f"(CAST('{x}' AS BIGINT), CAST(1 AS DOUBLE))",
+        f"SUM(x DIV CAST({divisor}))",
+        (expected,),
+        [("a", "BIGINT")],
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+def test_pivot_div_signed_overflow(session, mode):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('-9223372036854775808' AS BIGINT), CAST(1 AS DOUBLE))",
+        "TRY_CAST(SUM(x DIV CAST(-1 AS BIGINT)) AS INT)",
+        None,
+        [("a", "INTEGER")],
+        overflow="Overflow in division",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "dtype, divisor, error, reason",
+    [
+        ("BIGINT", "CAST(0 AS DECIMAL(2,0))", duckdb.InvalidInputException, "DIVIDE_BY_ZERO"),
+        (
+            "DOUBLE",
+            "3",
+            duckdb.BinderException,
+            '(?i)Could not find key "datatype_mismatch" in struct',
+        ),
+    ],
+)
+def test_pivot_div_invalid_inputs(session, mode, dtype, divisor, error, reason):
+    conn = session._conn
+    create = f"CREATE TABLE t AS SELECT CAST(5 AS {dtype}) AS x, CAST(1 AS DOUBLE) AS y"
+    if mode != "late":
+        conn.execute(create)
+        session.catalog.add_table("t", session.catalog.get_columns("t"))
+    query = f"SELECT * FROM t PIVOT(SUM(x DIV {divisor}) FOR y IN (1.0 AS a))"
+    df = session.sql(query, dialect="spark", qualify=mode == "qualified")
+    statements = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
+    if mode == "late":
+        conn.execute(create)
+    with pytest.raises(error, match=reason):
+        df.collect()
+    for sql in statements:
+        with pytest.raises(error, match=reason):
+            conn.execute(sql).fetchall()

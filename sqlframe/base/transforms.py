@@ -3378,7 +3378,10 @@ def _pivot_integral_operand(node: exp.Expr, pivot: exp.Pivot) -> t.Optional[bool
         return number is not None and number.kind == "int"
     if isinstance(node, (exp.Abs, exp.Neg, exp.Nullif)):
         return _pivot_integral_operand(node.this, pivot)
-    if isinstance(node, (exp.Add, exp.Sub, exp.Mul, exp.IntDiv)):
+    if isinstance(node, exp.IntDiv):
+        # Spark DIV always returns BIGINT, including for exact decimal operands.
+        return True
+    if isinstance(node, (exp.Add, exp.Sub, exp.Mul)):
         children = [node.this, node.expression]
     elif isinstance(node, (exp.Coalesce, exp.Greatest, exp.Least)):
         children = [node.this, *node.expressions]
@@ -3465,6 +3468,156 @@ def _pivot_sum_result(term: exp.Expr, total: exp.Expr) -> exp.Expr:
     return exp.Anonymous(this="LIST_EXTRACT", expressions=[pair, exp.Literal.number(2)])
 
 
+def _pivot_div_fraction(left: exp.Expr, right: exp.Expr) -> exp.Expr:
+    """Exact signed quotient when the divisor may have fractional digits.
+
+    Scale the dividend to the divisor's scale, truncating lower digits.
+    Even with a 38-digit result the scaled dividend may have 76 digits.
+    Divide it in two steps of 19 digits so each operation fits UINT128.
+    """
+
+    def call(name: str, *args: exp.Expr) -> exp.Expr:
+        return exp.Anonymous(this=name, expressions=[arg.copy() for arg in args])
+
+    def unsigned(value: exp.Expr) -> exp.Expr:
+        return exp.Cast(
+            this=value, to=exp.DataType.build("UHUGEINT", dialect="duckdb"), truncates=0
+        )
+
+    def magnitude(value: exp.Expr) -> exp.Expr:
+        return call("LTRIM", exp.cast(value, "VARCHAR"), exp.Literal.string("-"))
+
+    dot, zero = exp.Literal.string("."), exp.Literal.string("0")
+    x, y = magnitude(left), magnitude(right)
+    whole = call("SPLIT_PART", x, dot, exp.Literal.number(1))
+    scale = exp.Length(this=call("SPLIT_PART", y, dot, exp.Literal.number(2)))
+    width = exp.cast(exp.Length(this=whole) + scale, "INT")
+    digits = call("RPAD", call("REPLACE", x, dot, exp.Literal.string("")), width, zero)
+    divisor = unsigned(call("REPLACE", y, dot, exp.Literal.string("")))
+    digits = call("LPAD", digits, exp.Literal.number(76), zero)
+
+    def block(start: int, size: int) -> exp.Expr:
+        return unsigned(call("SUBSTR", digits, exp.Literal.number(start), exp.Literal.number(size)))
+
+    def divide(n: exp.Expr, d: exp.Expr) -> exp.Expr:
+        return exp.Paren(
+            this=exp.IntDiv(this=exp.Paren(this=n.copy()), expression=exp.Paren(this=d.copy()))
+        )
+
+    def mod(n: exp.Expr, d: exp.Expr) -> exp.Expr:
+        return exp.Paren(
+            this=exp.Mod(this=exp.Paren(this=n.copy()), expression=exp.Paren(this=d.copy()))
+        )
+
+    def state(q: exp.Expr, r: exp.Expr, d: exp.Expr) -> exp.Expr:
+        return exp.Struct(
+            expressions=[
+                exp.PropertyEQ(this=exp.to_identifier(k), expression=v.copy())
+                for k, v in (("q", q), ("r", r), ("d", d))
+            ]
+        )
+
+    # Three fixed-size blocks per decimal value, independent of group size.
+    # Carry the quotient, remainder and divisor between steps so that
+    # calculating the next digit does not duplicate the previous step.
+    base = unsigned(exp.Literal.number(10**19))
+    empty = unsigned(exp.Literal.number(0))
+    high = block(1, 38)
+    blocks = exp.Array(
+        expressions=[
+            state(empty, high, divisor),
+            state(empty, block(39, 19), empty),
+            state(empty, block(58, 19), empty),
+        ]
+    )
+    acc, part = exp.to_identifier("_div_state"), exp.to_identifier("_div_part")
+    q, r, d = (call("STRUCT_EXTRACT", acc, exp.Literal.string(k)) for k in ("q", "r", "d"))
+    low = call("STRUCT_EXTRACT", part, exp.Literal.string("r"))
+    # Divide r * base + low using d rounded up to the next multiple
+    # of base. The residual is nonnegative and below 2 * base**2.
+    upper = divide(d, base) + unsigned(exp.Literal.number(1))
+    estimate = divide(r, upper)
+    rest = mod(r, upper) * base + low + estimate * (base - mod(d, base))
+    step = state(q * base + estimate + divide(rest, d), mod(rest, d), d)
+    total = call("LIST_REDUCE", blocks, exp.Lambda(this=step, expressions=[acc, part]))
+    amount = exp.Cast(
+        this=call("STRUCT_EXTRACT", total, exp.Literal.string("q")),
+        to=exp.DataType.build("HUGEINT", dialect="duckdb"),
+        truncates=0,
+    )
+    sign = exp.If(
+        this=exp.NEQ(this=exp.Paren(this=left < 0), expression=exp.Paren(this=right < 0)),
+        true=exp.Literal.number(-1),
+        false=exp.Literal.number(1),
+    )
+    return exp.If(
+        this=high >= divisor,
+        true=call("ERROR", exp.Literal.string("NUMERIC_VALUE_OUT_OF_RANGE")),
+        false=amount * sign,
+    )
+
+
+def _pivot_sum_division(node: exp.Expr) -> exp.Expr:
+    """Keep a Spark DIV in its integral domain before checking each SUM step."""
+    if not isinstance(node, exp.IntDiv):
+        return node
+    left, right = (arg.transform(_pivot_sum_division) for arg in (node.this, node.expression))
+
+    def integer(arg: exp.Expr, name: str = "BIGINT") -> exp.Expr:
+        return exp.Cast(this=arg.copy(), to=exp.DataType.build(name, dialect="duckdb"), truncates=0)
+
+    types = [exp.Typeof(this=operand.copy()) for operand in (left, right)]
+    decimal = exp.or_(*(kind.like("DECIMAL(%") for kind in types))
+    invalid = exp.or_(*(kind.isin("DOUBLE", "FLOAT") for kind in types))
+    # DuckDB // with a decimal operand divides in DOUBLE. For an
+    # integral divisor it is exact to truncate the dividend first.
+    if right.is_int or (
+        isinstance(right, exp.Cast)
+        and (
+            right.to.this in _PIVOT_SIGNED_INT_ORDER
+            or right.to.this == exp.DataType.Type.DECIMAL
+            and len(right.to.expressions) == 2
+            and right.to.expressions[1].name == "0"
+        )
+    ):
+        quotient = exp.IntDiv(
+            this=integer(exp.Trunc(this=left.copy()), "HUGEINT"),
+            expression=integer(right, "HUGEINT"),
+        )
+    else:
+        quotient = _pivot_div_fraction(left, right)
+    # Decimal DIV returns the signed low 64 bits of the integral
+    # decimal quotient. Pure BIGINT division checks MIN / -1 instead.
+    offset = 1 << 63
+    low = exp.BitwiseAnd(
+        this=exp.Paren(this=quotient + offset), expression=exp.Literal.number((1 << 64) - 1)
+    )
+    result = (
+        exp.case()
+        .when(exp.or_(left.is_(exp.null()), right.is_(exp.null())), exp.null())
+        .when(
+            right.eq(0),
+            exp.Anonymous(this="ERROR", expressions=[exp.Literal.string("DIVIDE_BY_ZERO")]),
+        )
+        .when(decimal, integer(exp.Paren(this=low) - offset))
+        .else_(exp.IntDiv(this=integer(left), expression=integer(right)))
+    )
+    # Reject floating operands at bind time, including late columns.
+    return exp.Anonymous(
+        this="STRUCT_EXTRACT",
+        expressions=[
+            exp.Struct(
+                expressions=[exp.PropertyEQ(this=exp.to_identifier("quotient"), expression=result)]
+            ),
+            exp.If(
+                this=invalid,
+                true=exp.Literal.string("DATATYPE_MISMATCH"),
+                false=exp.Literal.string("quotient"),
+            ),
+        ],
+    )
+
+
 def _bound_pivot_sum(node: exp.Expr, late: bool, required: t.Optional[exp.Expr]) -> exp.Expr:
     """Use DuckDB's checked HUGEINT addition for each signed BIGINT step.
 
@@ -3474,7 +3627,7 @@ def _bound_pivot_sum(node: exp.Expr, late: bool, required: t.Optional[exp.Expr])
     The native aggregate keeps one state per group in input order.
     """
     arg = node.this if isinstance(node, exp.Filter) else node
-    term = arg.this.copy()
+    term = arg.this.transform(_pivot_sum_division)
     if isinstance(node, exp.Filter):
         term = exp.If(this=node.expression.this.copy(), true=term)
     if required is not None:
@@ -3644,33 +3797,33 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     entries = _pivot_value_entries_with_consts(pivot)
     if entries is None:
         return
-    names = {
-        _pivot_public_name(pivot, item, label).lower()
-        for _, label, _ in entries[1]
-        for item in pivot.expressions
+    outputs = {
+        item: {_pivot_public_name(pivot, item, label).lower() for _, label, _ in entries[1]}
+        for item in expressions
     }
-    requested = {
-        _pivot_public_name(pivot, item, label).lower()
-        for _, label, _ in entries[1]
-        for item in values or sums
-    }
+    names = set().union(*outputs.values())
+    used = names
     if owner is not None and not owner.args.get("joins"):
-        # A projection that reads no strict bucket need not compute it.
         roots = [
             *owner.expressions,
             *(owner.args.get(k) for k in ("where", "having", "group", "order", "qualify")),
         ]
-        if not any(
-            isinstance(node, exp.Star)
-            and not isinstance(node.parent, exp.Count)
-            or isinstance(node, exp.Column)
-            and node.name.lower() in requested
-            for root in roots
-            if root is not None
-            for node in root.walk()
-        ):
+        columns_read = set()
+        for root in roots:
+            if root is None:
+                continue
+            for node in root.walk():
+                if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
+                    columns_read.update(names)
+                elif isinstance(node, exp.Column):
+                    columns_read.add(node.name.lower())
+        used = columns_read & names
+        if not any(outputs[item] & used for item in (*values, *sums)):
             return
 
+    # A cast and a separate SUM can both require checks, but only the
+    # cast's own outputs have its target type and narrowing bounds.
+    requested = outputs[value]
     source = parent.copy()
     source.set("pivots", None)
     group_alias = exp.TableAlias(this=exp.to_identifier(parent.alias_or_name or "_pivot_grouped"))
@@ -3732,9 +3885,13 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
                     )
                 )
                 required = exp.or_(numeric, exp.First(this=selected))
+    # Packing the results in one struct would otherwise evaluate even
+    # unreferenced siblings. Keep their slots without reading their values.
     grouped = [
         _checked_pivot_sums(cast.this if item is value else item.unalias(), pivot, input_guard)
-        for item in pivot.expressions
+        if outputs[item] & used
+        else exp.null()
+        for item in expressions
     ]
     if required is not None:
         index = expressions.index(value)
