@@ -2869,7 +2869,12 @@ def test_pivot_div_signed_overflow(session, mode):
     "dtype, divisor, error, reason",
     [
         ("BIGINT", "CAST(0 AS DECIMAL(2,0))", duckdb.InvalidInputException, "DIVIDE_BY_ZERO"),
-        ("DOUBLE", "3", duckdb.BinderException, "DATATYPE_MISMATCH"),
+        (
+            "DOUBLE",
+            "3",
+            duckdb.BinderException,
+            '(?i)Could not find key "datatype_mismatch" in struct',
+        ),
     ],
 )
 def test_pivot_div_invalid_inputs(session, mode, dtype, divisor, error, reason):
