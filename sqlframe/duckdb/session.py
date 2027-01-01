@@ -7,7 +7,8 @@ from sqlglot import exp, parse_one
 from sqlglot.dialects import DuckDB
 
 from sqlframe.base.session import _BaseSession
-from sqlframe.base.util import soundex
+from sqlframe.base.util import generate_random_identifier, soundex
+from sqlframe.duckdb._json import json_object_keys
 from sqlframe.duckdb.catalog import DuckDBCatalog
 from sqlframe.duckdb.dataframe import DuckDBDataFrame
 from sqlframe.duckdb.readwriter import DuckDBDataFrameReader, DuckDBDataFrameWriter
@@ -104,6 +105,19 @@ class DuckDBSession(
                 self._udf_conn = conn.cursor()
                 self._udf_conn.create_function("SOUNDEX", lambda x: soundex(x), return_type=VARCHAR)
             except (ImportError, InvalidInputException):
+                pass
+
+            # Register outside the writer's transaction. A function created
+            # on a second cursor after BEGIN can be invisible to that write,
+            # while registration on the writer can disappear on rollback.
+            self._json_keys_function: t.Optional[str] = None
+            try:
+                name = "sqlframe_json_keys" + generate_random_identifier().lower()
+                self._udf_conn.create_function(
+                    name, json_object_keys, ["VARCHAR"], "VARCHAR[]", null_handling="special"
+                )
+                self._json_keys_function = name
+            except (AttributeError, duckdb.Error):
                 pass
 
             super().__init__(conn, *args, **kwargs)

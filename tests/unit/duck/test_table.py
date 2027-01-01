@@ -3037,7 +3037,11 @@ def test_untranslated_array_union(session, sent):
     )
 
 
-def test_array_remove_common_type(session, sent):
+@pytest.mark.parametrize(
+    "removed, amount",
+    [("double", 576460752303423620), ("float", 576460752303423490)],
+)
+def test_array_remove_common_type(session, sent, removed, amount):
     session._execute("""
         CREATE TABLE samples(id INT, a INT[], m MAP(INT, INT), v DOUBLE, b BIGINT, n DECIMAL(24,2));
         INSERT INTO samples VALUES
@@ -3049,7 +3053,7 @@ def test_array_remove_common_type(session, sent):
     """)
     t = session.table("samples")
     gate = (t.a[0] == 30) & (t.m[1] == 1)
-    value = F.expr("round(array_remove(array(floor(v)), cast(0 as double))[0] * 1)")
+    value = F.expr(f"round(array_remove(array(floor(v)), cast(0 as {removed}))[0] * 1)")
     if SQLGLOT_VERSION < (30, 34):
         check_stopped(
             session, sent, "samples", lambda: t.update({"n": value}, where=gate), "array_remove"
@@ -3061,16 +3065,60 @@ def test_array_remove_common_type(session, sent):
         (1, 2**53),
         (2, -(2**53)),
         (3, None),
-        (4, 576460752303423620),
-        (5, -576460752303423620),
+        (4, amount),
+        (5, -amount),
     ]
-    # A DOUBLE argument widens the array, so Spark also widens b for equality.
+    # Both FLOAT and DOUBLE coerce the array and b before equality.
     t.delete(gate & (value == t.b)).execute()
     assert stored(session, "samples", "id") == [(3,), (4,), (5,)]
     assert sum(s.startswith(("DELETE", "UPDATE")) for s in sent) == 2
 
 
-@pytest.mark.parametrize("operation", ["positive", "negative", "minimum"])
+@pytest.mark.parametrize("array", ["ba", "array(b)"])
+def test_remove_double_from_bigint_array(session, sent, array):
+    session._execute("""
+        CREATE TABLE prices(id INT, a INT[], m MAP(INT, INT), b BIGINT, ba BIGINT[], n DECIMAL(24,2));
+        INSERT INTO prices SELECT id, [IF(id=5, 7, 30)], MAP {1:1}, b, [b], NULL
+        FROM (VALUES (1, 9007199254740991), (2, 9007199254740997),
+                     (3, -9007199254740991), (4, -9007199254740997), (5, 42)) AS pairs(id,b)
+    """)
+    t = session.table("prices")
+    value = F.expr(f"round(array_remove({array}, cast(0 as double))[0] * 1)")
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    if SQLGLOT_VERSION < (30, 34):
+        check_stopped(
+            session, sent, "prices", lambda: t.update({"n": value}, where=gate), "array_remove"
+        )
+        return
+    sent.clear()
+    t.update({"n": value}, where=gate).execute()
+    assert stored(session, "prices", "id,n") == [
+        (1, Decimal("9007199254740991.00")),
+        (2, Decimal("9007199254740996.00")),
+        (3, Decimal("-9007199254740991.00")),
+        (4, Decimal("-9007199254740996.00")),
+        (5, None),
+    ]
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+
+
+def test_remove_keeps_unchanged_lookup(session, sent):
+    session._execute("""
+        CREATE TABLE pairs(id INT, b BIGINT, ba BIGINT[]);
+        INSERT INTO pairs VALUES (1,10,[10]), (2,20,[30])
+    """)
+    t = session.table("pairs")
+    sent.clear()
+    t.delete(
+        (t.id < 3) & (F.expr("round(array_remove(ba, cast(0 as double))[0] * 1)") == t.b)
+    ).execute()
+    assert stored(session, "pairs", "id") == [(2,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
+
+
+@pytest.mark.parametrize(
+    "operation", ["positive", "negative", "minimum", "cast", "sql_floor", "sql_ceil"]
+)
 def test_rounded_arithmetic(session, sent, operation):
     check_rounded_arithmetic(session, sent, F, operation)
 
@@ -3117,3 +3165,86 @@ def test_newly_bound_sql_does_not_fall_back_to_unknown_lookup(session, sent):
     )
     t.update({"n": F.expr("floor(v)")}, where=(t.a[0] == 30) & (t.m[1] == 1)).execute()
     assert stored(session, "with_inputs", "id,n") == [(1, 9007199254740992), (2, 999)]
+
+
+@pytest.mark.parametrize("parsed", [True, False])
+def test_json_keys_read_first_complete_object(session, sent, parsed):
+    session._execute("""
+        CREATE TABLE docs(id INT, r INT[], k MAP(INT, INT), j VARCHAR);
+        INSERT INTO docs VALUES
+            (1,[1],MAP {1:1},'{"a":1,"b":2,"c":3,}'),
+            (2,[1],MAP {1:1},'{"a":1,"b":2,"c":3}'),
+            (3,[0],MAP {1:1},'{"x":1,"y":2,"z":3}'),
+            (4,[1],MAP {1:1},'{"a":1,"b":2,"c":3}oops'),
+            (5,[1],MAP {1:1},'{"a":1,"b":2,"c":3}{}'),
+            (6,[1],MAP {1:1},'{''a'':1,''b'':2,''c'':3}'),
+            (7,[1],MAP {1:1},'{"a":1,"b":2,"c":NaN}'),
+            (8,[1],MAP {1:1},'{"a":1,"b":2,"c":[0,]}'),
+            (9,[1],MAP {1:1},'{"a":1,"b":2,"c":3'),
+            (10,[1],MAP {1:1},'{"a":1,"b":2,"c": {"nested": [1,2]}}')
+    """)
+    t = session.table("docs")
+    keys = F.expr("json_object_keys(j)") if parsed else F.json_object_keys(t.j)
+    sent.clear()
+    t.delete((t.r[0] > 0) & (t.k[1] > 0) & ~(F.size(keys) != 3)).execute()
+    assert stored(session, "docs", "id") == [(1,), (3,), (7,), (8,), (9,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
+
+
+def test_first_json_keys_read_in_transaction(session, sent):
+    session._execute("""
+        CREATE TABLE documents(id INT, a INT[], m MAP(INT, INT), doc VARCHAR);
+        INSERT INTO documents VALUES
+            (1, [30], MAP {1:1}, '{"a":1,"b":2,"c":3,}'),
+            (2, [30], MAP {1:1}, '{"a":1,"b":2,"c":3}extra'),
+            (3, [7], MAP {1:1}, '{"a":1,"b":2,"c":3}')
+    """)
+    t = session.table("documents")
+
+    def delete():
+        gate = (t.a[0] == 30) & (t.m[1] == 1)
+        t.delete(gate & ~(F.size(F.json_object_keys(t.doc)) != 3)).execute()
+
+    session._execute("BEGIN")
+    try:
+        session._execute("INSERT INTO documents VALUES (4, [7], MAP {1:1}, NULL)")
+        sent.clear()
+        delete()
+        assert stored(session, "documents", "id") == [(1,), (3,), (4,)]
+    finally:
+        session._execute("ROLLBACK")
+    assert stored(session, "documents", "id") == [(1,), (2,), (3,)]
+    delete()
+    assert stored(session, "documents", "id") == [(1,), (3,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 2
+
+
+def test_no_json_parser_stops_write(session, sent, monkeypatch):
+    session._execute("""
+        CREATE TABLE documents(id INT, a INT[], m MAP(INT, INT), doc VARCHAR);
+        INSERT INTO documents VALUES (1, [30], MAP {1:1}, '{"a":1,"b":2,"c":3}')
+    """)
+    t = session.table("documents")
+    monkeypatch.setattr(session, "_json_keys_function", None, raising=False)
+    check_stopped(
+        session,
+        sent,
+        "documents",
+        lambda: t.delete((t.a[0] == 30) & (t.m[1] == 1) & (F.size(F.json_object_keys(t.doc)) == 3)),
+        "json_object_keys",
+    )
+
+
+def test_unverified_json_argument(session, sent):
+    session._execute("""
+        CREATE TABLE documents(id INT, a INT[], m MAP(INT, INT));
+        INSERT INTO documents VALUES (1, [30], MAP {1:1})
+    """)
+    t = session.table("documents")
+    check_stopped(
+        session,
+        sent,
+        "documents",
+        lambda: t.delete((t.a[0] == 30) & (t.m[1] == 1) & (F.size(F.json_object_keys(t.id)) == 3)),
+        "json_object_keys",
+    )
