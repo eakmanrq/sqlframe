@@ -1059,11 +1059,20 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
     while isinstance(operand, exp.Not):
         operand = operand.this.unnest()
     if (
-        isinstance(operand, (exp.EQ, exp.NEQ))
-        and isinstance(operand.this, exp.Column)
-        and operand.this == operand.expression
+        type(operand) in COMPARISONS
+        and isinstance(left := operand.this.unnest(), exp.Column)
+        and isinstance(right := operand.expression.unnest(), exp.Column)
+        and typed_columns.get(id(left), left) == typed_columns.get(id(right), right)
     ):
         return True
+
+    # The same expression can occur under different constraints on either
+    # side of an OR. Track the actual occurrence, not structural equality.
+    path = set()
+    current = operand
+    while current is not condition and current.parent is not None:
+        path.add(id(current))
+        current = current.parent
 
     def bind(key: exp.Expr, value: exp.Expr) -> None:
         if value.find(exp.Column, exp.Query, exp.AggFunc, exp.Window, exp.Lambda):
@@ -1096,6 +1105,11 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
         elif isinstance(test, exp.Or if negated else exp.And):
             required(test.this, negated)
             required(test.expression, negated)
+        elif isinstance(test, exp.And if negated else exp.Or):
+            # Only the alternative containing this operand can constrain it.
+            for branch in (test.this, test.expression):
+                if id(branch) in path:
+                    required(branch, negated)
         elif isinstance(test, (exp.NEQ, exp.NullSafeNEQ) if negated else (exp.EQ, exp.NullSafeEQ)):
             bind(test.this, test.expression)
             bind(test.expression, test.this)

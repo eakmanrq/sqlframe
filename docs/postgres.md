@@ -237,6 +237,12 @@ membership test, Spark simplifies `p OR NOT CAST(p AS BOOLEAN)` to true, so
 An empty subquery gives true for `NOT IN`. Qualify correlated columns
 with a visible relation and list the columns of ambiguous star projections explicitly.
 
+Spark can simplify a filter differently from the same expression in an assignment. For
+a NULL-only membership test `p`, `NOT (p = COALESCE(TRUE, id > 0))` stores false and
+selects no rows. With eligible ids 1 and 2, `(id = 1 AND NOT (p = (id > 0))) OR id = 2`
+selects only id 2 but stores true for both rows. SQLFrame applies the equality only
+within the first branch of that filter.
+
 Unscaled rounding preserves exact BIGINT inputs. A `round` inside a CASE condition leaves integer
 result branches intact. An in-range whole floating result passes through an exact integer before
 conversion to NUMERIC. For `round(DOUBLE)` the conversion follows the significant digits observed
