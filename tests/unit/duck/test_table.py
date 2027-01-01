@@ -28,6 +28,7 @@ from tests.statement_checks import (
     check_mixed_rounding,
     check_refused,
     check_repeated_assignment,
+    check_rounded_arithmetic,
     check_rounded_array_consumer,
     check_rounding_precision,
     check_sibling_functions,
@@ -3066,3 +3067,8 @@ def test_array_remove_common_type(session, sent):
     t.delete(gate & (value == t.b)).execute()
     assert stored(session, "samples", "id") == [(3,), (4,), (5,)]
     assert sum(s.startswith(("DELETE", "UPDATE")) for s in sent) == 2
+
+
+@pytest.mark.parametrize("operation", ["positive", "negative"])
+def test_rounded_arithmetic(session, sent, operation):
+    check_rounded_arithmetic(session, sent, F, operation)

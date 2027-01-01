@@ -136,17 +136,14 @@ def check_floor_ceil(session, sent, F, overflow):
             (99, -1),
         ]
 
-        # A LONG calculation needs an exact intermediate, but the DOUBLE
-        # destination and comparison must still accept native infinities.
+        # Only the direct assignment keeps the native extreme. Spark 4.3
+        # clamps before comparison in non-ANSI mode and raises in ANSI mode.
+        prior = stored(session, "fc", "id,out_i")
         df.update(
-            {"out_d": fn(df["v"]) + 1},
-            where=changing(df) & (fn(df["v"]) + 1 > 1e20),
+            {"out_i": F.lit(1)},
+            where=changing(df) & (fn(df["v"]) > 2**63 - 1),
         ).execute()
-        assert [row for row in stored(session, "fc", "id,out_d") if row[0] in (1, 9, 99)] == [
-            (1, float("inf")),
-            (9, 1e30),
-            (99, -1),
-        ]
+        assert stored(session, "fc", "id,out_i") == prior
         df.update(
             {"out_i": fn(df["v"])}, where=changing(df) & df["id"].isin(3, 4, 5, 7, 11, 12)
         ).execute()
@@ -212,11 +209,8 @@ def check_floor_ceil(session, sent, F, overflow):
         assert sum(sql.startswith("MERGE") for sql in sent) == 1
         assert stored(session, "extremes") == [
             (1, float("inf")),
-            (2, float("-inf")),
             (3, 0),
-            (8, -9223372036854777856),
             (9, 1e30),
-            (10, -1e30),
             (99, -1),
         ]
 
@@ -224,7 +218,8 @@ def check_floor_ceil(session, sent, F, overflow):
     df.delete(changing(df) & (F.floor(df["v"]) >= 9223372036854775808.0)).execute()
     assert stored(session, "fc", "id") == [(i,) for i in (2, 3, 4, 5, 7, 8, 10, 11, 12, 99)]
     df.delete(changing(df) & (F.ceil(df["v"]) < -9223372036854775808.0)).execute()
-    assert stored(session, "fc", "id") == [(i,) for i in (3, 4, 5, 7, 11, 12, 99)]
+    # LONG_MAX widens to 2**63 in a DOUBLE comparison, while LONG_MIN is exact.
+    assert stored(session, "fc", "id") == [(i,) for i in (2, 3, 4, 5, 7, 8, 10, 11, 12, 99)]
     assert sum(sql.startswith("DELETE") for sql in sent) == 2
 
 
@@ -778,3 +773,40 @@ def check_rounded_array_consumer(session, sent, F, operation):
     assert stored(session, "amounts", "id,n") == [row for row in expected if row[0] != 4]
     assert sum(s.startswith("UPDATE") for s in sent) == 1
     assert sum(s.startswith("DELETE") for s in sent) == 1
+
+
+def check_rounded_arithmetic(session, sent, F, operation):
+    """Compare the filter separately from the stored LONG, including an excluded row."""
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE arith(id INT, a INT[], {key}, v DOUBLE PRECISION, n DECIMAL(38,0));
+        INSERT INTO arith VALUES
+            (1,ARRAY[30],{one},'18446744073709551616',0),
+            (2,ARRAY[30],{one},2049.5,0),
+            (3,ARRAY[7],{one},'18446744073709551616',999),
+            (4,ARRAY[30],{one},'-18446744073709551616',0),
+            (5,ARRAY[30],{one},-2049.5,0),
+            (6,ARRAY[30],{one},'-9223372036854775808',0)
+    """)
+    t = session.table("arith")
+    gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+    # PySpark 4.3, ANSI off. ANSI on raises on the out-of-range conversion
+    # or overflow. Neither case is a direct, native FLOOR or CEIL result.
+    if operation == "positive":
+        gate = gate & (t.id <= 3)
+        value = F.floor(t.v) - 1024
+        expected = [2**63 - 1 - 1024, 1025, 999, 0, 0, 0]
+        predicate = value > expected[0]
+    else:
+        gate = gate & t.id.isin(2, 3, 4, 5)
+        value = F.ceil(t.v) + 1024
+        expected = [0, 3074, 999, -(2**63) + 1024, -1025, 0]
+        predicate = value < expected[3]
+    sent.clear()
+    t.delete(gate.copy() & (predicate | (t.id == 2))).execute()
+    assert stored(session, "arith", "id") == [(1,), (3,), (4,), (5,), (6,)]
+    session._execute(f"INSERT INTO arith VALUES (2,ARRAY[30],{one},2049.5,0)")
+    t.update({"n": value}, where=gate).execute()
+    assert stored(session, "arith", "id,n") == list(enumerate(expected, 1))
+    assert sum(sql.startswith(("UPDATE", "DELETE")) for sql in sent) == 2
