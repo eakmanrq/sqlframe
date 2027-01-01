@@ -1046,11 +1046,15 @@ def _array_inputs(array: exp.Expr) -> t.List[exp.Expr]:
         if _transform_source(body) is array.this:
             return _array_inputs(array.this)
         return [body]
-    if isinstance(array, (exp.ArraySort, SORT_ARRAY, exp.ArrayFilter, exp.Reverse)):
+    if _get_name(array) == "LIST_SLICE" and array.expressions:
+        return _array_inputs(array.expressions[0])
+    if isinstance(array, (exp.ArraySort, SORT_ARRAY, exp.ArrayFilter, exp.Reverse, exp.ArraySlice)):
         return _array_inputs(array.this)
     if isinstance(array, (exp.ArrayAppend, exp.ArrayPrepend)):
         return [*_array_inputs(array.this), array.expression]
     if isinstance(array, exp.Bracket) and len(array.expressions) == 1:
+        if isinstance(array.expressions[0], exp.Slice):
+            return _array_inputs(array.this)
         arrays = _array_inputs(array.this)
     elif isinstance(array, (*CHOOSES, exp.Concat, exp.ArrayConcat)):
         arrays = _result_inputs(array)
@@ -1070,6 +1074,29 @@ def _array_inputs(array: exp.Expr) -> t.List[exp.Expr]:
     return results
 
 
+def _aggregate_array(query: exp.Select) -> t.Optional[exp.Expr]:
+    """Recognize the scalar MIN/MAX over an exploded array used on Postgres."""
+    from_ = query.args.get("from_")
+    if not from_ or query.args.get("joins") or len(query.expressions) != 1:
+        return None
+    aggregate = query.expressions[0].unalias()
+    if not isinstance(aggregate, (exp.Min, exp.Max)) or aggregate.expressions:
+        return None
+    source, column = from_.this, aggregate.this
+    if not isinstance(column, exp.Column) or (column.table and column.table != source.alias):
+        return None
+    if isinstance(source, exp.Alias) and isinstance(source.this, exp.Explode):
+        return source.this.this if column.name == source.alias else None
+    # Statement annotation turns EXPLODE(a) AS x into UNNEST(a) AS x(x).
+    if (
+        isinstance(source, exp.Unnest)
+        and len(source.expressions) == 1
+        and source.alias_column_names == [column.name]
+    ):
+        return source.expressions[0]
+    return None
+
+
 def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
     """Trace rounded inputs through all branches of an array lookup."""
     if isinstance(value, exp.Bracket):
@@ -1078,6 +1105,8 @@ def _indexed_values(value: exp.Expr) -> t.List[exp.Expr]:
         array = value.this
     elif isinstance(value, (exp.ArrayMin, exp.ArrayMax)):
         array = value.this
+    elif isinstance(value, exp.Select):
+        array = _aggregate_array(value)
     elif isinstance(value, (exp.Column, exp.Identifier)):
         array = _transform_source(value)
     else:
@@ -1677,8 +1706,6 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.ArraySort,
         SORT_ARRAY,
         exp.ArrayCompact,
-        exp.ArrayMax,
-        exp.ArrayMin,
         exp.ArrayToString,
         exp.ArrayAgg,
         exp.ArrayUniqueAgg,
@@ -1686,7 +1713,6 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.Transform,
         exp.Exists,
         exp.Reduce,
-        exp.ArraySlice,
         exp.ArraysZip,
         exp.Flatten,
         exp.GenerateSeries,
@@ -1720,6 +1746,11 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
 _VERIFIED_DUCKDB_ONLY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
     cls
     for cls in (
+        # The Postgres API lowers these to a subquery or a bracket. Parsed
+        # calls that remain as ARRAY_MIN, ARRAY_MAX or ARRAY_SLICE do not.
+        exp.ArrayMax,
+        exp.ArrayMin,
+        exp.ArraySlice,
         getattr(exp, "ArrayInsert", None),
         getattr(exp, "JSONArrayLength", None),
     )

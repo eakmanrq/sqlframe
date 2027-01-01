@@ -2263,3 +2263,30 @@ def test_rounded_lookup_type(session):
         value = F.round(item * 1).expression.unalias()
         ContainerTypeAnnotator(schema=MappingSchema()).annotate(value)
         assert not _is_integer_result(value), value
+
+
+def test_rounded_array_consumer_type(session):
+    if not isinstance(session, (DuckDBSession, PostgresSession)):
+        pytest.skip("Check the Spark type used by the statement writers")
+    F = Functions(session)
+    d = F.col("d").cast("double")
+
+    def consumed(array):
+        values = F.coalesce(array, F.array(F.lit(1)))
+        if isinstance(session, DuckDBSession):
+            return (F.slice(values, 1, 1)[0],)
+        return F.array_min(values), F.array_max(values)
+
+    for argument, integral in ((F.floor(d), True), (F.ceil(d), True), (d, False)):
+        for item in consumed(F.array(argument)):
+            value = F.round(item * 1).expression.unalias()
+            ContainerTypeAnnotator(schema=MappingSchema()).annotate(value)
+            assert _is_integer_result(value) is integral, value
+
+
+def test_rounded_array_consumer_sql_functions(session):
+    if not isinstance(session, PostgresSession):
+        pytest.skip("Postgres requires a subquery or subscript instead of a function call")
+    for sql in ("array_min(a)", "array_max(a)", "slice(a, 1, 2)"):
+        call = sqlglot.parse_one(sql, dialect="spark")
+        assert get_unverified_function_difference(call, session, is_condition=False)
