@@ -18,6 +18,15 @@ def test_dayofweek_uses_spark_numbering(session):
     assert [row[0] for row in df.select(F.dayofweek("dt")).collect()] == [1, 7, None]
 
 
+def test_array_max_skips_nulls(session):
+    df = session.createDataFrame([([None, 10, -1], [1.0, float("nan"), 3.0])], ["a", "b"])
+
+    a, b = df.select(F.array_max("a"), F.array_max("b")).collect()[0]
+
+    assert a == 10
+    assert math.isnan(b)
+
+
 @pytest.mark.parametrize("method", ["partitionBy", "orderBy"])
 @pytest.mark.parametrize("cols", [(), ([],), ((),)])
 def test_max_over_whole_dataframe_window(session, method, cols):
