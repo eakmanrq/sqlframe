@@ -28,6 +28,7 @@ from tests.statement_checks import (
     check_mixed_rounding,
     check_refused,
     check_repeated_assignment,
+    check_rounded_array_consumer,
     check_rounding_precision,
     check_sibling_functions,
     check_stopped,
@@ -2946,3 +2947,30 @@ def test_array_branches(session, sent):
 
 def test_repeated_assignment(session, sent):
     check_repeated_assignment(session, sent, F)
+
+
+def test_rounded_array_consumer(session, sent):
+    check_rounded_array_consumer(session, sent, F, "slice")
+
+
+def test_array_min_rounded_double(session, sent):
+    session._execute("""
+        CREATE TABLE sample(id INT, a INT[], m MAP(INT,INT), v DOUBLE, va DOUBLE[], n DECIMAL(24,2));
+        INSERT INTO sample VALUES
+            (1,[30],MAP {1:1},'576460752303423616',[1.0],NULL),
+            (2,[30],MAP {1:1},-2.5,[1.0],NULL),
+            (3,[7],MAP {1:1},1,[1.0],NULL),
+            (4,[30],MAP {1:1},'NaN',[1.0],NULL)
+    """)
+    t = session.table("sample")
+    value = F.array_min(F.coalesce(F.array(t.v), t.va))
+    sent.clear()
+    t.update({"n": F.round(value * 1)}, where=(t.a[0] == 30) & (t.m[1] == 1)).execute()
+    # A genuine DOUBLE follows Spark's decimal conversion even for a minimum.
+    assert stored(session, "sample", "id,n") == [
+        (1, 576460752303423620),
+        (2, -3),
+        (3, None),
+        (4, None),
+    ]
+    assert sum(s.startswith("UPDATE") for s in sent) == 1

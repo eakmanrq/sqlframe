@@ -24,6 +24,7 @@ from tests.statement_checks import (
     check_mixed_rounding,
     check_refused,
     check_repeated_assignment,
+    check_rounded_array_consumer,
     check_rounding_precision,
     check_sibling_functions,
     check_stopped,
@@ -3466,3 +3467,131 @@ def test_mixed_array_branches(session, sent):
 
 def test_repeated_assignment(session, sent):
     check_repeated_assignment(session, sent, F)
+
+
+@pytest.mark.parametrize("operation", ["array_min", "array_max"])
+def test_rounded_array_consumer(session, sent, operation):
+    check_rounded_array_consumer(session, sent, F, operation)
+
+
+@pytest.mark.parametrize(
+    "predicate,first",
+    [
+        ("NOT ({p} = (CAST(1 AS INT) = 1))", False),
+        ("NOT ({p} = (1 + CAST(0 AS INT) = 1))", False),
+        ("NOT CASE WHEN CAST(1 AS INT) = 1 THEN {p} ELSE TRUE END", False),
+        ("NOT ({p} = (4 / 2 = 2))", False),
+        ("NOT ({p} = (1.5 = 1.5))", False),
+        ("NOT ({p} = ('x' = 'x'))", False),
+        ("NOT ({p} = CAST(1 AS BOOLEAN))", False),
+        ("NOT ({p} <> CAST('false' AS BOOLEAN))", False),
+        ("NOT ({p} = (NULL IS NULL))", False),
+        ("NOT ({p} = COALESCE(NULL, TRUE))", False),
+        ("NOT CASE WHEN CAST(1 AS SMALLINT) = 1 THEN {p} ELSE TRUE END", False),
+        ("NOT ({p} = (4 / 3 > 1))", False),
+        ("NOT ({p} = (ABS(-1) = 1))", False),
+        ("NOT ({p} = COALESCE(CAST(NULL AS BOOLEAN), TRUE))", False),
+        ("NOT ((id <> 1) OR {p} = (ABS(id) = 1))", True),
+        ("NOT ((id + 0 <> 1) OR {p} = (id > 0))", True),
+        ("NOT ((id * 1 <> 1) OR {p} = (id > 0))", True),
+        ("NOT ((CAST(id AS BIGINT) <> 1) OR {p} = (id > 0))", True),
+        ("NOT ((id NOT IN (1)) OR {p} = (id > 0))", True),
+        ("NOT ((id <> CAST(1 AS INT)) OR {p} = (id > 0))", True),
+        ("NOT COALESCE(CAST(NULL AS BOOLEAN), {p})", False),
+        ("NOT IF(ABS(-1) = 1, {p}, FALSE)", False),
+        ("NOT IF(CAST(NULL AS BOOLEAN), FALSE, {p})", False),
+        ("NOT CASE WHEN ABS(-1) = 1 THEN {p} WHEN id = 2 THEN TRUE ELSE FALSE END", False),
+        ("NOT ((id NOT IN (1, 1)) OR {p} = (id > 0))", True),
+        ("NOT ((id <> 1) OR IF(id = 1, {p}, FALSE))", True),
+        ("NOT ((id <> 1) OR {p} = (id > 0))", True),
+        ("NOT ((id <> 1) OR (id > 0) = {p})", True),
+    ],
+)
+def test_membership_filter_and_value(session, sent, predicate, first):
+    session._execute("""
+        CREATE TABLE candidates(id INT, a INT[], j JSONB, x BOOLEAN);
+        INSERT INTO candidates VALUES
+            (1,ARRAY[30],'[1]',NULL),(2,ARRAY[30],'[1]',NULL),(3,ARRAY[7],'[1]',NULL);
+        CREATE TABLE possible(lb INT[]);
+        INSERT INTO possible VALUES (NULL);
+        CREATE TABLE selected_keys AS SELECT id AS k,x FROM candidates WHERE id<>2
+    """)
+    t, dst = session.table("candidates"), session.table("selected_keys")
+    p = "(a IN (SELECT lb FROM possible))"
+    sql = predicate.format(p=p)
+    # Spark WHERE selects neither eligible row, even when the same expression
+    # in the projection stores TRUE in the first row.
+    sent.clear()
+    t.delete(_array_json_condition(t) & F.expr(sql)).execute()
+    assert stored(session, "candidates", "id") == [(1,), (2,), (3,)]
+    t.update({"x": F.expr(sql)}, where=_array_json_condition(t)).execute()
+    assert stored(session, "candidates") == [(1, first), (2, False), (3, None)]
+    dst.merge(
+        t,
+        dst.k == t.id,
+        [
+            WhenMatched(_array_json_condition(t) & F.expr(sql)).update({"x": F.lit(True)}),
+            WhenNotMatched(_array_json_condition(t) & F.expr(sql)).insert(
+                {"k": t.id, "x": F.lit(True)}
+            ),
+        ],
+    ).execute()
+    assert stored(session, "selected_keys", "k AS id,x") == [(1, None), (3, None)]
+    assert sum(s.startswith(("DELETE", "UPDATE", "MERGE")) for s in sent) == 3
+    if first:
+        # Without the required equality on id, the comparison stays row-dependent.
+        t.delete(_array_json_condition(t) & F.expr(f"NOT ({p} = (id > 0))")).execute()
+        assert stored(session, "candidates", "id") == [(3,)]
+
+
+def test_rounded_array_consumer_untranslated_sql(session, sent):
+    session._execute("""
+        CREATE TABLE measures(id INT, a INT[], j JSONB, v DOUBLE PRECISION, n DECIMAL(24,2));
+        INSERT INTO measures VALUES (1,ARRAY[30],'[1]',1.5,NULL),(2,ARRAY[7],'[1]',1.5,NULL)
+    """)
+    t = session.table("measures")
+    for function in ("array_min", "array_max"):
+        check_stopped(
+            session,
+            sent,
+            "measures",
+            lambda: t.update(
+                {"n": F.expr(f"round({function}(array(floor(v))) * 1)")},
+                where=_array_json_condition(t),
+            ),
+            function,
+        )
+
+
+def test_membership_scope(session, sent):
+    session._execute("""
+        CREATE TABLE candidates(id INT, a INT[], j JSONB, x BOOLEAN);
+        INSERT INTO candidates VALUES
+            (1,ARRAY[30],'[1]',NULL),(2,ARRAY[30],'[1]',NULL),(3,ARRAY[7],'[1]',NULL);
+        CREATE TABLE possible(lb INT[]);
+        INSERT INTO possible VALUES (NULL);
+        CREATE TABLE selected_keys(id INT, k INT, x BOOLEAN);
+        INSERT INTO selected_keys VALUES (10,1,NULL),(20,2,NULL)
+    """)
+    t, dst = session.table("candidates"), session.table("selected_keys")
+    p = "(a IN (SELECT lb FROM possible))"
+    sql = f"NOT (candidates.id <> 1 OR {p} = (id > 0))"
+    sent.clear()
+    t.delete(_array_json_condition(t) & F.expr(sql)).execute()
+    assert stored(session, "candidates", "id") == [(1,), (2,), (3,)]
+    assert sum(s.startswith("DELETE") for s in sent) == 1
+    # An explicit name in a parsed predicate must be visible in the MERGE.
+    check_stopped(
+        session,
+        sent,
+        "selected_keys",
+        lambda: dst.merge(
+            t,
+            dst.k == t.id,
+            [
+                WhenMatched(_array_json_condition(t) & F.expr(sql)).update({"x": F.lit(True)}),
+            ],
+        ),
+        "binding",
+    )
+    assert stored(session, "candidates", "id") == [(1,), (2,), (3,)]

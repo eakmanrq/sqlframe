@@ -62,6 +62,7 @@ from sqlframe.base.lambdas import (
 from sqlframe.base.transforms import (
     CONTAINER_TYPES,
     ContainerTypeAnnotator,
+    _infer_type,
     add_parentheses,
     is_one_based_lookup,
 )
@@ -131,6 +132,14 @@ class StatementTypeAnnotator(ContainerTypeAnnotator):
         if hasattr(exp, "Cardinality"):
             self.expression_metadata[exp.Cardinality] = {"returns": exp.DataType.Type.INT}
         if session._is_duckdb:
+            # An array extremum has the element type. ROUND of a DOUBLE
+            # still needs the DOUBLE-to-DECIMAL conversion, including for NaN.
+            for function in (exp.ArrayMin, exp.ArrayMax):
+                self.expression_metadata[function] = {
+                    "annotator": lambda annotator, expr: annotator._set_type(
+                        expr, _infer_type(annotator._get_content_types(expr)[0])
+                    )
+                }
             # SQLGlot merges the types of `x` and `path` in `x -> path`. For any `x`, DuckDB returns
             # JSON or, if the path has a wildcard, an array.
             for function in (exp.JSONExtract, exp.JSONExtractScalar):
@@ -859,6 +868,11 @@ def _integer_constant(value: exp.Expr) -> t.Optional[int]:
     value = value.unnest()
     if value.is_int:
         return int(value.to_py())
+    if isinstance(value, exp.Cast) and value.to.is_type(
+        exp.DataType.Type.SMALLINT, exp.DataType.Type.INT, exp.DataType.Type.BIGINT
+    ):
+        number = _integer_constant(value.this)
+        return number if number is not None and -(2**15) <= number < 2**15 else None
     if not isinstance(value, (exp.Add, exp.Sub, exp.Mul)):
         return None
     left, right = _integer_constant(value.this), _integer_constant(value.expression)
@@ -915,7 +929,7 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
             if (test := _boolean_constant(right)) is not None:
                 return left, test == isinstance(node, exp.NEQ)
     if isinstance(node, exp.Coalesce):
-        args = [arg for arg in node.iter_expressions() if not isinstance(arg.unnest(), exp.Null)]
+        args = [arg for arg in node.iter_expressions() if not _null_operand(arg)]
         if len(args) == 1:
             return args[0], False
     if isinstance(node, exp.If):
@@ -990,28 +1004,156 @@ def _complements(parent: exp.Expr, membership: exp.Expr) -> bool:
     return (key, not inverted) in right - left and key == _predicate_key(membership)[0]
 
 
-def _membership_negated(node: exp.Expr) -> bool:
-    """Trace an IN subquery through the surrounding Spark predicate.
+def _null_operand(node: exp.Expr) -> bool:
+    node = node.unnest()
+    while isinstance(node, exp.Cast):
+        node = node.this.unnest()
+    return isinstance(node, exp.Null)
 
-    A NULL match satisfies neither IN nor NOT IN. Spark simplifies complements
-    and constant branches before pushing negation through AND and OR. Stop at
-    consumers such as IS NULL and nonconstant CASE that observe the value.
+
+def _filter_of(node: exp.Expr) -> t.Optional[exp.Expr]:
+    """Return this filter only. Never take a constraint from another clause or query."""
+    while (parent := node.parent) is not None:
+        if isinstance(parent, (exp.Where, exp.Having)):
+            return node
+        if isinstance(parent, (exp.Join, exp.Merge, exp.When)):
+            return node if node.arg_key in ("on", "condition") else None
+        if isinstance(parent, (exp.Query, exp.Update, exp.Insert)):
+            break
+        node = parent
+    return None
+
+
+def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> bool:
+    """Spark can propagate a required equality to other terms of the same filter.
+
+    NOT (i <> 1 OR p = (i > 0)) filters on i = 1 AND NOT p. The same
+    expression in a stored value still compares p with a row-dependent value.
+    """
+    operand = operand.unnest()
+    if operand.find(exp.Query, exp.AggFunc, exp.Window, exp.Lambda):
+        return False
+    # Qualification on the copy makes a bare name and its visible qualified
+    # form agree, without conflating equal names in different relations.
+    columns = {typed_columns.get(id(c), c) for c in operand.find_all(exp.Column)}
+    if not columns:
+        return True
+    if isinstance(operand, (exp.Or, exp.And)) and any(
+        _boolean_constant(arg) is isinstance(operand, exp.Or) for arg in operand.flatten()
+    ):
+        return True
+    condition = _filter_of(operand)
+    if condition is None:
+        return False
+    while isinstance(operand, exp.Not):
+        operand = operand.this.unnest()
+    if (
+        isinstance(operand, (exp.EQ, exp.NEQ))
+        and isinstance(operand.this, exp.Column)
+        and operand.this == operand.expression
+    ):
+        return True
+
+    def bind(key: exp.Expr, value: exp.Expr) -> None:
+        if value.find(exp.Column, exp.Query, exp.AggFunc, exp.Window, exp.Lambda):
+            return
+        key = key.unnest()
+        if isinstance(key, (exp.Add, exp.Sub, exp.Mul)):
+            identity = 1 if isinstance(key, exp.Mul) else 0
+            if _integer_constant(key.expression) == identity:
+                key = key.this.unnest()
+            elif not isinstance(key, exp.Sub) and _integer_constant(key.this) == identity:
+                key = key.expression.unnest()
+        if isinstance(key, exp.Cast):
+            # Only a lossless widening can expose the input equality.
+            column = typed_columns.get(id(key.this.unnest()))
+            if (
+                column
+                and column.is_type(exp.DataType.Type.SMALLINT, exp.DataType.Type.INT)
+                and key.to.is_type(
+                    exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.DOUBLE
+                )
+            ):
+                columns.discard(column)
+        elif isinstance(key, exp.Column):
+            columns.discard(typed_columns.get(id(key), key))
+
+    def required(test: exp.Expr, negated: bool = False) -> None:
+        test = test.unnest()
+        if isinstance(test, exp.Not):
+            required(test.this, not negated)
+        elif isinstance(test, exp.Or if negated else exp.And):
+            required(test.this, negated)
+            required(test.expression, negated)
+        elif isinstance(test, (exp.NEQ, exp.NullSafeNEQ) if negated else (exp.EQ, exp.NullSafeEQ)):
+            bind(test.this, test.expression)
+            bind(test.expression, test.this)
+        elif not negated and isinstance(test, exp.In) and len(set(test.expressions)) == 1:
+            bind(test.this, test.expressions[0])
+
+    required(condition)
+    return not columns
+
+
+def _constant_branch(
+    node: exp.Expr, parent: exp.Expr, typed_columns: t.Dict[int, exp.Column]
+) -> bool:
+    """A chosen result arm inherits NOT if every test up to it is constant."""
+    if isinstance(parent, exp.If):
+        return node is not parent.this and _constant_operand(parent.this, typed_columns)
+    if not isinstance(parent, exp.Case) or (
+        parent.this is not None and not _constant_operand(parent.this, typed_columns)
+    ):
+        return False
+    for branch in parent.args["ifs"]:
+        if not _constant_operand(branch.this, typed_columns):
+            return False
+        if node is branch.args["true"]:
+            return True
+    return node is parent.args.get("default")
+
+
+def _membership_fallback(node: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> exp.Expr:
+    """Preserve Spark's polarity for an IN subquery with a NULL match.
+
+    Neither IN nor NOT IN succeeds for that match. Spark folds constant
+    branches and comparisons before pushing NOT through AND and OR. A
+    comparison with a row value, by contrast, observes the result of IN.
     """
     membership = node
     negated = False
+    comparisons: t.List[exp.Expr] = []
     while (parent := node.parent) is not None:
         if isinstance(parent, exp.If) and isinstance(parent.parent, exp.Case):
             parent = parent.parent
         if isinstance(parent, (exp.And, exp.Or)):
             if _complements(parent, membership):
-                return False
-        else:
+                return exp.false()
+        elif isinstance(parent, (exp.EQ, exp.NEQ)) and not isinstance(parent.parent, exp.Update):
+            other = parent.expression if node is parent.this else parent.this
+            if not _constant_operand(other, typed_columns):
+                break
+            # For p = TRUE use p, for p = FALSE use NOT p. Let PostgreSQL
+            # evaluate the verified operand instead of emulating arithmetic,
+            # casts and SQL null propagation here.
+            comparisons.append(other)
+            negated ^= isinstance(parent, exp.EQ)
+        elif not _constant_branch(node, parent, typed_columns):
             part = _predicate_input(parent)
             if not part or part[0] != node:
                 break
             negated ^= part[1]
         node = parent
-    return negated
+
+    fallback: exp.Expr = exp.true() if negated else exp.false()
+    for other in comparisons:
+        if isinstance(fallback, exp.Boolean):
+            fallback = exp.not_(other) if fallback.this else other.copy()
+        else:
+            fallback = exp.NEQ(
+                this=exp.Paren(this=fallback), expression=exp.Paren(this=other.copy())
+            )
+    return fallback
 
 
 def _type_null_projections(
@@ -1089,6 +1231,7 @@ def _protect_postgres_multidimensional(
         t.Tuple[str, t.Any]
     ] = []  # ("json", ...) or ("array", (prepared_chain, typed_chain))
     memberships: t.List[exp.Expr] = []
+    typed_columns: t.Dict[int, exp.Column] = {}
     widen: t.List[exp.Expr] = []
     rebase_exprs: t.List[exp.Expr] = []
     seen_rebase: t.Set[int] = set()
@@ -1281,6 +1424,8 @@ def _protect_postgres_multidimensional(
             if isinstance(node, exp.Count) and isinstance(node.this, exp.Distinct):
                 for op in node.this.expressions:
                     _add_rebase(op)
+            if isinstance(node, exp.Column) and (original := node_map.get(id(node))) is not None:
+                typed_columns[id(original)] = node
             if isinstance(node, exp.In) and node.args.get("query") and node.this.is_type(ARRAY):
                 membership = node_map.get(id(node))
                 if membership is not None:
@@ -1476,9 +1621,10 @@ def _protect_postgres_multidimensional(
             operand.replace(
                 exp.Cast(this=operand.copy(), to=_array_of(exp.DataType.build("double")))
             )
-    predicates = [(predicate, _membership_negated(predicate)) for predicate in memberships]
-    for predicate, negated in reversed(predicates):
-        fallback = exp.true() if negated else exp.false()
+    predicates = [
+        (predicate, _membership_fallback(predicate, typed_columns)) for predicate in memberships
+    ]
+    for predicate, fallback in reversed(predicates):
         predicate.replace(exp.Coalesce(this=predicate.copy(), expressions=[fallback]))
 
 
@@ -2148,10 +2294,19 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
                 and node.find_ancestor(exp.Select)
                 and isinstance(orig := node_map.get(id(node)), exp.Column)
                 and orig.table
-                and orig.find_ancestor(exp.Subquery, exp.Exists)
+                and (
+                    orig.find_ancestor(exp.Subquery, exp.Exists)
+                    or (
+                        isinstance(prepared, exp.Merge)
+                        and condition is not None
+                        and not orig.find_ancestor(exp.Select)
+                        and orig.table
+                        not in (prepared.this.alias_or_name, prepared.args["using"].alias_or_name)
+                    )
+                )
             ):
                 raise _refuse(
-                    f"Cannot verify the binding of `{orig.sql()}` inside the Postgres subquery. "
+                    f"Cannot verify the binding of `{orig.sql()}` in this Postgres statement. "
                     "Qualify it with a visible relation or project it in the MERGE source."
                 )
             if session._is_postgres and isinstance(node, exp.Select):
