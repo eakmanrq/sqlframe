@@ -3008,8 +3008,10 @@ def test_nested_extremum(session, sent, item):
     [
         lambda t, a: F.array_remove(a, 0)[0],
         lambda t, a: F.expr("array_remove(array(floor(v)),0)[0]"),
+        lambda t, a: F.array_compact(a)[0],
+        lambda t, a: F.expr("array_compact(array(floor(v)))[0]"),
     ],
-    ids=["api", "sql"],
+    ids=["remove", "remove_sql", "compact", "compact_sql"],
 )
 def test_removed_array_element(session, sent, item):
     check_rounded_array_consumer(session, sent, F, item)
@@ -3031,3 +3033,36 @@ def test_untranslated_array_union(session, sent):
         ),
         "array_union",
     )
+
+
+def test_array_remove_common_type(session, sent):
+    session._execute("""
+        CREATE TABLE samples(id INT, a INT[], m MAP(INT, INT), v DOUBLE, b BIGINT, n DECIMAL(24,2));
+        INSERT INTO samples VALUES
+            (1,[30],MAP {1:1},9007199254740992,9007199254740993,NULL),
+            (2,[30],MAP {1:1},-9007199254740992,-9007199254740993,NULL),
+            (3,[7],MAP {1:1},1,1,NULL),
+            (4,[30],MAP {1:1},'576460752303423616',0,NULL),
+            (5,[30],MAP {1:1},'-576460752303423616',0,NULL)
+    """)
+    t = session.table("samples")
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    value = F.expr("round(array_remove(array(floor(v)), cast(0 as double))[0] * 1)")
+    if SQLGLOT_VERSION < (30, 34):
+        check_stopped(
+            session, sent, "samples", lambda: t.update({"n": value}, where=gate), "array_remove"
+        )
+        return
+    sent.clear()
+    t.update({"n": value.copy()}, where=gate.copy()).execute()
+    assert stored(session, "samples", "id,n") == [
+        (1, 2**53),
+        (2, -(2**53)),
+        (3, None),
+        (4, 576460752303423620),
+        (5, -576460752303423620),
+    ]
+    # A DOUBLE argument widens the array, so Spark also widens b for equality.
+    t.delete(gate & (value == t.b)).execute()
+    assert stored(session, "samples", "id") == [(3,), (4,), (5,)]
+    assert sum(s.startswith(("DELETE", "UPDATE")) for s in sent) == 2
