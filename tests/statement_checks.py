@@ -804,7 +804,7 @@ def check_rounded_arithmetic(session, sent, F, operation):
         expected = [0, 3074, 999, -(2**63) + 1024, -1025, 0]
         predicate = value < expected[3]
     sent.clear()
-    t.delete(gate.copy() & (predicate | (t.id == 2))).execute()
+    t.delete(gate.copy() & (predicate.copy() | (t.id == 2))).execute()
     assert stored(session, "arith", "id") == [(1,), (3,), (4,), (5,), (6,)]
     session._execute(f"INSERT INTO arith VALUES (2,ARRAY[30],{one},2049.5,0)")
     t.update({"n": value}, where=gate).execute()
