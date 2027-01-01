@@ -2135,7 +2135,12 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     is_new = (
         stores_lambda(statement)
         or rounded_elements
-        or any(BOUND_UPDATE_INPUT in col.meta for col in prepared.find_all(exp.Column))
+        # Binding a local SQL input requires checking that write. It
+        # cannot resolve a different, still unbound column in the UPDATE.
+        or (
+            UNBOUND_UPDATE_COLUMN not in statement.meta
+            and any(BOUND_UPDATE_INPUT in col.meta for col in prepared.find_all(exp.Column))
+        )
         or had_ambiguous_parameter(prepared, session.input_dialect)
         or (prepared != statement and to_sql(prepared) != to_sql(statement))
     )
