@@ -3165,3 +3165,86 @@ def test_newly_bound_sql_does_not_fall_back_to_unknown_lookup(session, sent):
     )
     t.update({"n": F.expr("floor(v)")}, where=(t.a[0] == 30) & (t.m[1] == 1)).execute()
     assert stored(session, "with_inputs", "id,n") == [(1, 9007199254740992), (2, 999)]
+
+
+@pytest.mark.parametrize("parsed", [True, False])
+def test_json_keys_read_first_complete_object(session, sent, parsed):
+    session._execute("""
+        CREATE TABLE docs(id INT, r INT[], k MAP(INT, INT), j VARCHAR);
+        INSERT INTO docs VALUES
+            (1,[1],MAP {1:1},'{"a":1,"b":2,"c":3,}'),
+            (2,[1],MAP {1:1},'{"a":1,"b":2,"c":3}'),
+            (3,[0],MAP {1:1},'{"x":1,"y":2,"z":3}'),
+            (4,[1],MAP {1:1},'{"a":1,"b":2,"c":3}oops'),
+            (5,[1],MAP {1:1},'{"a":1,"b":2,"c":3}{}'),
+            (6,[1],MAP {1:1},'{''a'':1,''b'':2,''c'':3}'),
+            (7,[1],MAP {1:1},'{"a":1,"b":2,"c":NaN}'),
+            (8,[1],MAP {1:1},'{"a":1,"b":2,"c":[0,]}'),
+            (9,[1],MAP {1:1},'{"a":1,"b":2,"c":3'),
+            (10,[1],MAP {1:1},'{"a":1,"b":2,"c": {"nested": [1,2]}}')
+    """)
+    t = session.table("docs")
+    keys = F.expr("json_object_keys(j)") if parsed else F.json_object_keys(t.j)
+    sent.clear()
+    t.delete((t.r[0] > 0) & (t.k[1] > 0) & ~(F.size(keys) != 3)).execute()
+    assert stored(session, "docs", "id") == [(1,), (3,), (7,), (8,), (9,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
+
+
+def test_first_json_keys_read_in_transaction(session, sent):
+    session._execute("""
+        CREATE TABLE documents(id INT, a INT[], m MAP(INT, INT), doc VARCHAR);
+        INSERT INTO documents VALUES
+            (1, [30], MAP {1:1}, '{"a":1,"b":2,"c":3,}'),
+            (2, [30], MAP {1:1}, '{"a":1,"b":2,"c":3}extra'),
+            (3, [7], MAP {1:1}, '{"a":1,"b":2,"c":3}')
+    """)
+    t = session.table("documents")
+
+    def delete():
+        gate = (t.a[0] == 30) & (t.m[1] == 1)
+        t.delete(gate & ~(F.size(F.json_object_keys(t.doc)) != 3)).execute()
+
+    session._execute("BEGIN")
+    try:
+        session._execute("INSERT INTO documents VALUES (4, [7], MAP {1:1}, NULL)")
+        sent.clear()
+        delete()
+        assert stored(session, "documents", "id") == [(1,), (3,), (4,)]
+    finally:
+        session._execute("ROLLBACK")
+    assert stored(session, "documents", "id") == [(1,), (2,), (3,)]
+    delete()
+    assert stored(session, "documents", "id") == [(1,), (3,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 2
+
+
+def test_no_json_parser_stops_write(session, sent, monkeypatch):
+    session._execute("""
+        CREATE TABLE documents(id INT, a INT[], m MAP(INT, INT), doc VARCHAR);
+        INSERT INTO documents VALUES (1, [30], MAP {1:1}, '{"a":1,"b":2,"c":3}')
+    """)
+    t = session.table("documents")
+    monkeypatch.setattr(session, "_json_keys_function", None, raising=False)
+    check_stopped(
+        session,
+        sent,
+        "documents",
+        lambda: t.delete((t.a[0] == 30) & (t.m[1] == 1) & (F.size(F.json_object_keys(t.doc)) == 3)),
+        "json_object_keys",
+    )
+
+
+def test_unverified_json_argument(session, sent):
+    session._execute("""
+        CREATE TABLE documents(id INT, a INT[], m MAP(INT, INT));
+        INSERT INTO documents VALUES (1, [30], MAP {1:1})
+    """)
+    t = session.table("documents")
+    check_stopped(
+        session,
+        sent,
+        "documents",
+        lambda: t.delete((t.a[0] == 30) & (t.m[1] == 1) & (F.size(F.json_object_keys(t.id)) == 3)),
+        "json_object_keys",
+    )
