@@ -3693,13 +3693,13 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
             if any(c.kind == "null" for c in consts):
                 selected = exp.or_(selected, key_col.is_(exp.null()))
 
-            # MIN and MAX preserve their argument type. Bind these
-            # sibling expressions against the input to guard SUM before
-            # accumulation, without nesting one aggregate in another.
+            # Infer a type-preserving sibling from its input, even under
+            # FILTER. Checking the output after SUM is too late to avoid
+            # overflow when Spark only evaluates the selected keys.
             def witness(node: exp.Expr) -> exp.Expr:
                 if isinstance(node, exp.Filter):
                     node = node.this
-                if isinstance(node, (exp.Min, exp.Max)):
+                if isinstance(node, (exp.Min, exp.Max, exp.First, exp.Last)):
                     return node.this.copy()
                 return node
 
