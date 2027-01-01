@@ -2355,10 +2355,12 @@ def test_parsed_array_union_in_statement(session):
 def test_remove_numeric_coercion(session, removed):
     if not isinstance(session, (DuckDBSession, PostgresSession)):
         pytest.skip("DuckDB and Postgres write checks")
-    for array in ("array(cast(b as bigint))", "cast(ba as array<bigint>)"):
-        expression = sqlglot.parse_one(
-            f"round(array_remove({array}, cast(0 as {removed}))[0] * 1)", dialect="spark"
-        )
+    for sql in (
+        f"array_remove(array(cast(b as bigint)), cast(0 as {removed}))[0]",
+        f"array_remove(cast(ba as array<bigint>), cast(0 as {removed}))[0]",
+        f"transform(cast(ba as array<bigint>), x -> array_remove(array(x), cast(0 as {removed}))[0])[0]",
+    ):
+        expression = sqlglot.parse_one(f"round({sql} * 1)", dialect="spark")
         ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
         assert _is_double(expression.this) is (removed != "bigint"), expression
 
