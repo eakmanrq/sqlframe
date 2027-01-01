@@ -2783,6 +2783,7 @@ def test_projected_pivot_sum_types(session, mode, projection, expected, schema):
     "projection, sibling, second, expected, dtype",
     [
         ("a_s", "CAST(MAX(x) AS INT)", -1, 2**63 - 1, "BIGINT"),
+        ("a_s", "TRY_CAST(MAX(x) AS BIGINT)", -1, 2**63 - 1, "BIGINT"),
         ("a_m", "TRY_CAST(MAX(x) AS INT)", 1, None, "INTEGER"),
         ("a_m", "COUNT(*)", 1, 3, "BIGINT"),
     ],
