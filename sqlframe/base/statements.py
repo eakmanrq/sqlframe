@@ -29,6 +29,7 @@ from sqlglot.schema import MappingSchema
 
 from sqlframe.base.differences import (
     CASE_INSENSITIVE,
+    CHOOSES,
     DIFFERENCE,
     IS_RIGHT,
     LONG_HEX,
@@ -46,6 +47,7 @@ from sqlframe.base.differences import (
     _is_integer_result,
     _is_rounded_float,
     _is_whole,
+    _result_inputs,
     _rounding_input,
     get_difference,
     get_unverified_function_difference,
@@ -619,18 +621,23 @@ _LONG_ARITHMETIC = (exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)
 
 
 def _uses_rounded_long(node: exp.Expr) -> bool:
-    """Follow Spark LONG results through casts that preserve the signed value."""
-    for operand in _get_operands(node):
-        if isinstance(operand, (exp.Floor, exp.Ceil)):
-            return True
-        if (
-            isinstance(operand, exp.Cast)
-            and operand.to.is_type(exp.DataType.Type.BIGINT)
-            and _is_integer_result(operand.this)
-            and _uses_rounded_long(operand.this)
-        ):
-            return True
-    return False
+    """Trace rounded values independently of the enclosing operation's result type."""
+    node = node.unnest()
+    if isinstance(node, (exp.Floor, exp.Ceil)):
+        return _is_integer_result(node)
+    if isinstance(node, exp.Round):
+        return _uses_rounded_long(_rounding_input(node))
+    if isinstance(node, exp.Nullif):
+        return _uses_rounded_long(node.this)
+    if isinstance(node, exp.Cast):
+        # A DECIMAL can carry the rounded value back to BIGINT. Only
+        # integer arithmetic wraps, never arithmetic on that DECIMAL.
+        return node.to.is_type(
+            exp.DataType.Type.BIGINT, exp.DataType.Type.DECIMAL
+        ) and _uses_rounded_long(node.this)
+    if isinstance(node, (*CHOOSES, *_LONG_ARITHMETIC)):
+        return any(_uses_rounded_long(item) for item in _result_inputs(node))
+    return any(_uses_rounded_long(item) for item in _indexed_values(node, include_coercions=True))
 
 
 def _wrap_long(node: exp.Expr) -> exp.Expr:
