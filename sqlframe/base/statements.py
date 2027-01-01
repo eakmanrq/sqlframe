@@ -36,6 +36,7 @@ from sqlframe.base.differences import (
     PATTERN_PART,
     SQLGLOT_VERSION,
     _array_comparison,
+    _array_inputs,
     _array_leaves,
     _get_cast_values,
     _get_duckdb_version,
@@ -994,6 +995,27 @@ def _type_null_projections(
                         _type_null_projections(inner, dtype, node_map)
 
 
+def _mixed_rounded_arrays(comparison: exp.Expr) -> bool:
+    """A DOUBLE result arm widens the whole array comparison in Spark."""
+    if not comparison.find(exp.Floor, exp.Ceil):
+        return False
+    groups = [_array_inputs(op) for op in _array_comparison(comparison)]
+    if len(groups) < 2 or not all(groups):
+        return False
+    integer = floating = False
+    for group in groups:
+        for item in group:
+            if isinstance(item, exp.Null):
+                continue
+            if _is_integer_result(item):
+                integer = True
+            elif item.is_type(exp.DataType.Type.DOUBLE):
+                floating = True
+            else:
+                return False
+    return integer and floating
+
+
 def _protect_postgres_multidimensional(
     checks: t.List[t.Tuple[exp.Expr, t.Optional[exp.Expr]]],
     json_chains: t.Dict[
@@ -1020,6 +1042,7 @@ def _protect_postgres_multidimensional(
         t.Tuple[str, t.Any]
     ] = []  # ("json", ...) or ("array", (prepared_chain, typed_chain))
     memberships: t.List[exp.Expr] = []
+    widen: t.List[exp.Expr] = []
     rebase_exprs: t.List[exp.Expr] = []
     seen_rebase: t.Set[int] = set()
     rebase_projs: t.List[exp.Expr] = []
@@ -1220,6 +1243,8 @@ def _protect_postgres_multidimensional(
 
             # Collect Postgres array operands needing `(arr)[:]` rebasing for non-1 lower bounds.
             if isinstance(node, _ARRAY_CMP_OPS) and not isinstance(node.parent, exp.Update):
+                if _mixed_rounded_arrays(node) and (comparison := node_map.get(id(node))):
+                    widen.append(comparison)
                 if isinstance(node, exp.Between):
                     for op in (node.this, node.args.get("low"), node.args.get("high")):
                         _add_rebase(op)
@@ -1399,6 +1424,11 @@ def _protect_postgres_multidimensional(
         _rebase_select_projection(prep_proj)
     for prep_expr in reversed(rebase_exprs):
         prep_expr.replace(_rebase_pg_array(prep_expr))
+    for comparison in reversed(widen):
+        for operand in _array_comparison(comparison):
+            operand.replace(
+                exp.Cast(this=operand.copy(), to=_array_of(exp.DataType.build("double")))
+            )
     predicates = [(predicate, _membership_negated(predicate)) for predicate in memberships]
     for predicate, negated in reversed(predicates):
         fallback = exp.true() if negated else exp.false()

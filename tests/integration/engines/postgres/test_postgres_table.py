@@ -3434,5 +3434,25 @@ def test_complementary_membership(session, sent):
     assert stored(session, "selected_keys", "k AS id,x") == expected
 
 
+def test_mixed_array_branches(session, sent):
+    session._execute("""
+        CREATE TABLE mixed_readings(id INT, a INT[], j JSONB, v DOUBLE PRECISION, ba BIGINT[],
+            va DOUBLE PRECISION[], x BOOLEAN);
+        INSERT INTO mixed_readings VALUES
+            (1,ARRAY[30],'[1]',9007199254740992,'[0:0]={9007199254740993}', ARRAY[2.5], NULL),
+            (2,ARRAY[30],'[1]',2.5,ARRAY[3],ARRAY[2.5],NULL),
+            (3,ARRAY[7],'[1]',1,ARRAY[1],ARRAY[1.0],NULL)
+    """)
+    t = session.table("mixed_readings")
+    array = F.when(t.id == 1, F.array(F.ceil(t.v))).otherwise(t.va)
+    sent.clear()
+    # With a DOUBLE array in a result arm, Spark widens both operands.
+    t.update({"x": array.copy() == t.ba}, where=_array_json_condition(t)).execute()
+    assert stored(session, "mixed_readings") == [(1, True), (2, False), (3, None)]
+    t.delete(_array_json_condition(t) & (t.ba == array)).execute()
+    assert stored(session, "mixed_readings", "id") == [(2,), (3,)]
+    assert sum(s.startswith("DELETE") for s in sent) == 1
+
+
 def test_repeated_assignment(session, sent):
     check_repeated_assignment(session, sent, F)

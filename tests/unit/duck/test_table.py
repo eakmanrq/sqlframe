@@ -979,6 +979,10 @@ def test_exists_in_sql(session, sent):
     if SQLGLOT_VERSION >= (30, 32):  # Older versions leave the condition of exists() out.
         check(session, "nulls", in_sql("NOT coalesce(exists(a, x -> x = 10), false)"), [1])
         check(session, "nulls", in_sql("exists(a, x -> x = 10)"), [2])
+    else:
+        check_refused(
+            session, sent, "nulls", in_sql("exists(a, x -> x = 10)"), "lambda of `exists`"
+        )
 
 
 def test_slice_in_sql(session, sent):
