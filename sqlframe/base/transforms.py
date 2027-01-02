@@ -2829,8 +2829,7 @@ def _pivot_group_predicate(
     owner: exp.Select,
     excluded: t.Set[str],
     relation: str,
-    strict: t.Set[str],
-    bounds: t.Tuple[int, int],
+    strict: t.Dict[str, t.Tuple[int, int]],
     input_types: t.Dict[str, exp.DataType.Type],
     restricted_input: bool,
     empty_range: bool,
@@ -2960,14 +2959,16 @@ def _pivot_group_predicate(
         reverse = other.find(exp.Column) is not None
         if reverse:
             col, other = other, col
-        promoted = None
-        if isinstance(col, exp.Cast) and _pivot_widens_integer(col.to, bounds):
-            promoted = col.to.this
+        promotion = col.to if isinstance(col, exp.Cast) else None
+        if promotion is not None:
             col = col.this.unnest()
         if isinstance(col, exp.If) and col.meta.get("spark_barrier_reference"):
             col = col.args["false"]
-        if not isinstance(col, exp.Column) or resolve(col) not in strict:
+        if not isinstance(col, exp.Column) or (bounds := strict.get(resolve(col))) is None:
             return False
+        if promotion is not None and not _pivot_widens_integer(promotion, bounds):
+            return False
+        promoted = promotion.this if promotion is not None else None
         if not isinstance(other, (exp.Literal, exp.Neg, exp.Cast)):
             return False
         if (
@@ -3040,12 +3041,15 @@ def _pivot_group_predicate(
         if literal.find(exp.Column):
             value, literal = literal, value
             op = {exp.GT: exp.LT, exp.GTE: exp.LTE, exp.LT: exp.GT, exp.LTE: exp.GTE}.get(op, op)
-        widened = None
-        if isinstance(value, exp.Cast) and _pivot_widens_integer(value.to, bounds):
-            widened = value.to.this
+        promotion = value.to if isinstance(value, exp.Cast) else None
+        if promotion is not None:
             value = value.this.unnest()
         if not isinstance(value, exp.Column) or (key := resolve(value)) not in strict:
             return None
+        bounds = strict[key]
+        if promotion is not None and not _pivot_widens_integer(promotion, bounds):
+            return None
+        widened = promotion.this if promotion is not None else None
         if isinstance(literal, exp.Null):
             return key, op, negated, None
         if not isinstance(literal, (exp.Literal, exp.Neg, exp.Cast, exp.Boolean)):
@@ -3682,6 +3686,99 @@ def _checked_pivot_sums(
     return operand.transform(check)
 
 
+def _pivot_used_outputs(
+    query: exp.Select, names: t.Set[str], *, keys: t.Optional[t.Set[str]], all_keys: bool = True
+) -> t.Set[str]:
+    """Follow only plain projections with one reader, including column aliases."""
+    if query.args.get("joins"):
+        return names
+    projections = query.expressions
+    aliases = {item.alias_or_name.lower(): item for item in projections}
+    star = (
+        projections[0].find(exp.Star) if len(projections) == 1 and projections[0].is_star else None
+    )
+    plain_star = star is not None and not any(star.args.values())
+    order = query.args.get("order")
+    # A global pivot has at most one row. In a grouped pivot, DISTINCT
+    # on the complete row still preserves every implicit grouping key.
+    # Dropping keys can make DISTINCT compare otherwise unused buckets.
+    if keys == set():
+        order = None
+    elif order and any(item.this.is_int for item in order.expressions):
+        return names
+    if not plain_star:
+        remap = {item.unalias().name.lower(): alias for alias, item in aliases.items()}
+        all_keys = all_keys and keys is not None and keys <= remap.keys()
+        keys = {remap[k] for k in keys} if all_keys and keys is not None else None
+    used: t.Set[str] = set()
+    if (
+        len(aliases) == len(projections)
+        and not any(query.args.get(k) for k in ("group", "having", "qualify", "windows"))
+        and (not query.args.get("distinct") or all_keys)
+        and (
+            plain_star
+            or all(
+                isinstance(item.unalias(), exp.Column) and not item.is_star for item in projections
+            )
+        )
+        and (reader := _single_pivot_consumer(query)) is not None
+    ):
+        wanted = _pivot_used_outputs(
+            reader[0],
+            names if plain_star else set(aliases),
+            keys=keys,
+            all_keys=all_keys,
+        )
+        if plain_star:
+            used.update(wanted)
+            projections = []
+        else:
+            projections = [item for key, item in aliases.items() if key in wanted]
+
+    # Filters and real ordering constraints remain consumers even when
+    # their inputs are absent from the final projection.
+    for root in [
+        *projections,
+        order,
+        *(query.args.get(k) for k in ("where", "having", "group", "qualify")),
+    ]:
+        if root is None:
+            continue
+        for node in root.walk():
+            if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
+                return names
+            if isinstance(node, exp.Column):
+                name = node.name.lower()
+                used.add(name)
+                if root is order and name in aliases:
+                    used.add(aliases[name].unalias().name.lower())
+    return used & names
+
+
+def _pivot_aggregate_cast(body: exp.Expr, checked_sum: bool) -> t.Optional[exp.Cast]:
+    """Plan a conversion of an entire aggregate operand, never an input cast."""
+    cast = body.find(exp.Cast)
+    if not isinstance(cast, exp.Cast) or not cast.this.find(exp.AggFunc):
+        return None
+    aggregates = _top_level_aggregates(body)
+    if (
+        (checked_sum or not _is_safe_try_cast(cast) or len(aggregates) > 1)
+        and (
+            cast.to.this in _PIVOT_SIGNED_INT_ORDER
+            or (checked_sum and cast.to.is_type(exp.DataType.Type.DECIMAL))
+        )
+        and isinstance(body, (exp.Cast, exp.Add, exp.Sub, exp.Mul, exp.Coalesce, exp.Paren))
+        and (checked_sum or cast.this.find(exp.Max, exp.Min, exp.Sum, exp.Avg))
+        and len(_top_level_aggregates(cast.this)) == len(aggregates)
+        and all(
+            isinstance(agg, (exp.Max, exp.Min, exp.Sum, exp.Avg, exp.Count)) for agg in aggregates
+        )
+        and not body.find(exp.Query, exp.Window)
+    ):
+        return cast
+    return None
+
+
 def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     """Evaluate a strict integer aggregate on the original groups before bucketing.
 
@@ -3701,22 +3798,28 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     if not isinstance(key, exp.Column):
         return
 
-    # Resolve demand per aggregate. COUNT and other siblings must not
-    # disable the checked accumulator or change SUM's public result type.
+    # Plan SUM independently of every sibling's target or cast shape.
+    # A CAST(COUNT(...)) or multiple conversions cannot turn off checked
+    # accumulation, nor should a SUM require a synthetic BIGINT cast.
     expressions = pivot.expressions
-    sums = [item for item in expressions if _pivot_sum_domain(item.unalias(), pivot) is not False]
-    # An input cast under MAX or SUM is not a cast of the aggregate.
-    values = [
-        item
-        for item in expressions
-        if any(c.this.find(exp.AggFunc) for c in item.find_all(exp.Cast))
-    ]
-    if len(values) > 1 or not (values or sums):
+    sums = {
+        i
+        for i, item in enumerate(expressions)
+        if any(
+            _pivot_sum_domain(agg, pivot) is not False
+            for agg in _top_level_aggregates(item.unalias())
+        )
+    }
+    casts = {
+        i: cast
+        for i, item in enumerate(expressions)
+        if (cast := _pivot_aggregate_cast(item.unalias(), bool(sums))) is not None
+    }
+    if not (casts or sums):
         return
-    value = (values or sums)[0]
     unresolved = []
     for i, item in enumerate(expressions):
-        if item is value:
+        if i in casts:
             continue
         sibling = item.unalias().unnest()
         if isinstance(sibling, exp.Filter):
@@ -3725,48 +3828,18 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
             continue
         if not sibling.find(exp.AggFunc) or sibling.find(exp.Query, exp.Window):
             return
-        # A proven non-PivotFirst result keeps conditional aggregation.
-        # Otherwise let DuckDB bind the complete expression, including
-        # any COALESCE, arithmetic and casts around or below aggregates.
+        # A text result needs only selected keys. Preserve this check
+        # even when a sibling SUM needs exact arithmetic.
         arg = sibling.this.unnest() if isinstance(sibling, (exp.Min, exp.Max)) else sibling
         kind = None
         if isinstance(arg, exp.Cast):
             kind = arg.to.this
         elif isinstance(arg, exp.Column):
             kind = pivot.meta.get("spark_group_types", {}).get(arg.name.lower())
-        if kind is None or kind == exp.DataType.Type.UNKNOWN:
+        if kind not in _SPARK_PIVOT_FIRST_TYPES:
+            if not sums and kind is not None and kind != exp.DataType.Type.UNKNOWN:
+                return
             unresolved.append(i)
-        elif kind not in _SPARK_PIVOT_FIRST_TYPES:
-            return
-    body = value.unalias()
-    if not values:
-        # Use a temporary target for planning only. The checked aggregates
-        # already return their own bound types, including late decimals.
-        body = exp.cast(body.copy(), "BIGINT")
-    cast = body.find(exp.Cast)
-    aggregates = _top_level_aggregates(body)
-    # Compute the whole operand, not just an individual aggregate per
-    # selected bucket. Otherwise lifting the cast past the pivot silently
-    # discards failures on unselected keys. A composite TRY_CAST also
-    # needs one aggregate per DuckDB pivot slot, but stays nullable.
-    if not (
-        isinstance(cast, exp.Cast)
-        and (
-            not _is_safe_try_cast(cast)
-            or len(aggregates) > 1
-            or any(_pivot_sum_domain(agg, pivot) is not False for agg in aggregates)
-            or sums
-        )
-        and cast.to.this in _PIVOT_SIGNED_INT_ORDER
-        and isinstance(body, (exp.Cast, exp.Add, exp.Sub, exp.Mul, exp.Coalesce, exp.Paren))
-        and cast.this.find(exp.Max, exp.Min, exp.Sum, exp.Avg)
-        and len(_top_level_aggregates(cast.this)) == len(aggregates)
-        and all(
-            isinstance(agg, (exp.Max, exp.Min, exp.Sum, exp.Avg, exp.Count)) for agg in aggregates
-        )
-        and not body.find(exp.Query, exp.Window)
-    ):
-        return
     inputs = _pivot_excluded_columns(pivot, parent)
     columns = [col for col in inputs if col.name.lower() != key.name.lower()]
     if columns:
@@ -3785,33 +3858,18 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     entries = _pivot_value_entries_with_consts(pivot)
     if entries is None:
         return
-    outputs = {
-        item: {_pivot_public_name(pivot, item, label).lower() for _, label, _ in entries[1]}
+    outputs = [
+        {_pivot_public_name(pivot, item, label).lower() for _, label, _ in entries[1]}
         for item in expressions
-    }
-    names = set().union(*outputs.values())
-    used = names
-    if owner is not None and not owner.args.get("joins"):
-        roots = [
-            *owner.expressions,
-            *(owner.args.get(k) for k in ("where", "having", "group", "order", "qualify")),
-        ]
-        columns_read = set()
-        for root in roots:
-            if root is None:
-                continue
-            for node in root.walk():
-                if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
-                    columns_read.update(names)
-                elif isinstance(node, exp.Column):
-                    columns_read.add(node.name.lower())
-        used = columns_read & names
-        if not any(outputs[item] & used for item in (*values, *sums)):
-            return
+    ]
+    names = set().union(*outputs)
+    known = pivot.meta.get("spark_group_types")
+    keys = set(known) - {c.name.lower() for c in inputs} if known else None
+    used = _pivot_used_outputs(owner, names, keys=keys) if owner is not None else names
+    checked = {i for i in sums.union(casts) if outputs[i] & used}
+    if not checked:
+        return
 
-    # A cast and a separate SUM can both require checks, but only the
-    # cast's own outputs have its target type and narrowing bounds.
-    requested = outputs[value]
     source = parent.copy()
     source.set("pivots", None)
     group_alias = exp.TableAlias(this=exp.to_identifier(parent.alias_or_name or "_pivot_grouped"))
@@ -3875,15 +3933,16 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
                 required = exp.or_(numeric, exp.First(this=selected))
     # Packing the results in one struct would otherwise evaluate even
     # unreferenced siblings. Keep their slots without reading their values.
-    grouped = [
-        _checked_pivot_sums(cast.this if item is value else item.unalias(), pivot, input_guard)
-        if outputs[item] & used
-        else exp.null()
-        for item in expressions
-    ]
-    if required is not None:
-        index = expressions.index(value)
-        grouped[index] = exp.If(this=required, true=grouped[index])
+    grouped = []
+    for i, item in enumerate(expressions):
+        if not outputs[i] & used:
+            grouped.append(exp.null())
+            continue
+        operand = casts[i].this if i in casts else item.unalias()
+        value = _checked_pivot_sums(operand, pivot, input_guard)
+        if required is not None and i in checked:
+            value = exp.If(this=required.copy(), true=value)
+        grouped.append(value)
     aggregated = exp.select(
         exp.Star(except_=[c.copy() for c in columns] or None),
         exp.alias_(pack(grouped), column.name, quoted=True),
@@ -3891,22 +3950,29 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     aggregated.set("group", exp.Group(all=True))
 
     excluded = names | {c.name.lower() for c in inputs}
-    demand = _pivot_cast_demand(owner, excluded, requested, cast.to) if owner is not None else None
+    bounds = {}
     projected = []
     for index, item in enumerate(list(pivot.expressions)):
         result = field(index)
-        # Keep the NULL placeholder for a pruned cast. Rebuilding its
-        # conversion can fail in DuckDB even when nothing reads that field.
-        if item is value and values and requested & used:
+        # Keep NULL placeholders unconverted. Rebuilding a pruned cast
+        # can fail even if nobody ever reads that output.
+        if index in casts and index in checked:
+            cast = casts[index]
+            body = item.unalias()
+            signed = cast.to.this in _PIVOT_SIGNED_INT_ORDER
+            if signed and body is cast:
+                bounds.update(dict.fromkeys(outputs[index], _PIVOT_INT_BOUNDS[cast.to.this]))
             strict = (
                 _pivot_integer_result(cast, result)
-                if pivot.meta.get("spark_inline_integer_casts")
+                if signed and pivot.meta.get("spark_inline_integer_casts")
                 else (exp.TryCast if _is_safe_try_cast(cast) else exp.Cast)(
                     this=result, to=cast.to.copy()
                 )
             )
-            if demand is not None:
-                strict = exp.If(this=demand, true=strict, false=exp.null())
+            if signed and owner is not None:
+                demand = _pivot_cast_demand(owner, excluded, outputs[index], cast.to)
+                if demand is not None:
+                    strict = exp.If(this=demand, true=strict, false=exp.null())
             result = _replace_aggregate_in_body(body, cast, strict)
         projected.append(result)
         replacement = exp.Max(this=field(index))
@@ -3921,8 +3987,7 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
             owner,
             excluded,
             pivot.alias or parent.alias_or_name,
-            requested if body is cast else set(),
-            _PIVOT_INT_BOUNDS[cast.to.this],
+            bounds,
             pivot.meta.get("spark_group_types", {}),
             bool(pivot.meta.get("spark_restricted_input")),
             bool(pivot.meta.get("spark_empty_range")),
