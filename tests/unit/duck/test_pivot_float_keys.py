@@ -2890,6 +2890,157 @@ def test_checked_pivot_unused_sum(session, mode, inner, outer, name):
 
 
 @pytest.mark.parametrize(
+    "outer,count,last",
+    [
+        ("WITH w(i,i) AS ({}) SELECT * FROM w", "CAST(COUNT(*) AS BIGINT)", "i"),
+        ("WITH w(i,I) AS ({}) SELECT w.* FROM w", "COUNT(*)", "I"),
+    ],
+)
+@pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
+@pytest.mark.parametrize("tail", ["overflow", "cancel_late", "cancel_first", "small"])
+def test_checked_pivot_duplicate_star(session, outer, count, last, edge, step, tail):
+    values = {
+        "overflow": [edge, step],
+        "cancel_late": [edge, step, -step],
+        "cancel_first": [edge, -step, step],
+        "small": [4, 1],
+    }[tail]
+    rows = ", ".join(f"(CAST('{x}' AS BIGINT), CAST(1 AS DOUBLE))" for x in values)
+    _check_pivot_aggregate(
+        session,
+        "registered",
+        rows,
+        f"SUM(x) AS s, {count} AS n",
+        (sum(values), len(values)),
+        [("i", "BIGINT"), (last, "BIGINT")],
+        overflow="Overflow in HUGEINT addition" if tail in ("overflow", "cancel_late") else None,
+        outer=outer,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("value,expected", [(5, 1), (-5, -1)])
+def test_checked_pivot_duplicate_star_div(session, mode, value, expected):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        f"(CAST({value} AS BIGINT), CAST(1 AS DOUBLE))",
+        "SUM(x DIV CAST(3 AS DECIMAL(2,0))) AS s, COUNT(*) AS n",
+        (expected, 1),
+        [("i", "BIGINT"), ("i", "BIGINT")],
+        outer="WITH w(i,i) AS ({}) SELECT * FROM w",
+    )
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("cancel_first", [False, True])
+@pytest.mark.parametrize("operand", ["x DIV 1", "CAST(x AS DECIMAL(38,1))"])
+def test_checked_pivot_duplicate_star_try_cast(session, sign, cancel_first, operand):
+    if operand == "x DIV 1":
+        edge = 2**63 - 1 if sign > 0 else -(2**63)
+        step = -sign if cancel_first else sign
+        values = [edge, step, -step]
+        dtype, answer, error = "BIGINT", None, "Overflow in HUGEINT addition"
+    else:
+        amount = decimal.Decimal(f"{6 * 10**36}.1")
+        opposite = amount.copy_negate()
+        a, b = (amount, opposite) if sign > 0 else (opposite, amount)
+        values = [a, b, a, b] if cancel_first else [a, a, b, b]
+        dtype, answer, error = "DECIMAL(38,1)", 0, "Overflow in addition"
+    rows = ", ".join(f"(CAST('{x}' AS {dtype}), CAST(1 AS DOUBLE))" for x in values)
+    _check_pivot_aggregate(
+        session,
+        "registered",
+        rows,
+        f"TRY_CAST(SUM({operand}) AS INT) AS s, COUNT(*) AS n",
+        (answer, len(values)),
+        [("i", "INTEGER"), ("i", "BIGINT")],
+        overflow=None if cancel_first else error,
+        outer="WITH w(i,i) AS ({}) SELECT * FROM w",
+    )
+
+
+@pytest.mark.parametrize(
+    "outer",
+    [
+        "WITH w(i,I) AS ({}) SELECT i FROM w",
+        "SELECT i FROM ({}) w(i,I)",
+        "WITH w AS ({}) SELECT i FROM w AS p(i,I)",
+    ],
+)
+def test_checked_pivot_duplicate_star_ambiguous_name(session, outer):
+    session._conn.execute("CREATE TABLE t AS SELECT 5::BIGINT AS x, 1::DOUBLE AS y")
+    session.catalog.add_table("t", session.catalog.get_columns("t"))
+    df = session.sql(
+        outer.format("SELECT * FROM t PIVOT(SUM(x) AS s, COUNT(*) AS n FOR y IN (1.0 AS a))"),
+        dialect="spark",
+        qualify=False,
+    )
+    with pytest.raises(duckdb.BinderException, match="(?i)ambiguous_reference"):
+        df.collect()
+    with pytest.raises(duckdb.BinderException, match="(?i)ambiguous_reference"):
+        session._conn.execute(df.sql(optimize=False))
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "outer",
+    [
+        "SELECT w.* FROM ({}) w(i,I)",
+        "WITH w AS ({}) SELECT p.* FROM w AS p(i,I)",
+    ],
+)
+def test_checked_pivot_duplicate_star_reader(session, mode, outer):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST(5 AS BIGINT), CAST(1 AS DOUBLE)), (1,1)",
+        "SUM(x) AS s, COUNT(*) AS n",
+        (6, 2),
+        [("i", "BIGINT"), ("I", "BIGINT")],
+        outer=outer,
+    )
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "data",
+    [
+        "SELECT 5::BIGINT AS x, 1::DOUBLE AS y, 7 AS g",
+        "SELECT 5::BIGINT AS x, 1::DOUBLE AS y, 7 AS g WHERE FALSE",
+        "SELECT * FROM (VALUES (9223372036854775807::BIGINT,1::DOUBLE,7),(1,1,7),(-1,1,7)) v(x,y,g)",
+    ],
+)
+@pytest.mark.parametrize(
+    "outer",
+    [
+        "WITH w(i,j) AS ({}) SELECT j FROM w",
+        "SELECT j FROM ({}) w(i,j)",
+        "WITH w AS ({}) SELECT i FROM w p(i,j)",
+        "WITH w(i,j,k,l) AS ({}) SELECT j FROM w",
+        "WITH w AS ({}), u(i,j) AS (SELECT * FROM w) SELECT i FROM u",
+    ],
+)
+def test_checked_pivot_known_arity(session, qualify, data, outer):
+    c = session._conn
+    c.execute("CREATE TABLE t AS " + data)
+    session.catalog.add_table("t", session.catalog.get_columns("t"))
+    df = session.sql(
+        outer.format(
+            "SELECT * FROM t PIVOT(SUM(x) AS s, CAST(COUNT(*) AS BIGINT) AS n FOR y IN (1.0 AS a))"
+        ),
+        dialect="spark",
+        qualify=qualify,
+    )
+    # A mismatched list fails at binding even when no rows would reach SUM.
+    with pytest.raises(duckdb.BinderException, match="(?i)assignment_arity_mismatch"):
+        df.collect()
+    for query in [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]:
+        with pytest.raises(duckdb.BinderException, match="(?i)assignment_arity_mismatch"):
+            c.execute("DESCRIBE " + query)
+
+
+@pytest.mark.parametrize(
     "outer", ["WITH w(i,j) AS ({}) SELECT j FROM w", "SELECT j FROM ({}) w(i,j)"]
 )
 @pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
