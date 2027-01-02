@@ -6322,11 +6322,18 @@ def test_pivot_nested_strict_cast_vs_inner_try_cast_underscores(
 
 def _cte_pair(value, independent, aliases, select, nested):
     body = f"SELECT {value} AS x"
-    if nested:
-        body = f"SELECT x FROM ({body}) z"
-    definitions = f"a AS ({body})"
+
+    def definition(name):
+        if isinstance(nested, str):
+            local = "aa" if name == "a" else nested
+            return f"{name} AS (WITH {local} AS ({body}) SELECT x FROM {local})"
+        if nested:
+            return f"{name} AS (SELECT x FROM ({body}) z)"
+        return f"{name} AS ({body})"
+
+    definitions = definition("a")
     if independent:
-        definitions += f", b AS ({body})"
+        definitions += ", " + definition("b")
     right = "b" if independent else "a"
     # Two references to a single definition need distinct qualifiers.
     if aliases or not independent:
@@ -6341,7 +6348,7 @@ def _cte_pair(value, independent, aliases, select, nested):
 @pytest.mark.parametrize("qualify", [False, True])
 @pytest.mark.parametrize("independent, aliases", [(True, False), (True, True), (False, True)])
 @pytest.mark.parametrize("value", ["RAND()", "UUID()", "1"])
-@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("nested", [False, True, "aa", "bb"])
 def test_imported_volatile_cte_identity(
     duckdb_output_session, qualify, independent, aliases, value, nested
 ):
@@ -6363,7 +6370,16 @@ def test_imported_volatile_cte_identity(
 @pytest.mark.parametrize("qualify", [False, True])
 @pytest.mark.parametrize("independent, aliases", [(True, False), (True, True), (False, True)])
 @pytest.mark.parametrize(
-    "value, nested", [("nextval('sq')", False), ("nextval('sq')", True), ("bump()", True)]
+    "value, nested",
+    [
+        ("nextval('sq')", False),
+        ("nextval('sq')", True),
+        ("bump()", True),
+        ("nextval('sq')", "aa"),
+        ("nextval('sq')", "bb"),
+        ("bump()", "aa"),
+        ("bump()", "bb"),
+    ],
 )
 def test_imported_volatile_cte_calls(
     duckdb_output_session, qualify, independent, aliases, value, nested
@@ -6399,14 +6415,34 @@ def test_imported_volatile_cte_calls(
 
 
 @pytest.mark.parametrize("qualify", [False, True])
-def test_imported_volatile_cte_single_use(duckdb_output_session, qualify):
+@pytest.mark.parametrize("nested", [False, True])
+def test_imported_volatile_cte_single_use(duckdb_output_session, qualify, nested):
     session = duckdb_output_session
     conn = session._conn
     conn.execute("CREATE SEQUENCE sq START 1")
-    sql = "WITH a AS (SELECT x FROM (SELECT nextval('sq') AS x) z) SELECT x FROM a"
+    body = "SELECT nextval('sq') AS x"
+    inner = f"WITH aa AS ({body}) SELECT x FROM aa" if nested else f"SELECT x FROM ({body}) z"
+    sql = f"WITH a AS ({inner}) SELECT x FROM a"
     df = session.sql(sql, dialect="duckdb", qualify=qualify)
     queries = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
     assert list(map(tuple, df.collect())) == [(1,)]
     for expected, query in enumerate(queries, 2):
         assert conn.execute(query).fetchall() == [(expected,)]
     assert conn.execute("SELECT currval('sq')").fetchone() == (4,)
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize("local", ["aa", "bb"])
+def test_nested_cte_spark_export_names(duckdb_output_session, qualify, local):
+    # Spark lifts both local WITH clauses into the same scope.
+    sql = _cte_pair("7", True, True, "{}.x = {}.x AS eq", local)
+    df = duckdb_output_session.sql(sql, dialect="spark", qualify=qualify)
+    assert list(map(tuple, df.collect())) == [(True,)]
+    for optimize in (False, True):
+        exported = parse_one(df.sql(dialect="spark", optimize=optimize), dialect="spark")
+        for scope in exported.find_all(exp.With):
+            names = [cte.alias.lower() for cte in scope.expressions]
+            assert len(names) == len(set(names))
+        assert duckdb_output_session._conn.execute(exported.sql(dialect="duckdb")).fetchall() == [
+            (True,)
+        ]
