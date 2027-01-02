@@ -28,16 +28,68 @@ def _reject_nonfinite(number: str) -> t.NoReturn:
     raise ValueError(number)
 
 
-# Spark's JSON_OBJECT_KEYS preserves duplicate keys and reads just the first
-# complete object. Validate nested values without converting numbers to Python
-# integers or allowing NaN and Infinity as JSON numbers.
+def _read_number(number: str) -> str:
+    # Count digits without converting the token to a Python int or float.
+    # Spark counts a leading zero only when both a fraction and an exponent
+    # follow it. Signs, decimal points and the exponent marker do not count.
+    digits = sum(c.isdigit() for c in number)
+    if number.lstrip("-").startswith("0") and ("." not in number or "e" not in number.lower()):
+        digits -= 1
+    if digits > 1000:
+        raise ValueError("JSON number too long")
+    return number
+
+
 _DECODER = json.JSONDecoder(
-    object_pairs_hook=lambda pairs: [name for name, _ in pairs],
-    parse_constant=_reject_nonfinite,
-    parse_int=str,
-    parse_float=str,
-    strict=False,
+    parse_constant=_reject_nonfinite, parse_int=_read_number, parse_float=_read_number, strict=False
 )
+
+
+def _skip_space(doc: str, pos: int) -> int:
+    while pos < len(doc) and doc[pos] in " \t\n\r":
+        pos += 1
+    return pos
+
+
+def _object_keys(doc: str) -> t.List[str]:
+    """Read the first complete object, preserving duplicate keys at the top level."""
+    # Let Python decode scalars, but track containers explicitly. Spark
+    # accepts 1000 levels including the object itself. Python's recursion
+    # limit can reject valid documents or admit deeper ones.
+    keys = []
+    ends = ["}"]
+    pos = _skip_space(doc, 1)
+    first = True
+    while ends:
+        if doc[pos] == ends[-1]:
+            ends.pop()
+            pos = _skip_space(doc, pos + 1)
+            first = False
+            continue
+        if not first:
+            if doc[pos] != ",":
+                raise ValueError("Expected a comma")
+            pos = _skip_space(doc, pos + 1)
+        if ends[-1] == "}":
+            if doc[pos] != '"':
+                raise ValueError("Expected an object key")
+            key, pos = _DECODER.raw_decode(doc, pos)
+            if len(ends) == 1:
+                keys.append(key)
+            pos = _skip_space(doc, pos)
+            if doc[pos] != ":":
+                raise ValueError("Expected a colon")
+            pos = _skip_space(doc, pos + 1)
+        first = doc[pos] in "{["
+        if first:
+            if len(ends) >= 1000:
+                raise ValueError("JSON nesting too deep")
+            ends.append("}" if doc[pos] == "{" else "]")
+            pos += 1
+        else:
+            _, pos = _DECODER.raw_decode(doc, pos)
+        pos = _skip_space(doc, pos)
+    return keys
 
 
 def json_object_keys(doc: t.Optional[str]) -> t.Optional[t.List[str]]:
@@ -49,8 +101,8 @@ def json_object_keys(doc: t.Optional[str]) -> t.Optional[t.List[str]]:
     if "'" in doc:
         doc = _quote_json_strings(doc)
     try:
-        keys, _ = _DECODER.raw_decode(doc)
-    except (ValueError, RecursionError):
+        keys = _object_keys(doc)
+    except (ValueError, IndexError):
         return None
     # Spark's UTF-8 strings replace an unpaired UTF-16 surrogate with '?'.
     return [key.encode("utf-8", errors="replace").decode() for key in keys]

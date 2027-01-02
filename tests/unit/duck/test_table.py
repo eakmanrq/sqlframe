@@ -3265,3 +3265,37 @@ def test_unverified_json_argument(session, sent):
         lambda: t.delete((t.a[0] == 30) & (t.m[1] == 1) & (F.size(F.json_object_keys(t.id)) == 3)),
         "json_object_keys",
     )
+
+
+@pytest.mark.parametrize("parsed", [True, False])
+def test_json_keys_limits(session, sent, parsed):
+    # PySpark 4.3 with legacy.sizeOfNull=false. The outer object counts
+    # toward the nesting limit. Quoted digits and trailing input do not.
+    session._execute("CREATE TABLE docs(id INT, a INT[], m MAP(INT, INT), doc VARCHAR)")
+    values = [
+        "9" * 999,
+        "-" + "9" * 1000,
+        "9" * 1001,
+        "[" * 998 + "1" + "]" * 998,
+        "[" * 999 + "1" + "]" * 999,
+        "[" * 1000 + "1" + "]" * 1000,
+        '{"x":' * 999 + "0" + "}" * 999,
+        '{"x":' * 1000 + "0" + "}" * 1000,
+        '"' + "9" * 1001 + '"',
+        "9" * 999 + "e+1",
+        "9" * 1000 + ".0",
+        "0." + "1" * 1000,
+        "0.1e" + "9" * 999,
+        "1",
+    ]
+    for i, value in enumerate(values, 1):
+        doc = '{"a":' + value + ',"b":2,"c":3}'
+        session._conn.execute(
+            "INSERT INTO docs VALUES (?,[?],MAP {1:1},?)", [i, 7 if i == len(values) else 30, doc]
+        )
+    t = session.table("docs")
+    keys = F.expr("json_object_keys(doc)") if parsed else F.json_object_keys(t.doc)
+    sent.clear()
+    t.delete((t.a[0] == 30) & (t.m[1] == 1) & ~(F.size(keys) != 3)).execute()
+    assert stored(session, "docs", "id") == [(3,), (6,), (8,), (11,), (13,), (14,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
