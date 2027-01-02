@@ -243,6 +243,17 @@ selects no rows. With eligible ids 1 and 2, `(id = 1 AND NOT (p = (id > 0))) OR 
 selects only id 2 but stores true for both rows. SQLFrame applies the equality only
 within the first branch of that filter.
 
+For a nullable key, a comparison such as `id + 1 < 6` or `id BETWEEN 1 AND 2` can prove
+that `id` is present without fixing its value. Under either guard, adding
+`NOT (p = COALESCE(id >= id, FALSE))` to `WHERE` selects neither of those rows.
+Storing the same expression in a Boolean column writes true for each.
+
+Spark 4.3 rejects subqueries in native `MERGE` conditions and assignments. SQLFrame supports
+array membership subqueries in PostgreSQL merges as an extension. It uses Spark's
+`JOIN ON` behavior for matching, its `WHERE` behavior for action filters and its typed
+`INSERT` behavior for assigned values. A constraint in `ON` does not apply to a separate
+action filter. Evaluating a projected `CASE WHEN` can give a different result from filtering.
+
 Unscaled rounding preserves exact BIGINT inputs. A `round` inside a CASE condition leaves integer
 result branches intact. An in-range whole floating result passes through an exact integer before
 conversion to NUMERIC. For `round(DOUBLE)` the conversion follows the significant digits observed
