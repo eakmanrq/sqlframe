@@ -516,7 +516,11 @@ def normalize_string(
         elif is_column:
             value_expression = exp.to_column(value_without_star, dialect=from_dialect)
         elif is_query:
-            value_expression = parse_one(value, dialect=from_dialect)
+            from sqlframe.base.transforms import _parse_preserving_spark_sci_float_suffix
+
+            value_expression = _parse_preserving_spark_sci_float_suffix(
+                value, Dialect.get_or_raise(from_dialect)
+            )
         else:
             value_expression = safe_parse_identifier(value_without_star, dialect=from_dialect)
     elif isinstance(value, exp.Expression):
