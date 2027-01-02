@@ -2597,10 +2597,19 @@ def test_sum_without_integral_digits(session, late, sign, cast):
 
 
 def _check_pivot_aggregate(
-    session, mode, rows, aggregates, expected, schema, overflow=None, projection="*", outer="{}"
+    session,
+    mode,
+    rows,
+    aggregates,
+    expected,
+    schema,
+    overflow=None,
+    projection="*",
+    outer="{}",
+    fields="x,y",
 ):
     conn = session._conn
-    create = f"CREATE TABLE t AS SELECT * FROM (VALUES {rows}) v(x,y)"
+    create = f"CREATE TABLE t AS SELECT * FROM (VALUES {rows}) v({fields})"
     if mode != "late":
         conn.execute(create)
         session.catalog.add_table("t", session.catalog.get_columns("t"))
@@ -2890,6 +2899,24 @@ def test_checked_pivot_unused_global_order(session, mode):
         (None,),
         [("a_m", "TINYINT")],
         outer="SELECT a_m FROM ({} ORDER BY a_s LIMIT 1) p",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("projection", ["*", "a_s, a_m"])
+def test_checked_pivot_distinct_keys(session, mode, projection):
+    # DISTINCT compares the SUM only if it can collapse groups.
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE),0), (1,1,0), (-1,1,0)",
+        "SUM(x) AS s, TRY_CAST(MAX(x) AS TINYINT) AS m",
+        (None,),
+        [("a_m", "TINYINT")],
+        overflow=None if projection == "*" else "Overflow in HUGEINT addition",
+        projection=f"DISTINCT {projection}",
+        outer="SELECT a_m FROM ({}) p",
+        fields="x,y,g",
     )
 
 
