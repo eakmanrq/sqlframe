@@ -1,3 +1,6 @@
+import datetime
+
+import duckdb
 import pytest
 from duckdb import ConnectionException
 from sqlglot import exp
@@ -313,3 +316,35 @@ def test_dropna_uses_owning_session_dialect_after_session_switch(prepare, kwargs
     StandaloneSession()
 
     assert df.dropna(**kwargs).collect() == [Row(id=2, payload=3)]
+
+
+@pytest.mark.parametrize(
+    "function", ["to_timestamp", "to_timestamp_ntz", "sql", "try_to_timestamp"]
+)
+@pytest.mark.parametrize("fraction", ["7", "700"])
+def test_parse_milliseconds(function, fraction):
+    session = DuckDBSession()
+    value = f"2024-01-02 09:05:06.{fraction}"
+    fmt = "yyyy-MM-dd HH:mm:ss.SSS"
+    df = session.createDataFrame([(value,)], ["t"])
+
+    def parse():
+        if function == "sql":
+            return session.sql(f"SELECT to_timestamp('{value}', '{fmt}')").first()
+        column = getattr(F, function)("t", F.lit(fmt) if function == "try_to_timestamp" else fmt)
+        return df.select(column).first()
+
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+        with pytest.raises(ValueError, match="DuckDB 1.3"):
+            parse()
+    else:
+        assert parse() == (datetime.datetime(2024, 1, 2, 9, 5, 6, 700000),)
+
+
+def test_try_to_timestamp_microseconds():
+    session = DuckDBSession()
+    df = session.createDataFrame([("2024-01-02 09:05:06.700000",)], ["t"])
+
+    assert df.select(F.try_to_timestamp("t", F.lit("yyyy-MM-dd HH:mm:ss.SSSSSS"))).first() == (
+        datetime.datetime(2024, 1, 2, 9, 5, 6, 700000),
+    )

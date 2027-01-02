@@ -745,6 +745,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         )
         if any(bracket_offsets):
             sql = f"{sql}\0{bracket_offsets!r}"
+        # Identical SQL can represent different source time formats after translation.
+        time_formats = tuple(
+            (i, node.args.get("sqlframe_native_time"), node.args.get("sqlframe_time_format"))
+            for i, node in enumerate(expression.walk())
+            if "sqlframe_native_time" in node.args or "sqlframe_time_format" in node.args
+        )
+        if time_formats:
+            sql = f"{sql}\0{time_formats!r}"
         value = sql.encode("utf-8")
         hash = f"t{zlib.crc32(value)}"[:9]
         return self.session._normalize_string(hash)

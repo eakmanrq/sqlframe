@@ -1,6 +1,9 @@
+import datetime
 import math
 
+import duckdb
 import pytest
+from duckdb import InvalidInputException
 from sqlglot import exp
 
 from sqlframe.duckdb import DuckDBSession, Window
@@ -10,6 +13,141 @@ from sqlframe.duckdb import functions as F
 @pytest.fixture
 def session():
     return DuckDBSession()
+
+
+def test_date_format_milliseconds(session):
+    df = session.createDataFrame([(datetime.datetime(2024, 1, 2, 9, 5, 6, 123456),)], ["t"])
+    fmt = "yyyy-MM-dd HH:mm:ss"
+    assert df.select(
+        F.date_format("t", fmt + ".SSS"),
+        F.date_format("t", fmt),
+        F.date_format("t", fmt + ".SSSSSS"),
+    ).first() == ("2024-01-02 09:05:06.123", "2024-01-02 09:05:06", "2024-01-02 09:05:06.123456")
+
+
+def test_parse_milliseconds(session):
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+        pytest.skip("DuckDB 1.3 or later is required to parse Spark SSS time formats")
+    fmt = "yyyy/MM/dd HH:mm:ss.SSS"
+    df = session.createDataFrame([("2024/01/02 09:05:06.007",)], ["t"])
+    assert df.select(F.to_timestamp("t", fmt), F.to_date("t", fmt)).first() == (
+        datetime.datetime(2024, 1, 2, 9, 5, 6, 7000),
+        datetime.date(2024, 1, 2),
+    )
+    with pytest.raises(InvalidInputException):
+        df.select(F.to_timestamp("t", "yyyy-MM-dd HH:mm:ss.SSS")).collect()
+
+
+def test_milliseconds_in_sql(session):
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+        pytest.skip("DuckDB 1.3 or later is required to parse Spark SSS time formats")
+    df = session.sql(
+        "SELECT to_timestamp('2024-01-02 09:05:06.123', 'yyyy-MM-dd HH:mm:ss.SSS'), 'SSS'"
+    )
+    assert df.first() == (datetime.datetime(2024, 1, 2, 9, 5, 6, 123000), "SSS")
+
+
+def test_try_to_timestamp_milliseconds(session):
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+        pytest.skip("DuckDB 1.3 or later is required to parse Spark SSS time formats")
+    df = session.createDataFrame([("2024-01-02 09:05:06.123",), ("invalid",), (None,)], ["t"])
+    result = df.select(F.try_to_timestamp("t", F.lit("yyyy-MM-dd HH:mm:ss.SSS"))).collect()
+    assert [row[0] for row in result] == [
+        datetime.datetime(2024, 1, 2, 9, 5, 6, 123000),
+        None,
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("2024-01-02 09:05:06.999", 1704186306),
+        ("1969-12-31 23:59:58.250", -1),
+    ],
+)
+@pytest.mark.parametrize("function", ["unix_timestamp", "to_unix_timestamp", "sql"])
+def test_unix_timestamp_milliseconds(session, value, expected, function):
+    fmt = "yyyy-MM-dd HH:mm:ss.SSS"
+    df = session.createDataFrame([(value,)], ["t"])
+    if function == "sql":
+        result = session.sql(f"SELECT unix_timestamp('{value}', '{fmt}')").first()[0]
+    else:
+        column = getattr(F, function)("t", F.lit(fmt) if function == "to_unix_timestamp" else fmt)
+        result = df.select(column).first()[0]
+    assert type(result) is int
+    assert result == expected
+
+
+@pytest.mark.parametrize("optimize", [None, False, True])
+def test_unix_timestamp_after_parsing(session, optimize):
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+        pytest.skip("DuckDB 1.3 or later is required to parse Spark SSS time formats")
+    session.conf.set("spark.sql.session.timeZone", "UTC")
+    df = session.createDataFrame(
+        [("2024-01-02 09:05:06.999",), ("1969-12-31 23:59:58.250",)], ["s"]
+    )
+    ts = F.to_timestamp("s", "yyyy-MM-dd HH:mm:ss.SSS")
+    result = df.select(F.unix_timestamp(ts).alias("a"), F.to_unix_timestamp(ts).alias("b"))
+    if optimize is None:
+        rows = result.collect()
+    else:
+        rows = session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall()
+    assert sorted(rows) == [(-1, -1), (1704186306, 1704186306)]
+    assert all(type(value) is int for row in rows for value in row)
+
+
+def test_nested_unix_timestamp_milliseconds(session):
+    session.conf.set("spark.sql.session.timeZone", "UTC")
+    df = session.sql(
+        "SELECT unix_timestamp(from_unixtime("
+        "unix_timestamp('1969-12-31 23:59:58.250', 'yyyy-MM-dd HH:mm:ss.SSS'), "
+        "'yyyy-MM-dd HH:mm:ss'), 'yyyy-MM-dd HH:mm:ss')"
+    )
+    assert df.first() == (-1,)
+
+
+@pytest.mark.parametrize("function", ["to_timestamp", "try_to_timestamp"])
+def test_parse_nine_fraction_digits(session, function):
+    fmt = "yyyy-MM-dd HH:mm:ss.SSSSSSSSS"
+    df = session.createDataFrame([("2024-01-02 09:05:06.123456000",)], ["t"])
+    with pytest.raises(ValueError, match="SSSSSSSSS"):
+        df.select(
+            getattr(F, function)("t", F.lit(fmt) if function == "try_to_timestamp" else fmt)
+        ).collect()
+
+
+def test_format_nine_fraction_digits(session):
+    df = session.createDataFrame([(datetime.datetime(2024, 1, 2, 9, 5, 6, 123456),)], ["t"])
+    with pytest.raises(ValueError, match="SSSSSSSSS"):
+        df.select(F.date_format("t", "yyyy-MM-dd HH:mm:ss.SSSSSSSSS")).collect()
+
+
+def test_format_contiguous_milliseconds(session):
+    df = session.createDataFrame([(datetime.datetime(2024, 1, 2, 9, 5, 6, 123456),)], ["t"])
+    assert df.select(F.date_format("t", "HHmmssSSS")).first() == ("090506123",)
+
+
+def test_from_unixtime_contiguous_milliseconds(session):
+    session.conf.set("spark.sql.session.timeZone", "UTC")
+    df = session.createDataFrame([(1704186306,)], ["t"])
+    assert df.select(F.from_unixtime("t", "HHmmssSSS")).first() == ("090506000",)
+
+
+def test_format_contiguous_two_fraction_digits(session):
+    df = session.createDataFrame([(datetime.datetime(2024, 1, 2, 9, 5, 6, 123456),)], ["t"])
+    assert df.select(F.date_format("t", "HHmmssSS")).first() == ("090506SS",)
+
+
+@pytest.mark.parametrize("function", ["to_timestamp", "try_to_timestamp"])
+def test_parse_contiguous_milliseconds(session, function):
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+        pytest.skip("DuckDB 1.3 or later is required to parse Spark SSS time formats")
+    fmt = "yyyy-MM-dd HHmmssSSS"
+    df = session.createDataFrame([("2024-01-02 090506123",)], ["t"])
+    assert df.select(
+        getattr(F, function)("t", F.lit(fmt) if function == "try_to_timestamp" else fmt)
+    ).first() == (datetime.datetime(2024, 1, 2, 9, 5, 6, 123000),)
 
 
 def test_dayofweek_uses_spark_numbering(session):
