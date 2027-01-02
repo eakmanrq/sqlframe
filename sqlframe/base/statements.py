@@ -43,6 +43,7 @@ from sqlframe.base.differences import (
     _array_leaves,
     _get_cast_values,
     _get_duckdb_version,
+    _get_offset,
     _get_operands,
     _indexed_values,
     _is_double,
@@ -979,6 +980,17 @@ def _same_boolean_result(left: exp.Expr, right: exp.Expr) -> bool:
     return known is not None and known is _boolean_constant(right)
 
 
+def _discard_when(condition: exp.Expr, case: exp.Case) -> bool:
+    # In a projection Spark drops an impossible WHEN even when NULL AND
+    # a row predicate is not constant during filter simplification.
+    return _null_operand(condition) or (
+        case.this is None
+        and _filter_of(case) is None
+        and isinstance(condition.unnest(), exp.And)
+        and any(_null_operand(term) for term in condition.unnest().flatten())
+    )
+
+
 def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
     """If Spark can reduce a boolean expression to one input, return it and its polarity."""
     if isinstance(node, exp.Not):
@@ -1011,7 +1023,9 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
         arms = []
         for branch in node.args["ifs"]:
             condition = branch.this
-            if _null_operand(condition) or (node.this is not None and _null_operand(node.this)):
+            if _discard_when(condition, node) or (
+                node.this is not None and _null_operand(node.this)
+            ):
                 continue
             if node.this is not None:
                 condition = exp.EQ(this=node.this.copy(), expression=condition.copy())
@@ -1021,14 +1035,6 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
                 # without an ELSE in Spark. It still depends on the row.
                 return None if arms else (branch.args["true"], False)
             if test is None:
-                # Spark drops an impossible WHEN in a projected CASE even
-                # when NULL AND a row predicate is not constant in a filter.
-                if (
-                    _filter_of(node) is None
-                    and isinstance(condition.unnest(), exp.And)
-                    and any(_null_operand(term) for term in condition.unnest().flatten())
-                ):
-                    continue
                 if arms and _row_independent(condition):
                     # A later constant TRUE terminates the CASE. Leave its
                     # truth to the verified SQL expression if still unknown.
@@ -1270,11 +1276,22 @@ def _required_columns(
     value = value.unnest()
     if isinstance(value, exp.Column):
         yield typed_columns.get(id(value), value)
-    elif isinstance(value, (exp.Cast, exp.Neg, exp.Abs)):
+    elif isinstance(value, (exp.Cast, exp.Neg, exp.Abs, exp.Floor, exp.Ceil)):
         yield from _required_columns(value.this, typed_columns)
-    elif isinstance(value, (exp.Add, exp.Sub, exp.Mul)):
+    elif isinstance(value, (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)):
         yield from _required_columns(value.this, typed_columns)
         yield from _required_columns(value.expression, typed_columns)
+    elif (
+        isinstance(value, exp.Bracket)
+        and isinstance(array := value.this.unnest(), exp.Array)
+        and len(value.expressions) == 1
+        and (index := _integer_constant(value.expressions[0])) is not None
+    ):
+        # Spark simplifies a literal lookup to the selected expression.
+        # Other elements may be NULL even when the comparison passes.
+        position = index - _get_offset(value)
+        if 0 <= position < len(array.expressions):
+            yield from _required_columns(array.expressions[position], typed_columns)
 
 
 def _constant_operand(
@@ -1325,9 +1342,9 @@ def _constant_operand(
             value = exp.Literal.number(number)
         return {(column, value.unnest(), None): exp.true()}
 
-    def required(test: exp.Expr, negated: bool = False) -> t.Optional[_FilterFacts]:
-        # None means this branch cannot pass a filter, even with NOT.
-        # An empty mapping is a possible branch that supplies no constraints.
+    def required(test: exp.Expr, negated: bool = False) -> t.Tuple[_FilterFacts, exp.Expr]:
+        # Also track when this branch cannot pass, independently of the row.
+        # A single impossible conjunct rules out an entire alternative.
         test = test.unnest()
         if isinstance(test, exp.Not):
             return required(test.this, not negated)
@@ -1337,29 +1354,21 @@ def _constant_operand(
                 for branch in (test.this, test.expression):
                     if id(branch) in path:
                         return required(branch, negated)
-            a, b = required(test.this, negated), required(test.expression, negated)
-            if alternative:
-                if a is None or b is None:
-                    return a if b is None else b
-                # A constant alternative may disappear after Spark folds
-                # it. Keep its SQL truth as a guard on the other branch's
-                # facts rather than reimplementing each scalar function.
-                for branch, other_facts in ((test.this, b), (test.expression, a)):
-                    if other_facts and _row_independent(branch):
-                        absent = _cannot_pass(branch, negated)
-                        return {
-                            k: _combine_guards((v, absent), either=False)
-                            for k, v in other_facts.items()
-                        }
-                return {k: _combine_guards((a[k], b[k]), either=False) for k in a.keys() & b.keys()}
-            if a is None or b is None:
-                return None
-            combined = {**a, **b}
-            for k in a.keys() & b.keys():
-                combined[k] = _combine_guards((a[k], b[k]), either=True)
-            return combined
+            a, absent_a = required(test.this, negated)
+            b, absent_b = required(test.expression, negated)
+            combined = {}
+            for key in a | b:
+                left, right = a.get(key, exp.false()), b.get(key, exp.false())
+                if alternative:
+                    # Every viable alternative must prove this same fact.
+                    left = _combine_guards((left, absent_a), either=True)
+                    right = _combine_guards((right, absent_b), either=True)
+                guard = _combine_guards((left, right), either=not alternative)
+                if not isinstance(guard, exp.Boolean) or guard.this:
+                    combined[key] = guard
+            return combined, _combine_guards((absent_a, absent_b), either=not alternative)
         if _null_operand(test) or _boolean_constant(test) is negated:
-            return None
+            return {}, exp.true()
         facts: _FilterFacts = {}
         # A comparison with NULL never passes. Track this separately
         # from knowing which value the column must have.
@@ -1378,11 +1387,17 @@ def _constant_operand(
             facts |= bind(test.this, test.expression) | bind(test.expression, test.this)
         if not negated and isinstance(test, exp.In) and len(set(test.expressions)) == 1:
             facts |= bind(test.this, test.expressions[0])
-        return facts
+        # An otherwise mixed alternative can depend on a folded CASE or
+        # COALESCE. Only a row-independent result may rule it out.
+        if not facts:
+            folded = _fold_condition(test)
+            if not isinstance(folded, exp.Boolean) or folded.this:
+                return {}, _combine_guards((folded, _cannot_pass(test, negated)), either=False)
+        return facts, exp.false()
 
     if _filter_self_comparison(operand, typed_columns, set()):
         return True
-    facts = required(condition) or {}
+    facts, _ = required(condition)
     # Each referenced column must be bound. A self-comparison may instead
     # need only the non-null proof for its input.
     per_column = []
@@ -1425,54 +1440,81 @@ def _constant_branch(
     return node is parent.args.get("default")
 
 
-def _fold_condition(value: exp.Expr) -> t.Optional[exp.Expr]:
-    """When can Spark replace this row-dependent predicate with a constant?
+def _fold_condition(value: exp.Expr) -> exp.Expr:
+    """Guard for Spark folding a Boolean operand to a constant.
 
-    The functions have already passed the statement checks. Let PostgreSQL
-    compare their constant results, without evaluating the row predicates
-    or duplicating a subquery.
+    The statement has already passed the function checks. Ask PostgreSQL
+    about the constant results, including through nested CASE or COALESCE.
+    Never treat a value that happens to be true on this row as a proof.
     """
     value = value.unnest()
-
+    if value.find(exp.Query, exp.AggFunc, exp.Window, exp.Lambda):
+        return exp.false()
+    if _row_independent(value) or _boolean_constant(value) is not None:
+        return exp.true()
+    if part := _predicate_input(value):
+        return _fold_condition(part[0])
+    if isinstance(value, (exp.And, exp.Or)):
+        # Either both sides fold or one side absorbs the other.
+        both, absorbing = [], []
+        for term in (value.this, value.expression):
+            guard = _fold_condition(term)
+            both.append(guard)
+            if not isinstance(guard, exp.Boolean) or guard.this:
+                decisive = exp.Is(
+                    this=exp.Paren(this=term.copy()),
+                    expression=exp.true() if isinstance(value, exp.Or) else exp.false(),
+                )
+                absorbing.append(_combine_guards((guard, decisive), either=False))
+        return _combine_guards([*absorbing, _combine_guards(both, either=False)], either=True)
     if isinstance(value, exp.Coalesce):
-        # A non-null constant before the first dynamic argument determines
-        # the result. A later constant cannot do that.
-        prefix = []
-        for arg in value.iter_expressions():
-            if not _row_independent(arg):
-                break
-            prefix.append(exp.not_(exp.Is(this=arg.copy(), expression=exp.Null())))
-        return exp.or_(*prefix) if prefix else None
-    conditions = []
-    if isinstance(value, exp.Case) and value.args.get("default") is not None:
-        if value.this is not None:
-            return None
-        arms = []
-        for branch in value.args["ifs"]:
-            if _row_independent(branch.this):
-                if not arms:
-                    return None
-                # A terminating TRUE after a dynamic branch leaves no
-                # ELSE for Spark to compare with the preceding results.
-                conditions.append(_cannot_pass(branch.this))
-            else:
-                arms.append(branch.args["true"])
-        default = value.args["default"]
-    elif isinstance(value, exp.If) and (other := value.args.get("false")) is not None:
-        arms, default = [value.args["true"]], other
+        # A proven non-null prefix makes the remaining arguments irrelevant.
+        guard: exp.Expr = exp.true()
+        for arg in reversed(list(value.iter_expressions())):
+            if not isinstance(guard, exp.Boolean) or not guard.this:
+                nonnull = exp.not_(exp.Is(this=exp.Paren(this=arg.copy()), expression=exp.Null()))
+                guard = _combine_guards((nonnull, guard), either=True)
+            guard = _combine_guards((_fold_condition(arg), guard), either=False)
+        return guard
+
+    if isinstance(value, exp.Case) and value.this is None:
+        branches = [b for b in value.args["ifs"] if not _discard_when(b.this, value)]
+        default = value.args.get("default")
+    elif isinstance(value, exp.If):
+        branches, default = [value], value.args.get("false")
     else:
-        return None
-    if not all(_row_independent(arm) for arm in [*arms, default]):
-        return None
-    return exp.and_(
-        *conditions,
-        *(
-            exp.NullSafeEQ(
+        return exp.false()
+
+    # Spark can choose a leading constant WHEN outright. Once it encounters
+    # a row-dependent test, every possible result must fold to the ELSE
+    # value. A terminating constant TRUE then removes the ELSE and prevents
+    # that simplification. Test the conditions recursively, just like results.
+    choices, checks = [], []
+    prefix: exp.Expr = exp.true()
+    for branch in branches:
+        test, arm = branch.this, branch.args["true"]
+        known, result = _fold_condition(test), _fold_condition(arm)
+        prefix = _combine_guards((prefix, known), either=False)
+        if not isinstance(prefix, exp.Boolean) or prefix.this:
+            choices.append(exp.If(this=exp.and_(prefix, test), true=result.copy()))
+
+        # A constant WHEN that doesn't fire is discarded. A dynamic WHEN
+        # stays in the CASE, so its result has to agree with the default.
+        matches: exp.Expr = exp.false()
+        if default is not None:
+            equal = exp.NullSafeEQ(
                 this=exp.Paren(this=arm.copy()), expression=exp.Paren(this=default.copy())
             )
-            for arm in arms
-        ),
-    )
+            matches = _combine_guards((result, equal), either=False)
+        if isinstance(known, exp.Boolean):
+            checks.append(_cannot_pass(test) if known.this else matches)
+        else:
+            checks.append(exp.If(this=known, true=_cannot_pass(test), false=matches))
+
+    if default is not None:
+        checks.append(_fold_condition(default))
+    same_result = _combine_guards(checks, either=False)
+    return exp.Case(ifs=choices, default=same_result) if choices else same_result
 
 
 def _comparison_result(negated: bool, comparisons: t.List[exp.Expr]) -> exp.Expr:
@@ -1509,7 +1551,7 @@ def _membership_fallback(node: exp.Expr, typed_columns: t.Dict[int, exp.Column])
             proof: t.List[exp.Expr] = []
             if not _constant_operand(other, typed_columns, proof):
                 fold = _fold_condition(other)
-                if fold is None:
+                if isinstance(fold, exp.Boolean) and not fold.this:
                     break
                 proof.append(fold)
             if proof:
