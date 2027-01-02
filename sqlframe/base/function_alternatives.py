@@ -10,6 +10,7 @@ from sqlglot import exp as expression
 from sqlglot.helper import ensure_list, flatten
 
 from sqlframe.base.column import Column
+from sqlframe.base.differences import DIFFERENCE, IGNORED_LIMIT, UNVERIFIED_FUNCTION
 from sqlframe.base.util import (
     get_func_from_session,
 )
@@ -45,7 +46,11 @@ def rint_from_round(col: ColumnOrName) -> Column:
     from sqlframe.base.session import _BaseSession
 
     round = get_func_from_session("round", _BaseSession())
-    return round(col, 0)
+    column = round(col, 0)
+    column.column_expression.meta[DIFFERENCE] = (
+        "`rint` rounds halves away from zero instead of to the even number"
+    )
+    return column
 
 
 def kurtosis_from_kurtosis_pop(col: ColumnOrName) -> Column:
@@ -373,12 +378,14 @@ def dayofweek_from_extract(col: ColumnOrName) -> Column:
 def dayofweek_from_extract_with_isodow(col: ColumnOrName) -> Column:
     col_func = get_func_from_session("col")
 
-    return Column(
+    column = Column(
         expression.Extract(
             this=expression.Var(this="isodow"),
             expression=col_func(col).cast("date").column_expression,
         )
     )
+    column.column_expression.meta[DIFFERENCE] = "`dayofweek` returns 8 for Sunday instead of 1"
+    return column
 
 
 def dayofmonth_from_extract_with_day(col: ColumnOrName) -> Column:
@@ -609,7 +616,7 @@ def months_between_from_age_and_extract(
             col_func(date2).cast("date").column_expression,
         ],
     )
-    return (
+    column = (
         Column(
             expression.Extract(this=expression.Var(this="year"), expression=age_expression)
             * expression.Literal.number(12)
@@ -617,6 +624,10 @@ def months_between_from_age_and_extract(
         + Column(expression.Extract(this=expression.Var(this="month"), expression=age_expression))
         + lit(1)
     ).cast("bigint")
+    column.column_expression.meta[DIFFERENCE] = (
+        "`months_between` returns a whole number of months instead of a fraction"
+    )
+    return column
 
 
 def from_unixtime_from_timestamp(col: ColumnOrName, format: t.Optional[str] = None) -> Column:
@@ -736,17 +747,21 @@ def format_number_from_to_char(col: ColumnOrName, d: int) -> Column:
     round = get_func_from_session("round")
     format = "FM" + ("999," * 5) + "990" + "D" + ("0" * d)
 
-    return Column(
+    column = Column(
         expression.ToChar(
             this=round(col, d).column_expression, format=expression.Literal.string(format)
         )
     )
+    column.column_expression.meta[DIFFERENCE] = (
+        "`format_number` rounds halves away from zero and handles negative decimals differently"
+    )
+    return column
 
 
 def format_string_with_format(format: str, *cols: ColumnOrName) -> Column:
     col_func = get_func_from_session("col")
 
-    return Column(
+    column = Column(
         expression.Anonymous(
             this="FORMAT",
             expressions=[
@@ -755,6 +770,10 @@ def format_string_with_format(format: str, *cols: ColumnOrName) -> Column:
             ],
         )
     )
+    column.column_expression.meta[DIFFERENCE] = (
+        "`format_string` handles NULL values and format specifiers differently"
+    )
+    return column
 
 
 def format_string_with_pipes(format: str, *cols: ColumnOrName) -> Column:
@@ -781,7 +800,11 @@ def format_string_with_pipes(format: str, *cols: ColumnOrName) -> Column:
                 this=expression.DPipe(this=result, expression=lit(value).column_expression),
                 expression=value_column(i).column_expression,
             )
-    return Column(result)
+    column = Column(result)
+    column.column_expression.meta[DIFFERENCE] = (
+        "`format_string` only supports plain `%s` and `%d` placeholders"
+    )
+    return column
 
 
 def instr_using_strpos(col: ColumnOrName, substr: str) -> Column:
@@ -807,7 +830,7 @@ def overlay_from_substr(
     substring = get_func_from_session("substring")
     length_func = get_func_from_session("length")
     length_value = len if len is not None else length_func(replace)
-    return Column(
+    column = Column(
         expression.Concat(
             expressions=[
                 substring(col_func(src), 1, col_func(pos) - lit(1)).column_expression,
@@ -818,6 +841,16 @@ def overlay_from_substr(
             ]
         )
     )
+    column.column_expression.meta[UNVERIFIED_FUNCTION] = "overlay"
+    pos_expr = col_func(pos).column_expression
+    len_expr = col_func(len).column_expression if len is not None else None
+    is_safe_pos = pos_expr.is_int and pos_expr.to_py() >= 1
+    is_safe_len = len_expr is None or (len_expr.is_int and len_expr.to_py() >= 0)
+    if not (is_safe_pos and is_safe_len):
+        column.column_expression.meta[DIFFERENCE] = (
+            "`overlay` handles negative length and start positions differently"
+        )
+    return column
 
 
 def levenshtein_edit_distance(
@@ -841,9 +874,7 @@ def split_from_regex_split_to_array(
 ) -> Column:
     col_func = get_func_from_session("col")
 
-    if limit is not None:
-        logger.warning("Limit is ignored since it is not supported in this dialect")
-    return Column(
+    column = Column(
         expression.Anonymous(
             this="REGEXP_SPLIT_TO_ARRAY",
             expressions=[
@@ -852,6 +883,12 @@ def split_from_regex_split_to_array(
             ],
         )
     )
+    if limit is not None:
+        logger.warning("Limit is ignored since it is not supported in this dialect")
+        column.column_expression.meta[IGNORED_LIMIT] = limit
+    if isinstance(pattern, Column):  # The text above is its repr.
+        column.column_expression.meta[DIFFERENCE] = "`split` can't use a column as the pattern"
+    return column
 
 
 def split_with_split(str: ColumnOrName, pattern: str, limit: t.Optional[int] = None) -> Column:
@@ -1312,9 +1349,11 @@ def endswith_using_like(str: ColumnOrName, suffix: ColumnOrName) -> Column:
     concat = get_func_from_session("concat")
     lit = get_func_from_session("lit")
 
-    return Column.invoke_expression_over_column(
+    column = Column.invoke_expression_over_column(
         str, expression.Like, expression=concat(lit("%"), suffix)
     )
+    column.column_expression.meta[DIFFERENCE] = "`endswith` treats `%` and `_` as `LIKE` wildcards"
+    return column
 
 
 def try_to_timestamp_strptime(col: ColumnOrName, format: t.Optional[ColumnOrName] = None) -> Column:
@@ -1507,12 +1546,14 @@ def unix_timestamp_bgutil(
 
 
 def unix_seconds_extract_epoch(col: ColumnOrName) -> Column:
-    return Column(
+    column = Column(
         expression.Extract(
             this=expression.Var(this="EPOCH"),
             expression=Column.ensure_col(col).column_expression,
         )
     )
+    column.column_expression.meta[UNVERIFIED_FUNCTION] = "unix_seconds"
+    return column
 
 
 def unix_millis_multiply_epoch(col: ColumnOrName) -> Column:

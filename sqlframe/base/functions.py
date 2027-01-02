@@ -14,6 +14,9 @@ from sqlglot.helper import flatten as _flatten
 
 from sqlframe.base.column import Column
 from sqlframe.base.decorators import func_metadata as meta
+from sqlframe.base.differences import DIFFERENCE as _DIFFERENCE
+from sqlframe.base.differences import IGNORED_LIMIT as _IGNORED_LIMIT
+from sqlframe.base.differences import IS_RIGHT as _IS_RIGHT
 from sqlframe.base.exceptions import UnsupportedOperationError
 from sqlframe.base.lambdas import lambda_parameter as _lambda_parameter
 from sqlframe.base.lambdas import rename_ambiguous_parameters as _rename_ambiguous_parameters
@@ -1953,10 +1956,11 @@ def split(str: ColumnOrName, pattern: str, limit: t.Optional[int] = None) -> Col
 
     session = _get_session()
 
-    if session._is_duckdb:
-        if limit is not None:
-            logger.warning("Limit is ignored since it is not supported in this dialect")
-        limit = None
+    if session._is_duckdb and limit is not None:
+        logger.warning("Limit is ignored since it is not supported in this dialect")
+        column = split(str, pattern)
+        column.column_expression.meta[_IGNORED_LIMIT] = limit
+        return column
 
     if session._is_bigquery or session._is_snowflake:
         return split_with_split(str, pattern, limit)
@@ -2037,7 +2041,7 @@ def initcap(col: ColumnOrName) -> Column:
         length_func = get_func_from_session("length")
         concat_func = get_func_from_session("concat")
         concat_ws_func = get_func_from_session("concat_ws")
-        return reduce_func(
+        column = reduce_func(
             transform_func(
                 split_func(col, r"\s+"),
                 lambda w: concat_func(
@@ -2047,6 +2051,8 @@ def initcap(col: ColumnOrName) -> Column:
             None,
             merge=lambda x, y: concat_ws_func(" ", x, y),
         )
+        column.column_expression.meta[_DIFFERENCE] = "`initcap` only keeps one of several spaces"
+        return column
 
     return Column.invoke_expression_over_column(col, expression.Initcap)
 
@@ -3363,7 +3369,9 @@ def day(col: ColumnOrName) -> Column:
         to_date = get_func_from_session("to_date")
         _is_string = get_func_from_session("_is_string")
         coalesce = get_func_from_session("coalesce")
-        col = coalesce(try_to_timestamp(Column.ensure_col(col).cast("VARCHAR")), to_date(col))
+        text = Column.ensure_col(col).cast("VARCHAR")
+        text.column_expression.meta[_IS_RIGHT] = True  # to_date() reads what this can't read.
+        col = coalesce(try_to_timestamp(text), to_date(col))
 
     return Column.invoke_expression_over_column(col, expression.Day)
 
