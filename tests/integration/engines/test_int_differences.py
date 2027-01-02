@@ -2382,3 +2382,21 @@ def test_dialect_specific_array_calls(session, sql):
     for condition in (True, False):
         reason = get_unverified_function_difference(call, session, is_condition=condition)
         assert bool(reason) is isinstance(session, PostgresSession)
+
+
+@pytest.mark.parametrize(
+    "value, integral",
+    [
+        ("floor(cast(d as double))", True),
+        ("ceil(cast(d as double))", True),
+        ("cast(d as double)", False),
+        ("cast(d as decimal(20,0))", False),
+    ],
+)
+def test_nullif_result_type(value, integral):
+    # Spark coerces the arguments for comparison but returns the first
+    # argument (or a NULL of its type). SQLGlot can infer DOUBLE for FLOOR.
+    for other in ("0L", "cast(0 as double)"):
+        expression = sqlglot.parse_one(f"nullif({value}, {other}) - 1", dialect="spark")
+        ContainerTypeAnnotator(schema=MappingSchema()).annotate(expression)
+        assert _is_integer_result(expression) is integral

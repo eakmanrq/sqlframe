@@ -1202,6 +1202,9 @@ def _is_integer_result(value: exp.Expr) -> bool:
         return _is_whole(value) and not _rounding_input(value).is_type(TYPE.DECIMAL)
     if isinstance(value, exp.Round):
         return _is_whole(value) and _is_integer_result(_rounding_input(value))
+    if isinstance(value, exp.Nullif):
+        # Spark coerces both sides for equality but returns the original left value or NULL.
+        return _is_integer_result(value.this)
     if args := _indexed_values(value, include_coercions=True):
         return all(isinstance(x, exp.Null) or _is_integer_result(x) for x in args)
     if isinstance(value, (*CHOOSES, exp.Add, exp.Sub, exp.Mul, exp.Neg, exp.Abs)):

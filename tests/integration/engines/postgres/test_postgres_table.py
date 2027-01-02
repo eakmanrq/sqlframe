@@ -32,6 +32,7 @@ from tests.statement_checks import (
     check_stopped,
     check_unicode_like,
     check_wide_double,
+    check_wrapped_long,
     get_statements,
     record_sql,
     stored,
@@ -3638,6 +3639,22 @@ def test_untranslated_array_assignment(session, sent, expression):
     )
 
 
+@pytest.mark.parametrize("fn", ["floor", "ceil"])
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "round",
+        "nullif",
+        "cast(round({f}) as bigint)",
+        "cast(nullif({f}, 0L) as bigint)",
+        "nullif(cast({f} as bigint), 0L)",
+        "cast(cast({f} as decimal(20,0)) as bigint)",
+    ],
+)
+def test_wrapped_long(session, sent, fn, wrapper):
+    check_wrapped_long(session, sent, F, fn, wrapper)
+
+
 def test_long_calculation(session, sent):
     check_long_calculation(session, sent, F)
 
@@ -3705,19 +3722,54 @@ def test_removed_array_element(session, sent, item):
         ("NOT ({p} = (id + 0 >= id))", [], [True, True]),
         ("NOT ({p} = (1 * id >= id))", [], [True, True]),
         ("NOT ({p} = ((id >= id) AND TRUE))", [], [True, True]),
-        ("NOT ({p} = COALESCE(id >= id, FALSE))", [], [True, True]),
-        ("NOT ({p} = CASE WHEN id >= id THEN TRUE ELSE FALSE END)", [], [True, True]),
+        ("NOT ({p} = COALESCE(id >= id, FALSE))", ([1, 2], []), [True, True]),
+        ("NOT ({p} = CASE WHEN id >= id THEN TRUE ELSE FALSE END)", ([1, 2], []), [True, True]),
         ("NOT ({p} = (CAST(id AS BIGINT) >= id))", [1, 2], [True, True]),
         ("NOT ({p} = (id + 0L >= id))", [1, 2], [True, True]),
         ("NOT ({p} = (id - 0 >= id))", [1, 2], [True, True]),
         ("NOT ({p} = (id + 1 >= id + 1))", [1, 2], [True, True]),
+        ("NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE 'a' = 'a' END))", [], [False, False]),
+        ("NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE 1.0 = 1.0 END))", [], [False, False]),
+        (
+            "NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE CAST('true' AS BOOLEAN) END))",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p} = (CASE WHEN id > 0 THEN TRUE WHEN FALSE THEN FALSE ELSE TRUE END))",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p} = (CASE WHEN id > 0 THEN TRUE WHEN TRUE THEN TRUE ELSE FALSE END))",
+            [1, 2],
+            [True, True],
+        ),
+        ("NOT ({p} = (COALESCE(CAST('true' AS BOOLEAN), id > 0)))", [], [False, False]),
+        ("NOT ({p} = (COALESCE(NULLIF(TRUE, FALSE), id > 0)))", [], [False, False]),
+        ("NOT ({p} = (COALESCE(NULLIF(TRUE, TRUE), id > 0)))", [1, 2], [True, True]),
+        ("((id = 1 OR FALSE) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        ("((id = 1 OR NULL) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        ("NOT ({p} = (id + CAST(0 AS INT) >= id))", [], [True, True]),
+        ("NOT ({p} = (IF(id > 0, id, id) >= id))", [], [True, True]),
+        ("id < 4 AND NOT ({p} = (id BETWEEN id AND id))", [], [True, True]),
+        ("NOT ({p} = (id BETWEEN id AND id))", ([1, 2], []), [True, True]),
+        ("NOT ({p} = (id <=> id))", [], [False, False]),
+        ("NOT ({p} = (CAST(id AS BIGINT) >= CAST(id AS BIGINT)))", [1, 2], [True, True]),
+        ("NOT ({p} = COALESCE(n >= n, TRUE))", [1, 2], [True, True]),
+        ("NOT ({p} = (n BETWEEN n AND n))", [1], [True, None]),
+        ("NOT ({p} = (n <=> n))", [], [False, False]),
+        ("n IS NOT NULL AND NOT ({p} = (n BETWEEN n AND n))", [], [True, False]),
+        ("((id = 1 OR 2 < 1) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        ("NOT ({p} = (id + CAST(0 AS BIGINT) >= id))", [1, 2], [True, True]),
+        ("NOT ({p} = (id + (1 - 1) >= id))", [], [True, True]),
     ],
 )
 def test_membership_local_constraints(session, sent, predicate, matches, values):
     session._execute("""
-        CREATE TABLE alternatives(id INT, a INT[], j JSONB, x BOOLEAN);
+        CREATE TABLE alternatives(id INT, a INT[], j JSONB, x BOOLEAN, n BIGINT);
         INSERT INTO alternatives VALUES
-            (1,ARRAY[30],'[1]',NULL),(2,ARRAY[30],'[1]',NULL),(3,ARRAY[7],'[1]',NULL);
+            (1,ARRAY[30],'[1]',NULL,1),(2,ARRAY[30],'[1]',NULL,NULL),(3,ARRAY[7],'[1]',NULL,NULL);
         CREATE TABLE possible(lb INT[]);
         INSERT INTO possible VALUES (NULL);
         CREATE TABLE chosen AS SELECT id AS k, x FROM alternatives;
@@ -3753,8 +3805,13 @@ def test_membership_local_constraints(session, sent, predicate, matches, values)
         (chosen.k == t.id) & selected(),
         [WhenMatched().update({"x": F.lit(True)})],
     ).execute()
+    # In Spark the join equality proves id non-null in ON. That fact
+    # does not belong to a separate WHEN condition or DELETE filter.
+    matches, joined = matches if isinstance(matches, tuple) else (matches, matches)
+    assert stored(session, "chosen", "k AS id,x") == [
+        (i, True if i in joined else None) for i in (1, 2, 3)
+    ]
     filtered = [(i, True if i in matches else None) for i in (1, 2, 3)]
-    assert stored(session, "chosen", "k AS id,x") == filtered
     actions.merge(
         t,
         actions.k == t.id,
