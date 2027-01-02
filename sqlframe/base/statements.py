@@ -624,7 +624,10 @@ def _uses_rounded_long(node: exp.Expr) -> bool:
     """Trace rounded values independently of the enclosing operation's result type."""
     node = node.unnest()
     if isinstance(node, (exp.Floor, exp.Ceil)):
-        return _is_integer_result(node)
+        # FLOOR and CEIL on a DECIMAL return DECIMAL, but a later
+        # BIGINT cast can feed LONG arithmetic. The caller checks the
+        # width of the consuming operation before deciding to wrap.
+        return True
     if isinstance(node, exp.Round):
         return _uses_rounded_long(_rounding_input(node))
     if isinstance(node, exp.Nullif):
@@ -1220,7 +1223,9 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             rounding.replace(exp.paren(rounding.this.copy(), copy=False))
         else:
             rounding.replace(_rewrite_floor_ceil(rounding, direct=id(rounding) in direct))
-    if rounding_rewrites:
+    # A DECIMAL input can use native rounding and still have a BIGINT
+    # consumer. Apply the arithmetic check even when rounding was unchanged.
+    if checks:
         for operation in reversed(list(prepared.find_all(*_LONG_ARITHMETIC))):
             if operation.meta.get("wrap_long"):
                 operation.replace(_wrap_long(operation))
