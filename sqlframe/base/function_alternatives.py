@@ -63,6 +63,7 @@ _BOOLEAN_ARGUMENTS = (
     expression.LT,
     expression.LTE,
     expression.NEQ,
+    expression.NullSafeEQ,
     expression.Not,
     expression.Or,
 )

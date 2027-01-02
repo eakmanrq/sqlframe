@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import sys
 import typing as t
 from functools import cached_property
 
-from sqlglot import exp, parse_one
+from sqlglot import Dialect, exp, parse_one
 from sqlglot.dialects import DuckDB
 
 from sqlframe.base.session import _BaseSession
@@ -27,6 +28,20 @@ class _DuckDBV2(DuckDB):
             expression = expression.copy()
             expression.set("colon", True)
             return super().lambda_sql(expression, *args, **kwargs)
+
+
+def _is_unversioned_duckdb(dialect: t.Any) -> bool:
+    """Whether a requested output dialect is DuckDB without a version of its own.
+
+    SQLGlot writes a lambda as `x -> ...` for DuckDB 1.x and `LAMBDA x : ...` for 2.x, and picks
+    the newer form when it is not told the version, so a DuckDB export has to carry the release
+    it will run on.
+    """
+    if isinstance(dialect, str):
+        if "version" in dialect:
+            return False
+        dialect = Dialect.get_or_raise(dialect)
+    return isinstance(dialect, DuckDB) and dialect.version == (sys.maxsize, 0, 0)
 
 
 _SPARK_TIMEZONE_KEY = "spark.sql.session.timeZone"
@@ -122,7 +137,12 @@ class DuckDBSession(
 
         duckdb_v2 = tuple(map(int, duckdb.__version__.split(".")[:2])) >= (2, 0)
         dialect = (_DuckDBV2 if duckdb_v2 else DuckDB)(version=duckdb.__version__)
-        kwargs.setdefault("dialect", dialect)
+        if _is_unversioned_duckdb(kwargs.get("dialect")):
+            # df.sql(dialect="duckdb") asks for DuckDB without saying which release, so the
+            # installed one decides the syntax of the exported SQL.
+            kwargs["dialect"] = dialect
+        else:
+            kwargs.setdefault("dialect", dialect)
         generated_sql = super()._to_sql(sql, **kwargs)
         if duckdb_v2 and " -> " in generated_sql:
             # Older SQLGlot generators insert some lambdas after lambda_sql has run.

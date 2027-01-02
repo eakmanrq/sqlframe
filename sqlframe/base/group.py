@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 import typing as t
 
+from sqlglot import exp
+
 from sqlframe.base.operations import Operation, group_operation, nested_operation, operation
 
 if sys.version_info >= (3, 11):
@@ -17,6 +19,25 @@ if t.TYPE_CHECKING:
     from sqlframe.base.session import DF
 else:
     DF = t.TypeVar("DF")
+
+
+def _collect_wrapper_aggregate(column_expression: exp.Expr) -> t.Optional[exp.ArrayAgg]:
+    """The ARRAY_AGG inside the wrapper SQLFrame adds to a DuckDB collect, when that is what this is.
+
+    collect_list/collect_set are exported as COALESCE(<array_agg>, []) so an empty aggregate becomes
+    an empty array, and a boolean argument adds an ARRAY_COMPACT inside that coalesce. A pivot only
+    accepts a bare aggregate, so the wrapper is recognized exactly here. A coalesce the caller wrote
+    is not a wrapper, and keeps its own fallback.
+    """
+    if not isinstance(column_expression, exp.Coalesce) or len(column_expression.expressions) != 1:
+        return None
+    empty_array = column_expression.expressions[0]
+    if not isinstance(empty_array, exp.Array) or empty_array.expressions:
+        return None
+    inner = column_expression.this
+    if isinstance(inner, exp.ArrayCompact):
+        inner = inner.this
+    return inner if isinstance(inner, exp.ArrayAgg) else None
 
 
 # https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select-groupby.html
@@ -109,15 +130,10 @@ class _BaseGroupedData(t.Generic[DF]):
             for agg_col in cols:
                 # Extract the column being aggregated from the aggregation function
                 # For example, from SUM(earnings), we want to extract 'earnings'
-                agg_expression = agg_col.column_expression
-                if isinstance(agg_expression, exp.Coalesce) and isinstance(
-                    agg_expression.this, exp.ArrayCompact
-                ):
-                    agg_expression = agg_expression.this.this
-                if isinstance(agg_expression, exp.Coalesce) and isinstance(
-                    agg_expression.this, exp.AggFunc
-                ):
-                    agg_expression = agg_expression.this
+                agg_expression = (
+                    _collect_wrapper_aggregate(agg_col.column_expression)
+                    or agg_col.column_expression
+                )
                 if isinstance(agg_expression, exp.AggFunc) and agg_expression.this:
                     aggregated = agg_expression.this
                     if isinstance(aggregated, exp.Distinct):
@@ -135,20 +151,12 @@ class _BaseGroupedData(t.Generic[DF]):
             compacted_aliases = set()
             for agg_col in cols:
                 column_expression = agg_col.column_expression
-                if (
-                    isinstance(column_expression, exp.Coalesce)
-                    and isinstance(column_expression.this, exp.ArrayCompact)
-                    and isinstance(column_expression.this.this, exp.AggFunc)
-                ):
-                    column_expression = column_expression.this.this
-                    compacted_aliases.add(agg_col.alias_or_name)
-                elif isinstance(column_expression, exp.Coalesce) and isinstance(
-                    column_expression.this, exp.AggFunc
-                ):
-                    # collect_list/collect_set come wrapped in a coalesce that turns a null
-                    # aggregate into an empty array. A pivot only accepts a bare aggregate, so
-                    # pivot on the aggregate and coalesce the pivoted columns instead.
-                    column_expression = column_expression.this
+                # A collect comes wrapped in a coalesce that turns a null aggregate into an empty
+                # array. A pivot only accepts a bare aggregate, so pivot on the aggregate and
+                # coalesce the pivoted columns instead.
+                collect_aggregate = _collect_wrapper_aggregate(column_expression)
+                if collect_aggregate is not None:
+                    column_expression = collect_aggregate
                     compacted_aliases.add(agg_col.alias_or_name)
                 if isinstance(column_expression, exp.AggFunc):
                     # Clone the aggregation function
@@ -220,7 +228,13 @@ class _BaseGroupedData(t.Generic[DF]):
                         )
                     elif self.session._is_duckdb:
                         # DuckDB always respects the alias if if num_cols == 1
-                        new_col = exp.column(f"{original_name}_{agg_col.expression.alias_or_name}")
+                        suffix = agg_col.expression.alias_or_name
+                        new_col = exp.column(f"{original_name}_{suffix}")
+                        # With more than one aggregation the value alone no longer names the
+                        # column, so the aggregate suffix stays on the output.
+                        pivoted_name = (
+                            original_name if len(cols) == 1 else f"{original_name}_{suffix}"
+                        )
                         if agg_col.alias_or_name in compacted_aliases:
                             # DuckDB ignores a FILTER inside a PIVOT, so the nulls are dropped
                             # from the pivoted array here, and a group with no matching row
@@ -229,9 +243,9 @@ class _BaseGroupedData(t.Generic[DF]):
                                 this=exp.ArrayCompact(this=new_col.copy()),
                                 expressions=[exp.Array()],
                             )
-                            new_col = exp.alias_(new_col, original_name)
+                            new_col = exp.alias_(new_col, pivoted_name)
                         elif len(cols) == 1:
-                            new_col = exp.alias_(new_col, original_name)
+                            new_col = exp.alias_(new_col, pivoted_name)
                     else:
                         new_col = (
                             exp.column(original_name)
