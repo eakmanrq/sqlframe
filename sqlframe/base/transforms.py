@@ -2190,7 +2190,7 @@ def _positional_pivot_outputs(
         next_scope = _single_pivot_consumer(owner)
         if not next_scope:
             break
-        owner, _ = next_scope
+        owner = next_scope[0]
     # A second star over the same CTE repeats even its unique labels.
     # Encode those too when no consumer names them explicitly.
     root = pivot.find_ancestor(exp.CTE)
@@ -2546,13 +2546,15 @@ def _filtered_pivot_barriers(query: exp.Expr) -> t.List[t.Tuple[exp.Select, exp.
 
 def _single_pivot_consumer(
     query: exp.Select, *, positional: bool = False
-) -> t.Optional[t.Tuple[exp.Select, str]]:
-    """Follow a projection through a derived table or a single-use, nonrecursive CTE."""
+) -> t.Optional[t.Tuple[exp.Select, str, t.List[str]]]:
+    """Find the sole reader and any positional names it sees."""
     ref = query.parent
+    columns: t.List[str] = []
     if isinstance(ref, exp.CTE) and ref.parent is not None and not ref.parent.args.get("recursive"):
         root = ref.parent.parent
-        if not root or (ref.alias_column_names and not positional):
+        if not root:
             return None
+        columns = ref.alias_column_names
         uses = [t for t in root.find_all(exp.Table) if not t.db and t.name == ref.alias]
         if len(uses) != 1 or uses[0].find_ancestor(exp.CTE) is ref:
             return None
@@ -2561,10 +2563,14 @@ def _single_pivot_consumer(
         isinstance(ref, (exp.Table, exp.Subquery))
         and isinstance(ref.parent, exp.From)
         and isinstance(ref.parent.parent, exp.Select)
-        and not ref.alias_column_names
         and not ref.args.get("pivots")
     ):
-        return ref.parent.parent, ref.alias_or_name
+        if columns and ref.alias_column_names:
+            return None
+        columns = columns or ref.alias_column_names
+        if columns and not positional:
+            return None
+        return ref.parent.parent, ref.alias_or_name, columns
     return None
 
 
@@ -3268,7 +3274,11 @@ def _pivot_group_predicate(
         shared = None if consumer or barrier else _shared_pivot_key(owner)
         if not consumer and not shared:
             break
-        positional = owner.parent.alias_column_names if isinstance(owner.parent, exp.CTE) else []
+        positional = (
+            consumer[2]
+            if consumer
+            else (owner.parent.alias_column_names if isinstance(owner.parent, exp.CTE) else [])
+        )
         if positional and (owner.is_star or len(positional) != len(owner.expressions)):
             break
         passthrough = {}
@@ -3290,7 +3300,7 @@ def _pivot_group_predicate(
             if aliases.get(shared_key, shared_key) in excluded:
                 break
         elif consumer:
-            owner, relation = consumer
+            owner, relation, _ = consumer
     return exp.and_(*predicates) if predicates else None
 
 
@@ -3687,9 +3697,14 @@ def _checked_pivot_sums(
 
 
 def _pivot_used_outputs(
-    query: exp.Select, names: t.Set[str], *, keys: t.Optional[t.Set[str]], all_keys: bool = True
+    query: exp.Select,
+    columns: t.Sequence[str],
+    *,
+    keys: t.Optional[t.Set[str]],
+    all_keys: bool = True,
 ) -> t.Set[str]:
     """Follow only plain projections with one reader, including column aliases."""
+    names = set(columns)
     if query.args.get("joins"):
         return names
     projections = query.expressions
@@ -3711,6 +3726,7 @@ def _pivot_used_outputs(
         all_keys = all_keys and keys is not None and keys <= remap.keys()
         keys = {remap[k] for k in keys} if all_keys and keys is not None else None
     used: t.Set[str] = set()
+    width = None
     if (
         len(aliases) == len(projections)
         and not any(query.args.get(k) for k in ("group", "having", "qualify", "windows"))
@@ -3721,14 +3737,34 @@ def _pivot_used_outputs(
                 isinstance(item.unalias(), exp.Column) and not item.is_star for item in projections
             )
         )
-        and (reader := _single_pivot_consumer(query)) is not None
+        and (reader := _single_pivot_consumer(query, positional=True)) is not None
     ):
+        projected = columns if plain_star else list(aliases)
+        renamed = [name.lower() for name in reader[2]]
+        if renamed:
+            if len(set(renamed)) != len(renamed) or len(set(projected)) != len(projected):
+                return names
+            # Spark requires a complete list. A late star can hide grouping
+            # fields before the buckets. Check the width at bind time since
+            # DuckDB alone accepts partial lists, shifting the positions.
+            prefix = len(renamed) - len(projected)
+            if plain_star and all_keys and keys is None and prefix >= 0:
+                width = len(renamed)
+                keys = set(renamed[:prefix])
+            elif prefix:
+                return names
+            elif keys is not None:
+                keys = {new for old, new in zip(projected, renamed) if old in keys}
         wanted = _pivot_used_outputs(
             reader[0],
-            names if plain_star else set(aliases),
+            renamed or projected,
             keys=keys,
             all_keys=all_keys,
         )
+        if renamed:
+            wanted = {
+                old for old, new in zip(projected, renamed[-len(projected) :]) if new in wanted
+            }
         if plain_star:
             used.update(wanted)
             projections = []
@@ -3752,6 +3788,12 @@ def _pivot_used_outputs(
                 used.add(name)
                 if root is order and name in aliases:
                     used.add(aliases[name].unalias().name.lower())
+    if width is not None:
+        # ROW comparison checks arity during binding. The constant arm
+        # makes the comparison unnecessary at execution, even for NULLs.
+        actual = exp.Anonymous(this="ROW", expressions=[exp.Columns(this=exp.Star(), unpack=True)])
+        expected = exp.Anonymous(this="ROW", expressions=[exp.null() for _ in range(width)])
+        query.where(exp.or_(exp.true(), actual.eq(expected)), copy=False)
     return used & names
 
 
@@ -3858,14 +3900,23 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     entries = _pivot_value_entries_with_consts(pivot)
     if entries is None:
         return
-    outputs = [
-        {_pivot_public_name(pivot, item, label).lower() for _, label, _ in entries[1]}
+    # A star emits the implicit grouping fields, then each bucket's
+    # aggregates in declaration order. Retain that order through renames.
+    buckets = [
+        _pivot_public_name(pivot, item, label).lower()
+        for _, label, _ in entries[1]
         for item in expressions
     ]
-    names = set().union(*outputs)
+    outputs = [set(buckets[i :: len(expressions)]) for i in range(len(expressions))]
+    names = set(buckets)
     known = pivot.meta.get("spark_group_types")
-    keys = set(known) - {c.name.lower() for c in inputs} if known else None
-    used = _pivot_used_outputs(owner, names, keys=keys) if owner is not None else names
+    inputs_used = {c.name.lower() for c in inputs}
+    groups = [name for name in known or () if name not in inputs_used]
+    used = (
+        _pivot_used_outputs(owner, groups + buckets, keys=set(groups) if known else None)
+        if owner is not None
+        else names
+    )
     checked = {i for i in sums.union(casts) if outputs[i] & used}
     if not checked:
         return
@@ -3949,7 +4000,7 @@ def _group_strict_pivot_cast(pivot: exp.Pivot) -> None:
     ).from_(source)
     aggregated.set("group", exp.Group(all=True))
 
-    excluded = names | {c.name.lower() for c in inputs}
+    excluded = names | inputs_used
     bounds = {}
     projected = []
     for index, item in enumerate(list(pivot.expressions)):
