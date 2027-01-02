@@ -79,6 +79,24 @@ def test_unix_timestamp_milliseconds(session, value, expected, function):
     assert result == expected
 
 
+@pytest.mark.parametrize("optimize", [None, False, True])
+def test_unix_timestamp_after_parsing(session, optimize):
+    if tuple(map(int, duckdb.__version__.split(".")[:2])) < (1, 3):
+        pytest.skip("DuckDB 1.3 or later is required to parse Spark SSS time formats")
+    session.conf.set("spark.sql.session.timeZone", "UTC")
+    df = session.createDataFrame(
+        [("2024-01-02 09:05:06.999",), ("1969-12-31 23:59:58.250",)], ["s"]
+    )
+    ts = F.to_timestamp("s", "yyyy-MM-dd HH:mm:ss.SSS")
+    result = df.select(F.unix_timestamp(ts).alias("a"), F.to_unix_timestamp(ts).alias("b"))
+    if optimize is None:
+        rows = result.collect()
+    else:
+        rows = session._conn.execute(result.sql(dialect="duckdb", optimize=optimize)).fetchall()
+    assert sorted(rows) == [(-1, -1), (1704186306, 1704186306)]
+    assert all(type(value) is int for row in rows for value in row)
+
+
 def test_nested_unix_timestamp_milliseconds(session):
     session.conf.set("spark.sql.session.timeZone", "UTC")
     df = session.sql(

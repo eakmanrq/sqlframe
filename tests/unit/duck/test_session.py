@@ -173,6 +173,7 @@ def test_unix_timestamp_view_columns(default, source):
 def test_native_duckdb_epoch_keeps_fraction():
     session = DuckDBSession.builder.config("sqlframe.input.dialect", "duckdb").getOrCreate()
     assert session.sql("SELECT epoch(TIMESTAMP '2024-01-02 09:05:06.5')").first() == (1704186306.5,)
+    assert session.sql("SELECT epoch(TIMESTAMP '1969-12-31 23:59:58.250')").first() == (-1.75,)
 
 
 @pytest.mark.parametrize("default", ["mysql", "tsql"])

@@ -1464,6 +1464,12 @@ def from_unixtime(col: ColumnOrName, format: t.Optional[str] = None) -> Column:
     )
 
 
+def _duckdb_unix_timestamp(timestamp: t.Optional[ColumnOrName]) -> Column:
+    value = Column.ensure_col(timestamp).cast("timestampntz").column_expression
+    epoch = expression.TimeToUnix(this=value)
+    return Column(expression.Trunc(this=epoch) if timestamp is not None else epoch).cast("bigint")
+
+
 @meta(unsupported_engines="clickhouse")
 def unix_timestamp(
     timestamp: t.Optional[ColumnOrName] = None, format: t.Optional[str] = None
@@ -1483,10 +1489,7 @@ def unix_timestamp(
                 expression.StrToUnix,
                 format=session.format_time(format),
             ).cast("bigint")
-        return Column.invoke_expression_over_column(
-            Column.ensure_col(timestamp).cast("timestampntz"),
-            expression.TimeToUnix,
-        ).cast("bigint")
+        return _duckdb_unix_timestamp(timestamp)
 
     if session._is_postgres or session._is_snowflake or session._is_bigquery:
         timestamp = Column.ensure_col(timestamp).cast("string")
@@ -6467,10 +6470,7 @@ def to_unix_timestamp(
             return Column.invoke_expression_over_column(
                 timestamp, expression.StrToUnix, format=session.format_time(format)
             )
-        return Column.invoke_expression_over_column(
-            Column.ensure_col(timestamp).cast("timestampntz"),
-            expression.TimeToUnix,
-        ).cast("bigint")
+        return _duckdb_unix_timestamp(timestamp)
 
     if format is not None:
         return Column.invoke_expression_over_column(
