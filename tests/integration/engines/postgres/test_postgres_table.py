@@ -3728,6 +3728,26 @@ def test_removed_array_element(session, sent, item):
         ("NOT ({p} = (id + 0L >= id))", [1, 2], [True, True]),
         ("NOT ({p} = (id - 0 >= id))", [1, 2], [True, True]),
         ("NOT ({p} = (id + 1 >= id + 1))", [1, 2], [True, True]),
+        ("NOT ({p}=(CASE WHEN ID>0 THEN TRUE ELSE 'a'='a' END))", [], [False, False]),
+        ("NOT ({p}=(CASE WHEN ID>0 THEN TRUE ELSE 1.0=1.0 END))", [], [False, False]),
+        (
+            "NOT ({p}=(CASE WHEN ID>0 THEN TRUE ELSE CAST('true' AS BOOLEAN) END))",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p}=(CASE WHEN ID>0 THEN TRUE WHEN FALSE THEN FALSE ELSE TRUE END))",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p}=(CASE WHEN ID>0 THEN TRUE WHEN TRUE THEN TRUE ELSE FALSE END))",
+            [1, 2],
+            [True, True],
+        ),
+        ("NOT ({p}=(COALESCE(CAST('true' AS BOOLEAN),ID>0)))", [], [False, False]),
+        ("NOT ({p}=(COALESCE(NULLIF(TRUE,FALSE),ID>0)))", [], [False, False]),
+        ("NOT ({p}=(COALESCE(NULLIF(TRUE,TRUE),ID>0)))", [1, 2], [True, True]),
     ],
 )
 def test_membership_local_constraints(session, sent, predicate, matches, values):

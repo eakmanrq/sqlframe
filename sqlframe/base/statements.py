@@ -900,7 +900,28 @@ def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
         test = _boolean_constant(value.this)
         return None if test is None else not test
     if isinstance(value, exp.Cast) and value.to.is_type(exp.DataType.Type.BOOLEAN):
-        return _boolean_constant(value.this)
+        inner = value.this.unnest()
+        if inner.is_string:
+            text = inner.name.strip().lower()
+            if text in ("true", "t", "yes", "y", "1"):
+                return True
+            if text in ("false", "f", "no", "n", "0"):
+                return False
+        if (integer := _integer_constant(inner)) is not None:
+            return integer != 0
+        return _boolean_constant(inner)
+    if isinstance(value, exp.Nullif):
+        first = _boolean_constant(value.this)
+        second = _boolean_constant(value.expression)
+        if first is not None and (
+            _null_operand(value.expression) or (second is not None and second is not first)
+        ):
+            return first
+    if isinstance(value, exp.Is) and isinstance(value.expression, exp.Null):
+        if _null_operand(value.this):
+            return True
+        if _boolean_constant(value.this) is not None:
+            return False
     if isinstance(value, exp.Coalesce):
         # A non-null constant makes every following argument unreachable.
         # A row-dependent argument can still be NULL, so don't skip it.
@@ -910,7 +931,13 @@ def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
     if isinstance(value, (exp.Case, exp.If)) and (part := _predicate_input(value)):
         return _boolean_constant(part[0])
     if compare := COMPARISONS.get(type(value)):
-        left, right = _integer_constant(value.this), _integer_constant(value.expression)
+        lhs, rhs = value.this.unnest(), value.expression.unnest()
+        if lhs.is_number and rhs.is_number:
+            return compare(lhs.to_py(), rhs.to_py())
+        # Only fold text equality. Ordering belongs to PostgreSQL's collation.
+        if lhs.is_string and rhs.is_string and isinstance(value, (exp.EQ, exp.NEQ)):
+            return compare(lhs.name, rhs.name)
+        left, right = _integer_constant(lhs), _integer_constant(rhs)
         if left is not None and right is not None:
             return compare(left, right)
         a, b = _boolean_constant(value.this), _boolean_constant(value.expression)
@@ -964,6 +991,7 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
             return arm, False
     if isinstance(node, exp.Case):
         default = node.args.get("default")
+        arms = []
         for branch in node.args["ifs"]:
             condition = branch.this
             if _null_operand(condition) or (node.this is not None and _null_operand(node.this)):
@@ -971,17 +999,14 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
             if node.this is not None:
                 condition = exp.EQ(this=node.this.copy(), expression=condition.copy())
             test = _boolean_constant(condition)
+            if test is True:
+                # A terminating WHEN after a dynamic test leaves a CASE
+                # without an ELSE in Spark. It still depends on the row.
+                return None if arms else (branch.args["true"], False)
             if test is None:
-                if default is not None and all(
-                    _same_boolean_result(b.args["true"], default) for b in node.args["ifs"]
-                ):
-                    return default, False
-                break
-            if test:
-                return branch.args["true"], False
-        else:
-            if default is not None:
-                return default, False
+                arms.append(branch.args["true"])
+        if default is not None and all(_same_boolean_result(arm, default) for arm in arms):
+            return default, False
     return None
 
 
@@ -1038,6 +1063,12 @@ def _null_operand(node: exp.Expr) -> bool:
     node = node.unnest()
     while isinstance(node, exp.Cast):
         node = node.this.unnest()
+    if isinstance(node, exp.Nullif):
+        return (
+            _null_operand(node.this)
+            or _boolean_constant(exp.EQ(this=node.this.copy(), expression=node.expression.copy()))
+            is True
+        )
     if isinstance(node, exp.Case):
         arms = [branch.args["true"] for branch in node.args["ifs"]]
         if default := node.args.get("default"):
