@@ -13,7 +13,7 @@ except ImportError:
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.column import Column
-from sqlframe.base.statements import BOUND_UPDATE_INPUT, UNBOUND_UPDATE_COLUMN
+from sqlframe.base.statements import BOUND_UPDATE_INPUT, MERGE_INNER_COLUMN, UNBOUND_UPDATE_COLUMN
 from sqlframe.base.table import (
     DF,
     Clause,
@@ -111,7 +111,11 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
             val.expression.find(exp.Bracket) for _, val in values
         )
         shared = set()
-        if has_lookup and self.session._is_duckdb and len(values) > 1:
+        if (
+            has_lookup
+            and (self.session._is_duckdb or self.session._is_postgres)
+            and len(values) > 1
+        ):
             # Normalization can wrap a shared Column in different aliases.
             # The column references are what binding mutates in place.
             uses = Counter(
@@ -137,7 +141,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                 # outside subqueries, so the statement checker can inspect the function.
                 local_input = (
                     not col_expr.table
-                    and self.session._is_duckdb
+                    and (self.session._is_duckdb or self.session._is_postgres)
                     and col_expr.name in self._columns
                     and not col_expr.find_ancestor(exp.Query, exp.Lambda)
                     and has_lookup
@@ -151,6 +155,12 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                         # working fallback if another lookup is unresolved.
                         col_expr.meta[BOUND_UPDATE_INPUT] = True
                     col_expr.set("table", exp.to_identifier(self_name))
+                elif (
+                    has_lookup and self.session._is_postgres and col_expr.find_ancestor(exp.Select)
+                ):
+                    # Resolve the column in its own subquery. Keep the old binding
+                    # error if this write will not go through the statement checks.
+                    unbound = unbound or col_expr.alias_or_name
                 else:
                     raise ValueError(
                         f"Column `{col_expr.alias_or_name}` does not exist in the table."
@@ -367,6 +377,17 @@ class MergeSupportMixin(_BaseTable, t.Generic[DF]):
                         col_expr.set("table", exp.to_identifier(other_df.latest_cte_name))
 
             for col_expr in val.expression.find_all(exp.Column):
+                if self.session._is_postgres and col_expr.find_ancestor(exp.Select):
+                    if not col_expr.table:
+                        # Remember local names. An affected MERGE resolves them
+                        # in the inner SELECT, not in the outer USING relation.
+                        col_expr.meta[MERGE_INNER_COLUMN] = True
+                    elif col_expr.table not in (
+                        other_df.latest_cte_name,
+                        self.expression.args["from_"].this.alias_or_name,
+                    ):
+                        col_expr.meta[MERGE_INNER_COLUMN] = False
+                        continue
                 if not col_expr.table or col_expr.table == other_df.latest_cte_name:
                     col_expr.set("table", exp.to_identifier(other_name))
                 elif col_expr.table == self.expression.args["from_"].this.alias_or_name:

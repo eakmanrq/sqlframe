@@ -217,6 +217,71 @@ df_employee.write.mode("overwrite").saveAsTable("employee")
 table_employee = session.table("employee")  # This object is of Type PostgresTable
 ```
 
+#### Lookup checks before a write
+
+When SQLFrame corrects an array or JSON lookup in a write, it checks affected conditions and stored
+values against PySpark 4.3.0 behavior. A correction in `WHERE`, a merge source, `ON` or `WHEN` can
+change which rows receive an update or insert. A known mismatch or a function form that SQLFrame
+has not verified for PostgreSQL stops the entire statement before SQLFrame sends the write, even
+in a later assignment or merge clause. The `ValueError` identifies the expression and explains the
+risk. A correction in one assignment triggers checks on the other assignments too. Reads and writes
+without a lookup correction keep their existing behavior.
+
+Array comparisons use the elements in order, independent of the PostgreSQL lower bound. This
+includes both sides of `IN` and `NOT IN`, `COUNT(DISTINCT array_column)`, set operations and
+grouping by a projected alias. An array membership subquery containing only NULLs gives false
+for both `IN` and `NOT IN`. With the same subquery, `NOT (id = 0 OR a IN (...))` is false
+when `id` is positive. The surrounding predicate matters. For example, if `p` is that
+membership test, Spark simplifies `p OR NOT CAST(p AS BOOLEAN)` to true, so
+`NOT COALESCE(p OR NOT CAST(p AS BOOLEAN), FALSE)` stores false and selects no rows.
+An empty subquery gives true for `NOT IN`. Qualify correlated columns
+with a visible relation and list the columns of ambiguous star projections explicitly.
+
+Spark can simplify a filter differently from the same expression in an assignment. For
+a NULL-only membership test `p`, `NOT (p = COALESCE(TRUE, id > 0))` stores false and
+selects no rows. With eligible ids 1 and 2, `(id = 1 AND NOT (p = (id > 0))) OR id = 2`
+selects only id 2 but stores true for both rows. SQLFrame applies the equality only
+within the first branch of that filter.
+
+For a nullable key, a comparison such as `id + 1 < 6` or `id BETWEEN 1 AND 2` can prove
+that `id` is present without fixing its value. Under either guard, adding
+`NOT (p = COALESCE(id >= id, FALSE))` to `WHERE` selects neither of those rows.
+Storing the same expression in a Boolean column writes true for each.
+
+Spark 4.3 rejects subqueries in native `MERGE` conditions and assignments. SQLFrame supports
+array membership subqueries in PostgreSQL merges as an extension. It uses Spark's
+`JOIN ON` behavior for matching, its `WHERE` behavior for action filters and its typed
+`INSERT` behavior for assigned values. A constraint in `ON` does not apply to a separate
+action filter. Evaluating a projected `CASE WHEN` can give a different result from filtering.
+
+Unscaled rounding preserves exact BIGINT inputs. A `round` inside a CASE condition leaves integer
+result branches intact. An in-range whole floating result passes through an exact integer before
+conversion to NUMERIC. For `round(DOUBLE)` the conversion follows the significant digits observed
+with PySpark 4.3.0 on Java 17. For example, rounding a DOUBLE value of `576460752303423616`
+and storing it as NUMERIC gives `576460752303423620` on Java 17 and `576460752303423600` on
+Java 21. For larger values, the conversion uses the binary spacing of the input and decimal
+arithmetic. It is independent of `extra_float_digits`. For example, `1.9342813113834084e25`
+rounds into NUMERIC as `19342813113834083000000000` on the Java 17 reference, one billion
+below the Java 21 value. A rounded DOUBLE NaN or infinity stores
+as NULL in NUMERIC. An explicit `TRY_CAST` of a whole
+rounded value to a narrower NUMERIC returns NULL when it cannot fit.
+
+SQLFrame keeps integer precision in comparisons and arithmetic on the results of `floor`
+and `ceil`. A CASE or COALESCE combining a constructed array with a BIGINT array preserves
+integer elements before comparison or indexing, including in lower-bound checks.
+Scalar text comparisons follow the PostgreSQL collation.
+
+For unscaled `floor` and `ceil`, NaN becomes zero and NULL stays NULL. If a comparison,
+an array or a calculation consumes the result, SQLFrame uses Spark's non-ANSI LONG
+semantics. Infinities and out-of-range values clamp to the nearest signed 64-bit limit.
+Integer arithmetic wraps at each operation. For example, subtracting one from the
+minimum LONG gives the maximum LONG, so `floor(v) - 1 < 0` is false at that minimum.
+Spark with ANSI enabled raises on overflow.
+
+When an assignment stores just `floor(v)` or `ceil(v)`, PostgreSQL keeps its native result
+for infinities and values outside the LONG range. Storing that direct result in an integer
+column can raise a PostgreSQL error during execution and abort an open transaction.
+
 #### Update Statement
 The `update` method of the `Table` class is equivalent to the `UPDATE table_name` statement used in standard `sql`.
 
