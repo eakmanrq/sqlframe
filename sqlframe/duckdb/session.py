@@ -15,6 +15,7 @@ from sqlframe.base.transforms import (
     _filtered_pivot_barriers,
     _is_safe_try_cast,
     _pivot_literal,
+    _restore_positional_names,
     fold_pivot_in_constants,
     lower_pivot_filters_for_legacy_duckdb,
     lower_spark_pivot_first_ignore_nulls,
@@ -199,6 +200,10 @@ class DuckDBSession(
         dialect: t.Optional[Dialect] = None,
         quote_identifiers: bool = True,
     ) -> exp.Expr:
+        # SQLGlot can drop a CTE reference list on merge or expand a
+        # duplicate-name star into two copies of its first column.
+        if any(s.meta.get("spark_positional") for s in expression.find_all(exp.Select)):
+            return expression
         pivots = list(expression.find_all(exp.Pivot))
         numeric = [p for p in pivots if p.meta.get("spark_numeric_values")]
         strict = [
@@ -330,6 +335,16 @@ class DuckDBSession(
 
     def _to_sql(self, sql: t.Union[str, exp.Expr], **kwargs) -> str:
         if isinstance(sql, exp.Expr):
+            # Pivot lowering already restores names on its private DuckDB copy.
+            if (
+                any(s.meta.get("spark_positional") for s in sql.find_all(exp.Select))
+                and not sql.find(exp.Pivot)
+                and isinstance(
+                    Dialect.get_or_raise(kwargs.get("dialect") or self.execution_dialect), DuckDB
+                )
+            ):
+                sql = sql.copy()
+                _restore_positional_names(sql)
             # Qualification expands stars using the original names, but loses
             # the case-sensitive marker when it creates aliases and references.
             generated = {

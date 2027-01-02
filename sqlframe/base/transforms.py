@@ -1865,11 +1865,54 @@ def _pivot_reader_lists(pivot: exp.Pivot) -> t.Iterator[t.Tuple[t.List[str], boo
             yield fields, len(fields) < width or (exact and len(fields) != width)
 
 
-def order_pivot_outputs(
+def _renamed_cte_projections(
+    query: exp.Expr, columns: t.Callable[[exp.Table], t.Iterable[str]]
+) -> t.Iterator[exp.Select]:
+    """Bind a reference list to its own CTE before qualification expands stars."""
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+
+    if not any(table.alias_column_names for table in query.find_all(exp.Table)):
+        return
+    for scope in traverse_scope(query):
+        for ref in scope.tables:
+            source = scope.sources.get(ref.alias_or_name)
+            fields = ref.alias_column_names
+            if not fields or not isinstance(source, Scope) or not source.outer_columns:
+                continue
+            select = source.expression
+            if (
+                not isinstance(select, exp.Select)
+                or not isinstance(select.parent, exp.CTE)
+                or select.find(exp.Pivot)
+            ):
+                continue
+            # Both lists must span the projection, even when they agree
+            # with each other. A late star must be checked at binding.
+            width = None
+            if not select.is_star:
+                width = len(select.selects)
+            elif len(select.selects) == 1 and not select.args.get("joins"):
+                star = select.selects[0].find(exp.Star)
+                origin = select.args.get("from_")
+                if star and not any(star.args.values()) and origin:
+                    if isinstance(origin.this, exp.Table) and not isinstance(
+                        source.sources.get(origin.this.alias_or_name), Scope
+                    ):
+                        width = len(list(columns(origin.this))) or None
+                    if width is None:
+                        select.meta["spark_star_width"] = len(fields)
+            if len(fields) != len(source.outer_columns) or (
+                width is not None and len(fields) != width
+            ):
+                select.meta["spark_arity_mismatch"] = True
+            yield select
+
+
+def preserve_positional_outputs(
     query: exp.Expr, original: exp.Expr, columns: t.Callable[[exp.Table], t.Iterable[str]]
 ) -> bool:
-    """Retain duplicate bucket positions instead of expanding a star by name."""
-    positional = []
+    """Retain duplicate field positions instead of expanding a star by name."""
+    positional: t.List[t.Tuple[exp.Expr, t.Set[str]]] = []
     display = {}
     if isinstance(query, exp.Select) and query.find(exp.Pivot):
         _expand_repeated_pivot_readers(query)
@@ -1883,6 +1926,10 @@ def order_pivot_outputs(
     )
     repeated = bool(slots and all(slots) and "*" not in slots and len(set(slots)) != len(slots))
     has_lists = any(alias.columns for alias in query.find_all(exp.TableAlias))
+    if has_lists:
+        for select in _renamed_cte_projections(query, columns):
+            positional.append((select, set()))
+            query.meta["spark_positional_list"] = True
     for pivot, raw in zip(query.find_all(exp.Pivot), original.find_all(exp.Pivot)):
         if not pivot.meta.get("spark_numeric_values") or len(raw.fields) != 1:
             continue
@@ -1958,8 +2005,8 @@ def order_pivot_outputs(
     prefix = "__sqlframe_bucket_"
     while any(name.startswith(prefix) for name in taken):
         prefix += "_"
-    for pivot, duplicates in positional:
-        pivot.meta["spark_positional"] = (prefix, duplicates)
+    for owner, duplicates in positional:
+        owner.meta["spark_positional"] = (prefix, duplicates)
     # Preserve the spelling of each position independently, even when two
     # aliases differ only in case. The resolver below is case insensitive.
     for current, given in zip(query.find_all(exp.TableAlias), original.find_all(exp.TableAlias)):
@@ -1981,11 +2028,11 @@ def order_pivot_outputs(
                 alias = item.args["alias"]
                 alias.set("this", given_item.alias)
                 alias.meta["case_sensitive"] = True
-    _mark_ambiguous_pivot_columns(query, columns)
+    _mark_ambiguous_positional_columns(query, columns)
     return True
 
 
-def _mark_ambiguous_pivot_columns(
+def _mark_ambiguous_positional_columns(
     query: exp.Expr, columns: t.Callable[[exp.Table], t.Iterable[str]]
 ) -> None:
     """Resolve duplicate names while all public sources are still visible.
@@ -2286,12 +2333,17 @@ def _positional_pivot_outputs(
     ]
 
 
-def _restore_pivot_names(query: exp.Expr) -> None:
+def _restore_positional_names(query: exp.Expr) -> None:
     """Only the result boundary may safely expose duplicate column names."""
     if not isinstance(query, exp.Select):
         return
-    for pivot in query.find_all(exp.Pivot):
-        if info := pivot.meta.get("spark_positional"):
+    for select in query.find_all(exp.Select):
+        if select.meta.get("spark_arity_mismatch"):
+            select.where(_pivot_binding_error("ASSIGNMENT_ARITY_MISMATCH"), copy=False)
+        elif width := select.meta.get("spark_star_width"):
+            _check_star_width(select, width)
+    for owner in query.find_all(exp.Pivot, exp.Select):
+        if info := owner.meta.get("spark_positional"):
             for ident in query.find_all(exp.Identifier):
                 if (position := ident.meta.get("spark_duplicate_position")) is not None:
                     ident.set("this", f"{info[0]}{position}_{ident.name}{info[0]}")
@@ -3865,12 +3917,16 @@ def _pivot_used_outputs(
                 if root is order and name in aliases:
                     used.add(aliases[name].unalias().name.lower())
     if width is not None:
-        # ROW comparison checks arity during binding. The constant arm
-        # makes the comparison unnecessary at execution, even for NULLs.
-        actual = exp.Anonymous(this="ROW", expressions=[exp.Columns(this=exp.Star(), unpack=True)])
-        expected = exp.Anonymous(this="ROW", expressions=[exp.null() for _ in range(width)])
-        query.where(exp.or_(exp.true(), actual.eq(expected)), copy=False)
+        _check_star_width(query, width)
     return used & names
+
+
+def _check_star_width(query: exp.Select, width: int) -> None:
+    # ROW comparison checks arity during binding. The constant arm
+    # makes the comparison unnecessary at execution, even for NULLs.
+    actual = exp.Anonymous(this="ROW", expressions=[exp.Columns(this=exp.Star(), unpack=True)])
+    expected = exp.Anonymous(this="ROW", expressions=[exp.null() for _ in range(width)])
+    query.where(exp.or_(exp.true(), actual.eq(expected)), copy=False)
 
 
 def _pivot_aggregate_cast(body: exp.Expr, checked_sum: bool) -> t.Optional[exp.Cast]:
@@ -4155,7 +4211,7 @@ def fold_pivot_in_constants(
     for DuckDB SQL generation (never called on the shared input AST, so Spark exports stay intact).
     """
     if not only_truncating_int_casts:
-        _restore_pivot_names(expression)
+        _restore_positional_names(expression)
         protected = set()
         for barrier, where in _filtered_pivot_barriers(expression):
             # Even with LIMIT intact, DuckDB can discard its whole input by
