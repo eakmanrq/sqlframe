@@ -3874,6 +3874,111 @@ def test_removed_array_element(session, sent, item):
         ("((id = 1 OR ABS(-1) = 2) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
         ("((id = 1 OR 1 IS NULL) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
         ("((id = 1 OR 1 NOT IN (1, 2)) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        # Fold impossible alternatives before intersecting the constraints.
+        # A viable alternative can keep the comparison row-dependent.
+        (
+            "(id > 0 OR (id = 6 AND ABS(-1) = 2)) AND NOT ({p} = COALESCE(id >= id, FALSE))",
+            [],
+            [True, True],
+        ),
+        (
+            "(id > 0 OR (id = -6 AND ABS(-1) = 1)) AND NOT ({p} = COALESCE(id >= id, FALSE))",
+            ([1, 2], []),
+            [True, True],
+        ),
+        (
+            "(n > 0 OR (id = 2 AND ABS(-1) = 2)) AND NOT ({p} = COALESCE(n >= n, FALSE))",
+            [],
+            [True, False],
+        ),
+        (
+            "(n > 0 OR (id = 2 AND ABS(-1) = 1)) AND NOT ({p} = COALESCE(n >= n, FALSE))",
+            [1],
+            [True, False],
+        ),
+        (
+            "(id > 0 OR (id = 6 AND ABS(-1) = 2)) AND NOT ({p} = (id > 0))",
+            [1, 2],
+            [True, True],
+        ),
+        (
+            "(id > 0 OR (id = -6 AND COALESCE(ABS(-1) = 2, n > 0))) AND NOT ({p} = COALESCE(id >= id, FALSE))",
+            [],
+            [True, True],
+        ),
+        (
+            "(id > 0 OR (id = -6 AND IF(n = 1, FALSE, ABS(-1) = 2))) AND NOT ({p} = COALESCE(id >= id, FALSE))",
+            [],
+            [True, True],
+        ),
+        (
+            "(id > 0 OR (id = -6 AND IF(n = 1, TRUE, ABS(-1) = 1))) AND NOT ({p} = COALESCE(id >= id, FALSE))",
+            ([1, 2], []),
+            [True, True],
+        ),
+        ("id / 2 < 3 AND NOT ({p} = COALESCE(id >= id, FALSE))", [], [True, True]),
+        ("id % 3 > 0 AND NOT ({p} = COALESCE(id >= id, FALSE))", [], [True, True]),
+        ("FLOOR(id) < 4 AND NOT ({p} = COALESCE(id >= id, FALSE))", [], [True, True]),
+        ("ARRAY(id)[0] > 0 AND NOT ({p} = COALESCE(id >= id, FALSE))", [], [True, True]),
+        (
+            "ARRAY(2, id)[0] > 0 AND NOT ({p} = COALESCE(id >= id, FALSE))",
+            ([1, 2], []),
+            [True, True],
+        ),
+        ("ROUND(id) < 4 AND NOT ({p} = COALESCE(id >= id, FALSE))", ([1, 2], []), [True, True]),
+        (
+            "NOT ({p} = CASE WHEN ABS(-1) = 2 THEN FALSE WHEN id > 0 THEN TRUE ELSE TRUE END)",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p} = CASE WHEN id > 0 THEN TRUE ELSE CASE WHEN n = 1 THEN TRUE ELSE ABS(-1) = 1 END END)",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p} = COALESCE(CASE WHEN id > 0 THEN TRUE ELSE ABS(-1) = 1 END, FALSE))",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p} = NOT (CASE WHEN id > 0 THEN FALSE ELSE ABS(-1) = 2 END))",
+            [],
+            [False, False],
+        ),
+        ("NOT ({p} = NOT COALESCE(ABS(-1) = 2, id > 0))", [], [False, False]),
+        ("NOT ({p} = (id > 0 OR ABS(-1) = 1))", [], [False, False]),
+        ("NOT ({p} = (id > 0 OR ABS(-1) = 2))", [1, 2], [True, True]),
+        (
+            "NOT ({p} = CASE WHEN id > 0 THEN TRUE WHEN NULL AND n > 0 THEN FALSE ELSE ABS(-1) = 1 END)",
+            [1, 2],
+            [False, False],
+        ),
+        (
+            "{p} = CASE WHEN ABS(-1) = 2 THEN TRUE WHEN id > 0 THEN FALSE ELSE FALSE END",
+            [],
+            [False, False],
+        ),
+        (
+            "{p} = COALESCE(CASE WHEN id > 0 THEN FALSE ELSE ABS(-1) = 2 END, TRUE)",
+            [],
+            [False, False],
+        ),
+        (
+            "{p} = CASE WHEN id > 0 THEN FALSE WHEN ABS(-2) = 2 THEN FALSE ELSE FALSE END",
+            [1, 2],
+            [True, True],
+        ),
+        (
+            "{p} = CASE WHEN COALESCE(ABS(-1) = 2, id > 0) THEN TRUE WHEN id > 0 THEN FALSE ELSE FALSE END",
+            [],
+            [False, False],
+        ),
+        (
+            "{p} = CASE WHEN IF(id > 0, TRUE, ABS(-1) = 1) THEN FALSE ELSE TRUE END",
+            [],
+            [False, False],
+        ),
     ],
 )
 def test_membership_local_constraints(session, sent, predicate, matches, values):
@@ -3941,6 +4046,14 @@ def test_membership_local_constraints(session, sent, predicate, matches, values)
     assert sum(s.startswith(("DELETE", "UPDATE", "MERGE")) for s in sent) == 5
 
 
+PARSED_ARRAY_LAMBDAS = (
+    "transform(a, z -> z + 1)",
+    "transform(array(1), z -> z + 1)",
+    "transform(array(1), z -> 7)",
+    "array(aggregate(a, 0, (acc, z) -> acc + z))",
+)
+
+
 @pytest.mark.parametrize(
     "call",
     [
@@ -3948,6 +4061,7 @@ def test_membership_local_constraints(session, sent, predicate, matches, values)
         "arrays_zip(array(1),array(2))",
         "regexp_extract_all('abc','(a)',1)",
         "split('abc','x')",
+        *PARSED_ARRAY_LAMBDAS,
     ],
 )
 def test_untranslated_predicate(session, sent, call):
@@ -3983,28 +4097,51 @@ def test_untranslated_predicate(session, sent, call):
     )
 
 
-def test_untranslated_later_insert(session, sent):
+@pytest.mark.parametrize(
+    "call",
+    [
+        "map_keys(map(1,1))",
+        *PARSED_ARRAY_LAMBDAS,
+    ],
+)
+def test_untranslated_assignment(session, sent, call):
     session._execute("""
-        CREATE TABLE batches(id INT, a INT[], j JSONB);
-        INSERT INTO batches VALUES (1, ARRAY[30], '[1]'), (2, ARRAY[30], '[1]'), (3, ARRAY[7], '[1]');
-        CREATE TABLE placed(id INT, ba BIGINT[]);
-        INSERT INTO placed VALUES (1, NULL)
+        CREATE TABLE batches(id INT, a INT[], j JSONB, s INT, ba INT[]);
+        INSERT INTO batches(id, a, j) VALUES
+            (1, ARRAY[30], '[1]'), (2, ARRAY[30], '[1]'), (3, ARRAY[7], '[1]');
+        CREATE TABLE placed AS SELECT id, s, ba FROM batches WHERE id = 1
     """)
     t = session.table("batches")
     dst = session.table("placed")
-    check_stopped(
-        session,
-        sent,
-        "placed",
-        lambda: dst.merge(
-            t,
-            dst.id == t.id,
-            [
-                WhenMatched(_array_json_condition(t)).update({"ba": F.array(F.lit(1))}),
-                WhenNotMatched(_array_json_condition(t)).insert(
-                    {"id": t.id, "ba": F.expr("map_keys(map(1,1))")}
-                ),
-            ],
-        ),
-        "for affected stored values",
-    )
+    reason = "for affected stored values"
+    for values in (
+        {"ba": F.expr(call)},
+        {"ba": F.expr(call), "s": F.lit(9)},
+        {"s": F.lit(9), "ba": F.expr(call)},
+    ):
+        check_stopped(
+            session,
+            sent,
+            "batches",
+            lambda: t.update(values, where=_array_json_condition(t)),
+            reason,
+        )
+    for first, last in ((call, "array(2)"), ("array(2)", call)):
+        check_stopped(
+            session,
+            sent,
+            "placed",
+            lambda: dst.merge(
+                t,
+                dst.id == t.id,
+                [
+                    WhenMatched(_array_json_condition(t)).update({"ba": F.expr(first)}),
+                    WhenNotMatched(_array_json_condition(t)).insert(
+                        {"id": t.id, "ba": F.expr(last)}
+                    ),
+                ],
+            ),
+            reason,
+        )
+    t.update({"ba": F.expr("array(2)")}, where=_array_json_condition(t)).execute()
+    assert stored(session, "batches", "id, ba") == [(1, [2]), (2, [2]), (3, None)]

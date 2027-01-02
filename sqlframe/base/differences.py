@@ -1730,9 +1730,7 @@ _VERIFIED_SHARED_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         exp.ArrayAgg,
         exp.ArrayUniqueAgg,
         exp.ArrayFilter,
-        exp.Transform,
         exp.Exists,
-        exp.Reduce,
         exp.Flatten,
         exp.GenerateSeries,
         getattr(exp, "ElementAt", None),
@@ -1766,6 +1764,10 @@ _VERIFIED_DUCKDB_ONLY_FUNCS: t.Tuple[t.Type[exp.Expr], ...] = tuple(
         # Check the expression that actually reaches the generator. In
         # particular the Postgres API lowers split to REGEXP_SPLIT_TO_ARRAY,
         # whereas Spark SQL parsed as RegexpSplit emits REGEXP_SPLIT.
+        # Postgres cannot execute the lambda calls emitted for parsed
+        # transform and aggregate, even when the input array is constant.
+        exp.Transform,
+        exp.Reduce,
         exp.Map,
         exp.VarMap,
         exp.MapKeys,
