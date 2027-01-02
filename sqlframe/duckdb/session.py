@@ -293,6 +293,23 @@ class DuckDBSession(
             # unqualified key ambiguous with a column from the left input.
             if pivot.parent is not None and isinstance(pivot.parent.parent, exp.Join):
                 return expression
+            # A pivot alias introduces a subquery when rendered. Older
+            # optimizers can leave outer columns qualified by its hidden
+            # input name after merging a SELECT * wrapper.
+            owner = pivot.find_ancestor(exp.Select)
+            source = pivot.parent.alias_or_name if pivot.parent else ""
+            if (
+                pivot.alias
+                and source
+                and source != pivot.alias
+                and owner is not None
+                and not owner.args.get("joins")
+                and any(
+                    col.table == source and col.find_ancestor(exp.Pivot, exp.Select) is owner
+                    for col in owner.find_all(exp.Column)
+                )
+            ):
+                return expression
             pivot.fields[0].set(
                 "expressions", [v.copy() for v in pivot.meta["spark_numeric_values"]]
             )

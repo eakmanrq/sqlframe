@@ -21,7 +21,7 @@ from prettytable import PrettyTable
 from sqlglot import Dialect, maybe_parse
 from sqlglot import expressions as exp
 from sqlglot import lineage as sqlglot_lineage
-from sqlglot.helper import ensure_list, flatten, seq_get
+from sqlglot.helper import ensure_list, find_new_name, flatten, seq_get
 from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
@@ -433,6 +433,11 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         if views:
             aliases.update(find_lambda_names(expression))
 
+        # Dialect conversion can lift nested definitions into one WITH,
+        # both during import and when exporting Spark SQL. Deduplicate
+        # within each scope, but allocate names across the statement.
+        assigned = {identifier.name for identifier in view_names.values()}
+
         def hash_cte(cte: exp.CTE) -> str:
             # The import pass assigned a distinct alias to each definition.
             # Keep that identity when identical SQL can produce different
@@ -482,8 +487,12 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         hashed_name = seen_hashes.get(cte_hash)
                         if hashed_name is None:
                             old_identifier = cte.args["alias"].this
+                            name = cte_hash
+                            if self.session._is_duckdb:
+                                name = find_new_name(assigned, name)
+                                assigned.add(name)
                             hashed_name = exp.to_identifier(
-                                cte_hash, quoted=old_identifier.args["quoted"]
+                                name, quoted=old_identifier.args["quoted"]
                             )
                             seen_hashes[cte_hash] = hashed_name
                             cte.args["alias"].set("this", hashed_name.copy())
