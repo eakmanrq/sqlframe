@@ -1836,6 +1836,13 @@ def _pivot_reader_lists(pivot: exp.Pivot) -> t.Iterator[t.Tuple[t.List[str], boo
             width, exact = len(select.selects), True
         else:
             break
+        # Both lists rename the same slots. Even for an unknown grouping
+        # width, unequal list lengths cannot both be valid.
+        if isinstance(select.parent, exp.CTE) and select.parent.alias_column_names:
+            width_from_cte = len(select.parent.alias_column_names)
+            if width_from_cte != len(reader[2]):
+                yield reader[2], True
+                break
         select, _, fields = reader
         if fields:
             yield fields, len(fields) < width or (exact and len(fields) != width)
@@ -2001,9 +2008,14 @@ def _mark_ambiguous_pivot_columns(
                         for i, field in enumerate(relation.args["alias"].columns):
                             if field.name.lower() in names[key]:
                                 field.meta["spark_duplicate_position"] = i
-                    if exposed.get(source) or names[key]:
-                        # SQLGlot cannot expand a star by duplicate name
-                        # when transferring the explicit positional list.
+                    if (
+                        exposed.get(source)
+                        or names[key]
+                        or (ref.alias_column_names and source.outer_columns)
+                    ):
+                        # Expanding a star by duplicate name loses positions.
+                        # Qualification can also insert a derived table between
+                        # two lists, hiding the final names from demand analysis.
                         query.meta["spark_positional_list"] = True
                 else:
                     fields[key] = outputs.get(source)
@@ -2608,9 +2620,9 @@ def _single_pivot_consumer(
         and isinstance(ref.parent.parent, exp.Select)
         and not ref.args.get("pivots")
     ):
-        if columns and ref.alias_column_names:
-            return None
-        columns = columns or ref.alias_column_names
+        # The reference list replaces the definition's labels by position.
+        # Only the last names are visible to this reader.
+        columns = ref.alias_column_names or columns
         if columns and not positional:
             return None
         return ref.parent.parent, ref.alias_or_name, columns
