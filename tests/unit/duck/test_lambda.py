@@ -1,8 +1,11 @@
 import duckdb
 import pytest
 
+from sqlframe.base.mixins.table_mixins import MergeSupportMixin
+from sqlframe.base.table import WhenMatched, WhenNotMatched
 from sqlframe.duckdb import DuckDBSession
 from sqlframe.duckdb import functions as F
+from sqlframe.duckdb.table import DuckDBTable
 from tests.lambda_cases import CASES, Functions, assert_rows
 
 
@@ -96,6 +99,15 @@ def test_struct_of_parameter_named_like_table(session):
     assert_rows(session, result, [([(1,), (2,)], [(1,), (2,)])])
 
 
+def test_update_with_lambda(session):
+    session._conn.execute("CREATE TABLE t AS SELECT 1 AS id, 10 AS x, [1, 2] AS a")
+    df = session.table("t")
+
+    df.update({"x": df.x + F.size(F.filter(df.a, lambda x: x < df.x))}).execute()
+
+    assert session._conn.execute("SELECT * FROM t").fetchall() == [(1, 12, [1, 2])]
+
+
 def test_delete_with_lambda_parameter_named_like_table(session):
     session._conn.execute("CREATE TABLE item AS SELECT 5 AS price, [{'price': 1}] AS items")
     df = session.table("item")
@@ -121,6 +133,14 @@ def lookup_table(session):
 @pytest.mark.parametrize(
     "value, expected",
     [
+        (lambda df: F.filter(df.a, lambda v: v > 3)[0], 4),
+        (lambda df: F.transform(df.a, lambda v: v * 2)[0], 6),
+        (lambda df: F.filter(df.lists, lambda v: v[0] > 1)[0][0], 5),
+        (lambda df: F.size(F.filter(df.lists, lambda v: v[0] > 1)) + 0, 1),
+        (lambda df: F.size(F.filter(df.maps, lambda v: v[1] == "uno")) + 0, 1),
+        # The parameter is also a column.
+        (lambda df: F.size(F.filter(df.lists, lambda x: x[0] < df.x)) + 0, 2),
+        # Without a lambda
         (lambda df: df.a[0], 3),
         (lambda df: F.concat(df.a, F.array(F.lit(5), F.lit(6)))[2], 5),
         (lambda df: F.length(df.maps[0][2]) + 0, 3),
@@ -156,3 +176,66 @@ def test_lookup_in_condition_of_update_and_delete(session, lookup_table, where):
 
     lookup_table.delete(where(lookup_table)).execute()
     assert session._conn.execute("SELECT id FROM t").fetchall() == [(2,)]
+
+
+@pytest.fixture
+def merge_session(session, monkeypatch):
+    if duckdb.__version__ < "1.4":
+        pytest.skip("MERGE needs DuckDB 1.4")
+
+    class MergeTable(MergeSupportMixin, DuckDBTable):
+        _merge_supported_clauses = [WhenMatched, WhenNotMatched]
+        _merge_support_star = True
+
+    monkeypatch.setattr(DuckDBSession, "_table", MergeTable)
+    return session
+
+
+@pytest.mark.parametrize(
+    "column, value, expected",
+    [
+        ("a", lambda df, a: F.transform(a, lambda x: x + df.x), (1, 10, [17, 18])),
+        # The parameters are also the aliases of the joined DataFrames.
+        (
+            "x",
+            lambda df, a: F.filter(F.transform(a, lambda p: p * 2), lambda q: q > 14)[0] + 0,
+            (1, 16, [1, 2]),
+        ),
+    ],
+)
+def test_merge_with_lambda(merge_session, column, value, expected):
+    session = merge_session
+    session._conn.execute("CREATE TABLE t AS SELECT 1 AS id, 10 AS x, [1, 2] AS a")
+    p = session.createDataFrame([(1, 100, [7, 8])], ["id", "x", "a"]).alias("p")
+    q = session.createDataFrame([(1,)], ["id"]).alias("q")
+    df, source = session.table("t"), p.join(q, "id")
+
+    clause = WhenMatched().update({column: value(df, source.a)})
+    df.merge(source, df.id == source.id, [clause]).execute()
+
+    assert session._conn.execute("SELECT * FROM t").fetchall() == [expected]
+
+
+def test_merge_with_lookup(merge_session):
+    session = merge_session
+    session._conn.execute(
+        "CREATE TABLE t AS SELECT 1 AS id, 10 AS x, [3, 4] AS a, MAP {1: 'uno'} AS m "
+        "UNION ALL SELECT 2, 20, [5, 6], MAP {1: 'dos'}"
+    )
+    df = session.table("t")
+    source = session.createDataFrame([([3, 7], {1: "uno"}), ([8, 9], {1: "tres"})], ["a", "names"])
+    source = source.select("a", "names", F.col("a")[1].alias("last"))
+
+    # SQLFrame doesn't know `rowid`.
+    condition = (source.a[1] == 7) & F.expr("t.rowid = 0 AND names[1] = 'uno'")
+    clauses = [
+        WhenMatched(condition).update({"x": F.filter(source.a, lambda v: v > df.a[1])[0]}),
+        WhenNotMatched(condition=source.names[1] == "tres").insert(
+            {"id": source.a[0], "x": source.last}
+        ),
+    ]
+    on = (df.m[1] == source.names[1]) & (df.a[0] == source.a[0])
+    df.merge(source, on, clauses).execute()
+
+    rows = session._conn.execute("SELECT id, x FROM t ORDER BY id").fetchall()
+    assert rows == [(1, 7), (2, 20), (8, 9)]

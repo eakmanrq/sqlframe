@@ -13,6 +13,7 @@ except ImportError:
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.column import Column
+from sqlframe.base.lambdas import has_lambda_parameter, is_lambda_parameter
 from sqlframe.base.statements import BOUND_UPDATE_INPUT, MERGE_INNER_COLUMN, UNBOUND_UPDATE_COLUMN
 from sqlframe.base.table import (
     DF,
@@ -47,6 +48,24 @@ def ensure_cte(func: t.Callable[P, T]) -> t.Callable[P, T]:
 
     wrapper.__wrapped__ = func
     return wrapper  # type: ignore[return-value]
+
+
+def _check_lambdas(value: exp.Expr, session: t.Any) -> None:
+    """
+    Refuse a value that DuckDB would compute differently than Spark, before it is stored.
+
+    DuckDB counts the positions that a lambda gets from 1, and SQLFrame leaves out the initial value
+    of aggregate and the comparator of array_sort there. All of these lambdas have two parameters.
+    """
+    if (
+        session._is_duckdb
+        and has_lambda_parameter(value)
+        and any(len(lambda_.expressions) > 1 for lambda_ in value.find_all(exp.Lambda))
+    ):
+        raise ValueError(
+            "On DuckDB, a stored value can't use a lambda with several parameters, such as "
+            "`lambda x, i: x + i`, because the result can be different from Spark's."
+        )
 
 
 class _BaseTableMixins(_BaseTable, t.Generic[DF]):
@@ -136,7 +155,10 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                 raise ValueError(f"Can only update one a single column at a time.")
             key = key_expr[0].alias_or_name
 
+            _check_lambdas(val_column.expression, self.session)
             for col_expr in val_column.expression.find_all(exp.Column):
+                if is_lambda_parameter(col_expr):
+                    continue
                 # F.expr("sin(v)") leaves v unqualified. Bind only real target columns,
                 # outside subqueries, so the statement checker can inspect the function.
                 local_input = (
@@ -154,6 +176,20 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                         # Parsed SQL used to fail binding here. It has no
                         # working fallback if another lookup is unresolved.
                         col_expr.meta[BOUND_UPDATE_INPUT] = True
+                    col_expr.set("table", exp.to_identifier(self_name))
+                elif (
+                    has_lookup
+                    and self.session._is_duckdb
+                    and not col_expr.table
+                    and col_expr.name in self._columns
+                    and not col_expr.find_ancestor(exp.Query)
+                    and (scope := col_expr.find_ancestor(exp.Lambda)) is not None
+                    and len(scope.expressions) == 1
+                    and scope.expressions[0].name.lower() != col_expr.name.lower()
+                ):
+                    # A SQL lambda can capture a target column. Check the capture
+                    # in the scope of the write, keeping the old error otherwise.
+                    unbound = unbound or col_expr.name
                     col_expr.set("table", exp.to_identifier(self_name))
                 elif (
                     has_lookup and self.session._is_postgres and col_expr.find_ancestor(exp.Select)
@@ -367,6 +403,7 @@ class MergeSupportMixin(_BaseTable, t.Generic[DF]):
 
             val = self._ensure_and_normalize_col(val)
             val = self._ensure_and_normalize_cols(val, other_df.expression)[0]
+            _check_lambdas(val.expression, self.session)
             if self.branch_id == other_df.branch_id:
                 other_df_unique_uuids = other_df.known_uuids - self.known_uuids
                 for col_expr in val.expression.find_all(exp.Column):
@@ -377,6 +414,8 @@ class MergeSupportMixin(_BaseTable, t.Generic[DF]):
                         col_expr.set("table", exp.to_identifier(other_df.latest_cte_name))
 
             for col_expr in val.expression.find_all(exp.Column):
+                if is_lambda_parameter(col_expr):
+                    continue
                 if self.session._is_postgres and col_expr.find_ancestor(exp.Select):
                     if not col_expr.table:
                         # Remember local names. An affected MERGE resolves them

@@ -60,7 +60,7 @@ from sqlframe.base.differences import (
 )
 from sqlframe.base.lambdas import (
     had_ambiguous_parameter,
-    is_lambda_parameter,
+    has_lambda_parameter,
     rename_ambiguous_parameters,
 )
 from sqlframe.base.transforms import (
@@ -265,6 +265,18 @@ def _get_conditions(statement: exp.Expr) -> t.List[exp.Expr]:
     conditions = [where and where.this, statement.args.get("using"), statement.args.get("on")]
     conditions += [clause.args.get("condition") for clause in statement.find_all(exp.When)]
     return [condition for condition in conditions if condition]
+
+
+def stores_lambda(statement: exp.Expr) -> bool:
+    """Include parsed, indexed transforms whose rounded result needs an exact type."""
+    return any(
+        has_lambda_parameter(value)
+        or any(
+            isinstance(lookup.this.unnest(), exp.Transform) and _indexed_values(lookup)
+            for lookup in value.find_all(exp.Bracket)
+        )
+        for value in _get_values(statement)
+    )
 
 
 # The names in the copy that is used to find types are ready, so SQLGlot must not change them again.
@@ -2510,18 +2522,6 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         return prepared  # It counts from 0 like Spark.
 
     lookups = list(prepared.find_all(exp.Bracket))
-    if session._is_duckdb and lookups and isinstance(prepared, exp.Merge):
-        # A MERGE qualifies stored columns against USING. A lambda variable
-        # still belongs to its binder, even if the source has the same name.
-        for value in _get_values(prepared):
-            for column in value.find_all(exp.Column):
-                if column.table and is_lambda_parameter(column):
-                    if any(len(fn.expressions) > 1 for fn in value.find_all(exp.Lambda)):
-                        raise _refuse(
-                            "DuckDB counts lambda positions from one. Cannot verify a stored "
-                            "lambda with several parameters against Spark."
-                        )
-                    column.set("table", None)
     for lookup in lookups:
         # DuckDB doesn't need them for these.
         if not (session._is_duckdb and isinstance(lookup.this, (exp.Case, exp.Cast))):
@@ -2538,7 +2538,8 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     )
     # These statements failed or were wrong before, so there is no earlier result to keep.
     is_new = (
-        rounded_elements
+        stores_lambda(statement)
+        or rounded_elements
         # Binding a local SQL input requires checking that write. It
         # cannot resolve a different, still unbound column in the UPDATE.
         or (

@@ -1286,6 +1286,237 @@ def test_merge_with_known_and_unknown_type(session, unknown):
     assert stored(session, "orders2") == [(1, expected), (2, "0"), (3, "0")]
 
 
+ONES = lambda p: p[1] == "one"
+
+
+@pytest.mark.parametrize(
+    "table, value, expected",
+    [
+        ("orders2", lambda t: F.size(F.filter(t["ms"], ONES)) + 5, 6),
+        ("Orders", lambda t: F.size(F.filter(t["ms"], ONES)) + 5, 6),
+        # Positions in the lambda and next to it
+        ("orders2", lambda t: F.length(F.transform(t["ms"], lambda p: p[1])[0]) + 5, 8),
+        ("orders2", lambda t: F.size(F.filter(t["ms"], ONES)) + F.length(t["a"][1]), 4),
+        # Positions from a parameter or a column start at 0 too.
+        (
+            "orders2",
+            lambda t: F.size(F.filter(F.array(t["x"], t["id"]), lambda p: t["a"][p] == "two")) + 5,
+            6,
+        ),
+        ("orders2", lambda t: F.size(F.filter(t["a"], lambda p: t["a"][t["x"]] == p)) + 5, 6),
+        # There is no element before the first one.
+        ("orders2", lambda t: F.size(F.filter(t["a"], lambda p: t["a"][t["x"] - 2] == p)) + 5, 5),
+        # element_at() starts at 1 for both.
+        (
+            "orders2",
+            lambda t: F.size(F.filter(t["a"], lambda p: F.element_at(t["m"], 1) == p)) + 0,
+            1,
+        ),
+        (
+            "orders2",
+            lambda t: F.size(F.filter(F.array(t["s"]), lambda p: p["m"][1] == "one")) + 5,
+            6,
+        ),
+        # These casts, substrings and divisions are the same in Spark.
+        ("lists", lambda t: F.transform(t["f"], lambda v: F.floor(v).cast("int"))[0] + 5, 8),
+        ("lists", lambda t: F.size(F.filter(t["s"], lambda v: F.substring(v, 1, 2) == "a")) + 5, 6),
+        ("lists", lambda t: F.size(F.filter(t["a"], lambda v: v / 2 == t["a"][1] / 2)) + 5, 6),
+    ],
+)
+def test_update_stores_value_with_lambda(session, table, value, expected):
+    df = session.table(table)
+    others = [(id, 0) for id, _ in stored(session, table)[1:]]
+    df.update({"x": value(df)}, where=df["id"] == 1).execute()
+    assert stored(session, table) == [(1, expected), *others]
+
+
+@pytest.mark.parametrize(
+    "value,name",
+    [
+        (
+            lambda t: F.size(F.filter(SAME(t["ms"]).cast("array<map<int,string>>"), ONES)) + 5,
+            "same",
+        ),
+        (
+            lambda t: (
+                F.size(F.filter(SAME(t["ms"]), lambda p: p.cast("map<int,string>")[1] == "one")) + 5
+            ),
+            "same",
+        ),
+        (lambda t: F.transform(t["a"], lambda x: F.length(F.md5(x)))[0], "md5"),
+        (lambda t: F.transform(t["a"], lambda x: F.abs(F.sin(F.length(x))))[0], "sin"),
+        (lambda t: F.transform(t["a"], lambda x: SAME(F.length(x)))[0], "same"),
+    ],
+)
+def test_unverified_stored_lambda_refuses_the_entire_write(session, sent, value, name):
+    session._execute("CREATE TABLE lambda_src AS SELECT * FROM orders2")
+    session._execute("DELETE FROM orders2 WHERE id = 2")
+    target, src = session.table("orders2"), session.table("lambda_src")
+    before = stored(session, "orders2", "*")
+    statements = [
+        lambda: target.update(
+            {"id": target["id"] + 10, "x": value(target)}, where=target["id"] == 1
+        ),
+        lambda: target.merge(
+            src,
+            target["id"] == src["id"],
+            [
+                WhenMatched(target["id"] == 1).update({"x": F.lit(7)}),
+                WhenMatched().update({"x": value(src)}),
+            ],
+        ),
+        lambda: target.merge(
+            src,
+            target["id"] == src["id"],
+            [
+                WhenMatched().update({"x": F.lit(7)}),
+                WhenNotMatched().insert({"id": src["id"], "x": value(src)}),
+            ],
+        ),
+    ]
+    for build in statements if HAS_MERGE else statements[:1]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            build().execute()
+        assert f"`{name}`" in str(error.value) and "for affected stored values" in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "orders2", "*") == before
+
+
+# (the value, a part of the error)
+UNSAFE = {
+    "map or array": (
+        lambda t: F.size(F.filter(SAME(t["ms"]), ONES)) + 0,
+        "Can't tell if",
+    ),
+    "map or array outside": (
+        lambda t: F.size(F.filter(t["a"], lambda p: p == SAME(t["m"])[1])) + 0,
+        "Can't tell if",
+    ),
+    "unknown position": (
+        lambda t: F.size(F.filter(t["a"], lambda p: p == SAME(t["m"])[t["id"]])) + 0,
+        "Can't tell if",
+    ),
+    # PySpark raises an error for a position in a text.
+    "text": (lambda t: F.size(F.filter(t["a"], lambda p: p[0] == "o")) + 0, "Can't tell if"),
+    # DuckDB counts these positions from 1.
+    "transform position": (lambda t: F.transform(t["a"], lambda p, i: i)[0], "several parameters"),
+    "filter position": (
+        lambda t: F.size(F.filter(t["a"], lambda p, i: i < 1)) + 0,
+        "several parameters",
+    ),
+    # SQLFrame doesn't pass these on to DuckDB.
+    "aggregate from 5": (
+        lambda t: F.aggregate(F.array(t["id"]), F.lit(5), lambda p, q: p + q) + 0,
+        "several parameters",
+    ),
+    "reduce from 5": (
+        lambda t: F.reduce(F.array(t["id"]), F.lit(5), lambda p, q: p + q) + 0,
+        "several parameters",
+    ),
+    "array_sort order": (
+        lambda t: F.array_sort(F.array(t["id"], t["x"]), lambda p, q: q - p)[0],
+        "several parameters",
+    ),
+    # DuckDB returns more elements, or in another order.
+    "slice": (
+        lambda t: F.transform(F.slice(F.array(t["id"], t["x"]), 1, 1), lambda p: p + 1)[1],
+        "slice",
+    ),
+    "array_distinct": (
+        lambda t: F.transform(F.array_distinct(F.array(t["id"], t["x"])), lambda p: p + 1)[1],
+        "order",
+    ),
+    # Spark stores 1 in row 1 for the first two, 'on' isn't 'o', and a division by 0 is NULL.
+    "cast": (
+        lambda t: F.transform(F.array(t["id"] * 1.5), lambda p: p.cast("int"))[0] + 0,
+        "rounds a fraction",
+    ),
+    "cast next to a lambda": (
+        lambda t: F.size(F.filter(t["a"], lambda p: p == "one")) * (t["id"] * 1.5).cast("int"),
+        "rounds a fraction",
+    ),
+    "substring": (
+        lambda t: F.size(F.filter(t["a"], lambda p: F.substring(p, 0, 2) == "o")) + 0,
+        "a start of 0",
+    ),
+    "division": (
+        lambda t: F.size(F.filter(F.array(t["id"]), lambda p: p / t["x"] > 1)) + 0,
+        "instead of NULL",
+    ),
+    "implicit div into int": (
+        lambda t: F.transform(F.array(t["id"] * 30), lambda v: v / 4)[0],
+        "rounds a fraction",
+    ),
+    "implicit shadowed div into int": (
+        lambda t: F.transform(F.array(t["id"] * 30), lambda id: id / 4)[0],
+        "rounds a fraction",
+    ),
+    "implicit float into int from filter": (
+        lambda t: F.when(F.size(F.filter(t["a"], lambda p: p == "one")) > 0, F.lit(2.7)).otherwise(
+            F.lit(0.0)
+        ),
+        "rounds a fraction",
+    ),
+}
+
+
+@pytest.mark.parametrize("value, reason", UNSAFE.values(), ids=UNSAFE)
+def test_value_that_could_be_wrong_is_refused(session, value, reason):
+    target, source = session.table("numbers"), session.table("orders2")
+    statements = [
+        lambda: source.update({"x": value(source)}),
+        lambda: target.merge(
+            source,
+            target["id"] == source["id"],
+            [WhenMatched().update({"x": value(source)})],
+        ),
+        lambda: target.merge(
+            source,
+            target["id"] == source["id"],
+            [WhenNotMatched().insert({"id": source["id"], "x": value(source)})],
+        ),
+    ]
+    for statement in statements if HAS_MERGE else statements[:1]:
+        with pytest.raises(ValueError, match=reason):
+            statement()
+
+
+@pytest.mark.parametrize(
+    "condition, reason",
+    [
+        (lambda t: F.expr("same(a)[1] = 'one'"), "Can't tell if"),
+        (lambda t: F.size(F.filter(t["a"], lambda v, i: i == 0)) == 1, "from 1"),
+    ],
+)
+def test_value_with_lambda_and_condition_that_could_be_wrong(session, condition, reason):
+    # Storing such a value never worked before, so there is no earlier result to keep.
+    df = session.table("orders2")
+    with pytest.raises(ValueError, match=reason):
+        df.update({"x": F.size(F.filter(df["ms"], ONES)) + 0}, where=condition(df))
+
+
+@pytest.mark.parametrize(
+    "condition, reason",
+    [
+        (lambda t: t["b"] < F.array(F.lit(701), F.lit(5)), "another order"),
+        (lambda t: t["f"][0].cast("int") == 3, "rounds a fraction"),
+        # There is no lookup in these.
+        (lambda t: (t["id"] * 0.7).cast("int") == 3, "rounds a fraction"),
+        (lambda t: F.substring(t["id"].cast("string"), 0, 2) == "", "a start of 0"),
+        (lambda t: t["id"] / t["x"] > 25, "instead of NULL"),
+    ],
+    ids=["order", "cast", "cast without a lookup", "substring", "division"],
+)
+def test_value_with_lambda_and_condition_that_depends_on_type(session, sent, condition, reason):
+    df = session.table("lists")
+    value = F.size(F.filter(df["a"], lambda v: v > 10)) + 0
+    sent.clear()
+    with pytest.raises(ValueError, match=f"no rows were changed.*{reason}"):
+        df.update({"x": value}, where=condition(df))
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+
+
 @pytest.mark.parametrize(
     "values, condition, reason",
     [
@@ -1664,6 +1895,32 @@ def test_unsafe_sibling_values(session, sent):
     check_stopped(
         session, sent, "sv", lambda: sv.update(values, where=sv["id"] == 1), "rounds a fraction"
     )
+
+
+@pytest.mark.parametrize(
+    "lookup, bracket",
+    [(lambda p: p[1], True), (lambda p: F.element_at(p, 2), False)],
+    ids=["bracket", "element_at"],
+)
+def test_lookup_in_unix_seconds(session, sent, lookup, bracket):
+    run = session._conn.execute
+    run("SET TimeZone = 'UTC'")
+    run("CREATE TABLE times AS SELECT 1 AS id, 0 AS x, [[to_timestamp(7), to_timestamp(8)]] AS ts")
+    df = session.table("times")
+    value = F.size(F.filter(df["ts"], lambda p: F.unix_seconds(lookup(p)) == 8)) + 5
+
+    before = stored(session, "times", "*")
+    sent.clear()
+    # Old SQLGlot parses the text of this function again and shifts a bracket twice.
+    reason = (
+        "needs SQLGlot 30.41"
+        if bracket and not UNKNOWN_IS_MAP
+        else "`unix_seconds`.*for affected stored values"
+    )
+    with pytest.raises(ValueError, match=f"no rows were changed.*{reason}"):
+        df.update({"x": value}).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "times", "*") == before
 
 
 @pytest.mark.parametrize(
@@ -2057,6 +2314,35 @@ def test_merge_safe_aliased_floor_destination_still_runs(session):
     assert stored(session, "dt", "id, n") == [(1, 7), (2, 7), (9, 0)]
 
 
+def test_stored_lambda_implicit_destination_conversions(session, sent):
+    _create_dest_type_table(session)
+    df = session.table("dt")
+    before = stored(session, "dt", "*")
+
+    for vals, reason in [
+        ({"n": F.transform(df["a"], lambda v: v / 4)[0]}, "rounds a fraction"),
+        ({"a": F.transform(df["a"], lambda v: v / 4)}, "rounds a fraction"),
+        ({"txt": F.transform(df["d"], lambda d: d * 1e10)[0]}, "look different as text"),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            df.update(vals, where=df["id"] == 1).execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "dt", "*") == before
+
+    # Safe whole-number stored lambdas into INT still run and match Spark.
+    df.update(
+        {"n": F.transform(df["a"], lambda a: F.floor(a / 4).cast("int"))[0]},
+        where=df["id"] == 1,
+    ).execute()
+    df.update(
+        {"n": F.transform(df["a"], lambda v: v * 2)[0]},
+        where=df["id"] == 2,
+    ).execute()
+    assert stored(session, "dt", "id, n") == [(1, 7), (2, 60), (9, 0)]
+
+
 def _create_fn_policy_table(session):
     session._execute("CREATE OR REPLACE MACRO my_udf(v) AS v + 1")
     session._execute(
@@ -2184,6 +2470,20 @@ def test_verified_controls_and_unaffected_writes_still_run(session):
         where=(F.element_at(df["a"], 1) == 30) & (F.round(df["v2"], 2) == 1.0),
     ).execute()
     assert stored(session, "fn_t") == [(1, 7), (2, 0), (9, 0)]
+
+
+def test_stored_lambda_with_unverified_condition_is_refused(session, sent):
+    _create_fn_policy_table(session)
+    df = session.table("fn_t")
+    before = stored(session, "fn_t", "*")
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*ln"):
+        df.update(
+            {"x": F.size(F.filter(df["a"], lambda v: v > 10)) + 0},
+            where=F.ln(df["k"]).isNotNull(),
+        )
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "fn_t", "*") == before
 
 
 def _create_review_duck_table(session):
@@ -2418,6 +2718,53 @@ def test_review_duckdb_like_datediff_dates_and_error_formatting(session, sent):
             ).execute()
         assert not re.search(r"\bt\d{6,}\.", str(error.value))
         assert not re.search(r"\br[0-9a-f]{32}\.", str(error.value))
+
+
+def test_stored_lambda_confirmed_unsafe_functions_refused_before_dml(session, sent):
+    """Confirmed Spark-differing functions inside stored lambdas must refuse before DML."""
+    session._execute(
+        "CREATE OR REPLACE TABLE lam_val ("
+        "id INT, out_d DOUBLE, out_s VARCHAR, a INT[], v DOUBLE[], s_arr VARCHAR[], m MAP(INT, INT))"
+    )
+    session._cur.executemany(
+        "INSERT INTO lam_val VALUES (?, ?, ?, ?, ?, ?, MAP([1], [?]))",
+        [
+            (1, 0.0, "", [30, 10], [0.0, 1.0], ["ß", "a"], 1),
+            (2, 0.0, "", [30, 10], [1.0, 2.0], ["ab", "cd"], 1),
+            (3, 0.0, "", [7, 10], [0.0, 1.0], ["ß", "a"], 2),
+        ],
+    )
+    df = session.table("lam_val")
+    changing = (df["a"][0] == 30) & (df["m"][1] == 1)
+    before = stored(session, "lam_val", "id, out_d, out_s")
+
+    for vals, reason in [
+        ({"out_d": F.transform(df["v"], lambda x: F.ln(x))[0]}, "`ln`"),
+        ({"out_d": F.transform(df["a"], lambda y: F.ln(y - 30))[0]}, "`ln`"),
+        ({"out_s": F.transform(df["s_arr"], lambda y: F.upper(y))[0]}, "`upper`"),
+    ]:
+        sent.clear()
+        with pytest.raises(ValueError, match="no rows were changed") as error:
+            df.update(vals, where=changing).execute()
+        assert reason in str(error.value)
+        assert all(sql.startswith(READS_TYPES) for sql in sent)
+        assert stored(session, "lam_val", "id, out_d, out_s") == before
+
+    # Safe stored lambda with floor(NaN) matches Spark (returns 0 for NaN, keeps row 3 untouched).
+    session._execute(
+        "CREATE OR REPLACE TABLE lam_nan ("
+        "id INT, out_d DOUBLE, a INT[], v DOUBLE[], m MAP(INT, INT)); "
+        "INSERT INTO lam_nan VALUES "
+        "(1, 0.0, [30, 10], [CAST('NaN' AS DOUBLE), 1.5], MAP([1], [1])), "
+        "(2, 0.0, [30, 10], [5.5, 1.5], MAP([1], [1])), "
+        "(3, 0.0, [7, 10], [CAST('NaN' AS DOUBLE), 1.5], MAP([1], [2]))"
+    )
+    df_nan = session.table("lam_nan")
+    df_nan.update(
+        {"out_d": F.transform(df_nan["v"], lambda x: F.floor(x))[0]},
+        where=(df_nan["a"][0] == 30) & (df_nan["m"][1] == 1),
+    ).execute()
+    assert stored(session, "lam_nan", "id, out_d") == [(1, 0.0), (2, 5.0), (3, 0.0)]
 
 
 def _update_sql(session, sql):
@@ -2737,6 +3084,67 @@ def test_unix_seconds_element_at_stored_value(session, sent):
     assert stored(session, "seconds_input", "*") == before
 
 
+@pytest.mark.parametrize("fn, expected", [(F.floor, 2), (F.ceil, 3)])
+def test_stored_lambda_floor_ceil_native_results(session, sent, fn, expected):
+    session._execute("""
+        CREATE TABLE lambda_fc (id INT, a DOUBLE[], out_d DOUBLE, out_i BIGINT, txt VARCHAR);
+        INSERT INTO lambda_fc VALUES (1, ['NaN'::DOUBLE], -1, -1, ''),
+            (2, ['Infinity'::DOUBLE], -1, -1, ''), (3, ['-Infinity'::DOUBLE], -1, -1, ''),
+            (4, [1e30], -1, -1, ''), (5, [-1e30], -1, -1, ''), (6, [2.7], -1, -1, ''),
+            (7, [NULL], -1, -1, ''), (8, [4.1], -1, -1, 'keep')
+    """)
+    t = session.table("lambda_fc")
+
+    def direct():
+        # The final operation is an unscaled FLOOR or CEIL.
+        return fn(F.transform(t["a"], lambda x: x)[0])
+
+    def value():
+        return F.transform(t["a"], lambda x: fn(x))[0]
+
+    sent.clear()
+    t.update({"out_d": direct()}, where=t.id < 8).execute()
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+    assert stored(session, "lambda_fc", "id, out_d") == [
+        (1, 0),
+        (2, float("inf")),
+        (3, float("-inf")),
+        (4, 1e30),
+        (5, -1e30),
+        (6, expected),
+        (7, None),
+        (8, -1),
+    ]
+    t.update({"out_i": value()}, where=t.id.isin(1, 6, 7)).execute()
+    before = stored(session, "lambda_fc", "id, out_d, out_i, txt")
+    assert [r[2] for r in before] == [0, -1, -1, -1, -1, expected, None, -1]
+    for bad_id in (2, 3, 4, 5):
+        sent.clear()
+        with pytest.raises(duckdb.ConversionException):
+            t.update(
+                {"txt": F.lit("changed"), "out_i": direct()}, where=t.id.isin(1, bad_id)
+            ).execute()
+        assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+        assert stored(session, "lambda_fc", "id, out_d, out_i, txt") == before
+    sent.clear()
+    with pytest.raises(ValueError, match="no rows were changed.*as text"):
+        t.update({"txt": value()}, where=t.id < 8).execute()
+    assert all(sql.startswith(READS_TYPES) for sql in sent)
+    assert stored(session, "lambda_fc", "id, out_d, out_i, txt") == before
+
+    # Moving the function inside transform changes the element type to LONG.
+    # PySpark 4.3 ANSI off clamps it before either destination conversion.
+    sent.clear()
+    t.update({"out_d": value(), "out_i": value()}, where=t.id < 8).execute()
+    amounts = [0, 2**63 - 1, -(2**63), 2**63 - 1, -(2**63), expected, None, -1]
+    assert stored(session, "lambda_fc", "id, out_d, out_i") == [
+        (i, float(n) if n is not None else None, n) for i, n in enumerate(amounts, 1)
+    ]
+    t.delete((t.id < 8) & ((value() > 2**63 - 1) | (t.id == 6))).execute()
+    assert stored(session, "lambda_fc", "id") == [(i,) for i in (1, 2, 3, 4, 5, 7, 8)]
+    assert sum(sql.startswith(("UPDATE", "DELETE")) for sql in sent) == 2
+
+
 def test_sibling_functions(session, sent):
     check_sibling_functions(session, sent, F)
 
@@ -2797,6 +3205,21 @@ def test_lower_in_mixed_stored_lookup(session, sent):
     check_stopped(
         session, sent, "nested", lambda: df.update({"x": value}, where=df["id"] == 1), "lower"
     )
+
+
+def test_stored_lambda_unicode_like(session, sent):
+    session._execute("""
+        CREATE TABLE words(id INT, sa TEXT[], x BOOLEAN);
+        INSERT INTO words VALUES (1,['İstanbul'],NULL),(2,['istanbul'],NULL),(3,['ΟΔΟΣ'],NULL)
+    """)
+    t = session.table("words")
+    for pat in ("_stanbul", "οδοσ"):
+        value = F.transform(t.sa, lambda s: s.ilike(pat))[0]
+        check_stopped(
+            session, sent, "words", lambda: t.update({"x": value}, where=t.id <= 2), "ILIKE"
+        )
+    t.update({"x": F.transform(t.sa, lambda s: s.ilike("ab"))[0]}).execute()
+    assert stored(session, "words") == [(1, False), (2, False), (3, False)]
 
 
 @pytest.mark.parametrize("fn", [F.floor, F.ceil, F.round])
@@ -2884,6 +3307,84 @@ def test_real_array_comparisons(session, sent):
     assert stored(session, "real_arrays") == [(1, False), (2, True), (3, None)]
 
 
+@pytest.mark.parametrize("fn", [F.floor, F.ceil, F.round])
+def test_stored_rounding_precision(session, sent, fn):
+    session._execute("""
+        CREATE TABLE round_lists(id INT,b BIGINT[],v DOUBLE[],i BIGINT,d DECIMAL(22,2),x BOOLEAN);
+        INSERT INTO round_lists(id,b,v) VALUES (1,[9007199254740993],[9007199254740991]),
+            (2,[-9007199254740993],[-9007199254740991]),(3,[9007199254740993],[2.5])
+    """)
+    t = session.table("round_lists")
+    sent.clear()
+    t.update(
+        {
+            "i": F.transform(t.b, lambda x: fn(F.ceil(x)))[0],
+            "d": F.transform(t.v, lambda x: fn(x))[0],
+            "x": F.transform(t.b, lambda x: fn(x) == 2**53)[0],
+        },
+        where=t.id < 3,
+    ).execute()
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1
+    assert stored(session, "round_lists", "id,i,d,x") == [
+        (1, 2**53 + 1, 2**53 - 1, False),
+        (2, -(2**53 + 1), 1 - 2**53, False),
+        (3, None, None, None),
+    ]
+
+
+def test_real_array_in_stored_transform(session, sent):
+    session._execute("""
+        CREATE TABLE captured(id INT, a INT[], m MAP(INT,INT), fa REAL[], x BOOLEAN);
+        INSERT INTO captured VALUES (1,[30],MAP {1:1},[0.1],NULL),
+            (2,[30],MAP {1:1},[0.5],NULL), (3,[7],MAP {1:1},[0.1],NULL)
+    """)
+    t = session.table("captured")
+    gate = (t.a[0] == 30) & (t.m[1] == 1)
+    check_stopped(
+        session,
+        sent,
+        "captured",
+        lambda: t.update(
+            {"x": F.expr("transform(fa, i -> array_contains(fa, 0.1))[0]")}, where=gate
+        ),
+        "array_contains",
+    )
+
+    def compare():
+        return t.update(
+            {"x": F.transform(t.fa, lambda v: F.array(v) == F.array(F.lit(0.1)))[0]}, where=t.id < 3
+        )
+
+    compare().execute()
+    assert stored(session, "captured") == [(1, False), (2, False), (3, None)]
+    t.update(
+        {"x": F.transform(t.fa, lambda v: F.array(v) == F.array(F.lit(0.5)))[0]}, where=t.id < 3
+    ).execute()
+    assert stored(session, "captured") == [(1, False), (2, True), (3, None)]
+
+
+def test_exact_in_stored_transform(session, sent):
+    session._execute("""
+        CREATE TABLE captured_long(id INT, v DOUBLE[], b BIGINT, n DECIMAL(24,0), x BOOLEAN);
+        INSERT INTO captured_long VALUES (1,[9007199254740992],9007199254740993,NULL,NULL),
+            (2,[-9007199254740992],-9007199254740993,NULL,NULL), (3,[1],1,NULL,NULL)
+    """)
+    t = session.table("captured_long")
+    for expr in (
+        F.transform(t.v, lambda v: F.floor(v) == t.b)[0],
+        F.expr("transform(v,y -> ceil(y) = b)[0]"),
+        F.transform(t.v, lambda v: F.round(F.floor(v)) == 2**53 + 1)[0],
+    ):
+        t.update(
+            {"x": expr, "n": F.transform(t.v, lambda v: F.floor(v) + 1)[0]}, where=t.id < 3
+        ).execute()
+        assert stored(session, "captured_long", "id,x,n") == [
+            (1, False, 2**53 + 1),
+            (2, False, 1 - 2**53),
+            (3, None, None),
+        ]
+
+
 def test_indexed_long(session, sent):
     check_indexed_long(session, sent, F)
 
@@ -2906,6 +3407,47 @@ def test_indexed_long_predicate(session, sent):
     t.update({"b": F.lit(1)}, where=gate & (t.id == 2)).execute()
     t.delete(gate & (F.transform(t.v, lambda v: F.ceil(v))[0] == t.b)).execute()
     assert stored(session, "items", "id") == [(1,), (3,)]
+
+
+def test_indexed_long_in_stored_transform(session, sent):
+    session._execute("""
+        CREATE TABLE amounts(id INT, v DOUBLE[], b BIGINT, n DECIMAL(24,2), x BOOLEAN);
+        INSERT INTO amounts VALUES
+            (1,[9007199254740992],9007199254740993,NULL,NULL),
+            (2,[-9007199254740992],-9007199254740993,NULL,NULL),
+            (3,[576460752303423616],1,NULL,NULL),
+            (4,[9223372036854774784],1,NULL,NULL),
+            (5,[1],1,NULL,NULL)
+    """)
+    t = session.table("amounts")
+    for value in (
+        F.transform(t.v, lambda x: F.floor(x))[0],
+        F.expr("transform(v,x -> ceil(x))[0]"),
+    ):
+        for predicate in (
+            value.copy() == t.b,
+            t.b == value.copy(),
+            value.copy().isin(2**53 + 1, -(2**53 + 1)),
+        ):
+            t.update({"x": predicate, "n": F.round(value.copy() * 1)}, where=t.id < 5).execute()
+            assert stored(session, "amounts", "id,n,x") == [
+                (1, 2**53, False),
+                (2, -(2**53), False),
+                (3, 576460752303423616, False),
+                (4, 9223372036854774784, False),
+                (5, None, None),
+            ]
+
+    t.update(
+        {"n": F.round(F.transform(t.v, lambda x: F.floor(x) + t.id)[0] * 1)}, where=t.id < 5
+    ).execute()
+    assert stored(session, "amounts", "id,n") == [
+        (1, 2**53 + 1),
+        (2, -(2**53) + 2),
+        (3, 576460752303423619),
+        (4, 9223372036854774788),
+        (5, None),
+    ]
 
 
 def test_merge_with_indexed_lambda_parameter(session, sent):
@@ -2950,6 +3492,42 @@ def test_array_branches(session, sent):
 
 def test_repeated_assignment(session, sent):
     check_repeated_assignment(session, sent, F)
+
+
+def test_stored_transform_branch(session, sent):
+    session._execute("""
+        CREATE TABLE nested_values(id INT, a INT[], m MAP(INT, INT), va DOUBLE[], ba BIGINT[],
+            x BIGINT, z BOOLEAN, n DECIMAL(24,2), i INT);
+        INSERT INTO nested_values VALUES
+            (1,[30],MAP {1:1},[9007199254740992],[9007199254740993],11,NULL,NULL,0),
+            (2,[30],MAP {1:1},[576460752303423616],[576460752303423616],11,NULL,NULL,0),
+            (3,[7],MAP {1:1},[1],[1],11,NULL,NULL,0)
+    """)
+    t = session.table("nested_values")
+    selected = F.coalesce(F.transform(t.va, lambda x: F.floor(x)), t.ba)
+    sent.clear()
+    t.update(
+        {"z": t.ba == selected.copy(), "n": F.round(selected[0] * 1), "i": t.a[0] + t.m[1]},
+        where=t.id < 3,
+    ).execute()
+    assert sum(s.startswith("UPDATE") for s in sent) == 1
+    assert stored(session, "nested_values", "id,z,n,i") == [
+        (1, False, 2**53, 31),
+        (2, True, 576460752303423616, 31),
+        (3, None, None, 0),
+    ]
+    inner = F.transform(t.va, lambda x: F.ceil(x))
+    for elements in (
+        F.transform(inner.copy(), lambda x: x + 0),
+        F.transform(F.coalesce(inner.copy(), t.ba), lambda x: x),
+    ):
+        session._execute("UPDATE nested_values SET n=NULL")
+        t.update({"n": F.round(elements[0] * 1)}, where=t.id < 3).execute()
+        assert stored(session, "nested_values", "id,n") == [
+            (1, 2**53),
+            (2, 576460752303423616),
+            (3, None),
+        ]
 
 
 def test_rounded_array_consumer(session, sent):
@@ -3330,3 +3908,101 @@ def test_json_field_name_length(session, sent, parsed):
     t.delete((t.a[0] == 30) & (t.m[1] == 1) & (F.size(keys) == 3)).execute()
     assert stored(session, "docs", "id") == [(3,), (4,), (6,), (8,), (10,)]
     assert sum(sql.startswith("DELETE") for sql in sent) == 1
+
+
+@pytest.mark.parametrize("lookup", [False, True])
+@pytest.mark.parametrize(
+    "operation", ["minimum", "remove", "nested", "floating", "widened", "real"]
+)
+def test_rounded_transform_elements(session, sent, lookup, operation):
+    session._execute("""
+        CREATE TABLE prices(id INT, v DOUBLE, va DOUBLE[], a INT[], m MAP(INT,INT), n DECIMAL(24,2));
+        INSERT INTO prices SELECT id, v, [v], [IF(id = 3, 7, 30)], MAP {1:1}, NULL
+        FROM (VALUES
+            (1, 576460752303423616::DOUBLE), (2, -576460752303423616::DOUBLE), (3, 42),
+            (4, 9223372036854774784::DOUBLE), (5, -9223372036854774784::DOUBLE)
+        ) t(id,v)
+    """)
+    t = session.table("prices")
+    values = F.transform(t.va, lambda v: F.floor(v))
+    if operation == "minimum":
+        item = F.array_min(F.array_compact(values))
+    elif operation == "floating":
+        item = F.array_min(F.array_compact(F.transform(t.va, lambda v: v)))
+    elif operation == "widened":
+        item = F.array_remove(values, 0.0)[0]
+    elif operation == "real":
+        item = F.expr("array_remove(transform(va, x -> floor(x)), cast(0 as float))[0]")
+    elif operation == "remove":
+        item = F.array_remove(values, 0)[0]
+    else:
+        item = F.transform(t.va, lambda y: F.array_remove(F.array(F.floor(y)), 0)[0])[0]
+    gate = (t.a[0] == 30) & (t.m[1] == 1) if lookup else t.id != 3
+    sent.clear()
+    if operation not in ("minimum", "floating") and SQLGLOT_VERSION < (30, 34):
+        check_stopped(
+            session,
+            sent,
+            "prices",
+            lambda: t.update({"n": F.round(item * 1)}, where=gate),
+            "array_remove",
+        )
+        return
+    t.update({"n": F.round(item * 1)}, where=gate).execute()
+    # Spark keeps the rounded LONG with an integral removal argument.
+    # A DOUBLE argument gives the same type as starting with DOUBLE elements.
+    if operation == "real":
+        amount, limit = 576460752303423490, 9223372036854776000
+    elif operation in ("floating", "widened"):
+        amount, limit = 576460752303423620, 9223372036854774800
+    else:
+        amount, limit = 576460752303423616, 9223372036854774784
+    assert stored(session, "prices", "id,n") == [
+        (1, amount),
+        (2, -amount),
+        (3, None),
+        (4, limit),
+        (5, -limit),
+    ]
+    assert sum(s.startswith("UPDATE") for s in sent) == 1
+
+
+@pytest.mark.parametrize("lookup", [False, True])
+@pytest.mark.parametrize("parsed", [False, True])
+@pytest.mark.parametrize("inside", [False, True])
+def test_remove_at_transform_boundary(session, sent, lookup, parsed, inside):
+    session._execute("""
+        CREATE TABLE prices(id INT, a INT[], m MAP(INT, INT), ba BIGINT[], n DECIMAL(24,2));
+        INSERT INTO prices SELECT id, [IF(id=5, 7, 30)], MAP {1:1}, [b], NULL
+        FROM (VALUES (1, 9007199254740991), (2, 9007199254740997),
+                     (3, -9007199254740991), (4, -9007199254740997), (5, 42)) AS pairs(id,b)
+    """)
+    t = session.table("prices")
+    if inside:
+        value = (
+            F.expr("round(transform(ba, x -> array_remove(array(x), cast(0 as double))[0])[0] * 1)")
+            if parsed
+            else F.round(F.transform(t.ba, lambda x: F.array_remove(F.array(x), 0.0)[0])[0] * 1)
+        )
+    else:
+        value = (
+            F.expr("round(array_remove(transform(ba, x -> x), cast(0 as double))[0] * 1)")
+            if parsed
+            else F.round(F.array_remove(F.transform(t.ba, lambda x: x), 0.0)[0] * 1)
+        )
+    gate = (t.a[0] == 30) & (t.m[1] == 1) if lookup else t.id != 5
+    if SQLGLOT_VERSION < (30, 34):
+        check_stopped(
+            session, sent, "prices", lambda: t.update({"n": value}, where=gate), "array_remove"
+        )
+        return
+    sent.clear()
+    t.update({"n": value}, where=gate).execute()
+    assert stored(session, "prices", "id,n") == [
+        (1, Decimal("9007199254740991.00")),
+        (2, Decimal("9007199254740996.00")),
+        (3, Decimal("-9007199254740991.00")),
+        (4, Decimal("-9007199254740996.00")),
+        (5, None),
+    ]
+    assert sum(sql.startswith("UPDATE") for sql in sent) == 1

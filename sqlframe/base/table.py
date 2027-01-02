@@ -8,7 +8,7 @@ from sqlglot.expressions import _to_s
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.dataframe import DF, SESSION, BaseDataFrame
-from sqlframe.base.statements import prepare_statement
+from sqlframe.base.statements import prepare_statement, stores_lambda
 
 if sys.version_info >= (3, 11):
     from typing import Self
@@ -184,6 +184,8 @@ class LazyExpression:
     ):
         self._expression = expression
         self._session = session
+        if stores_lambda(expression):
+            self.expression  # Refuse a value that could be wrong right away.
 
     def execute(self) -> t.List["Row"]:
         return self._session._collect(self.expression)
