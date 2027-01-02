@@ -259,6 +259,27 @@ class DuckDBSession(
             p.meta.get("spark_scientific_name") or p.meta.get("spark_positional") for p in numeric
         ):
             return expression
+        # Merging an unresolved star or a renamed CTE reference can
+        # discard its column list while the reader still uses those names.
+        renamed = {
+            t.name for t in expression.find_all(exp.Table) if t.alias_column_names and not t.db
+        }
+        for source in expression.find_all(exp.CTE, exp.Subquery):
+            if (
+                isinstance(source, exp.CTE)
+                and source.alias in renamed
+                and source.this.find(exp.Pivot)
+            ):
+                return expression
+            if (
+                source.alias_column_names
+                and source.this.is_star
+                and any(
+                    p.meta.get("spark_numeric_values") and not p.meta.get("spark_group_types")
+                    for p in source.this.find_all(exp.Pivot)
+                )
+            ):
+                return expression
         candidate = expression.copy()
         # Decorrelation can produce GROUP BY <integer> on a single literal,
         # which is interpreted as a column ordinal on both target engines.

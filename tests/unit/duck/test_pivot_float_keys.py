@@ -2889,6 +2889,134 @@ def test_checked_pivot_unused_sum(session, mode, inner, outer, name):
     )
 
 
+@pytest.mark.parametrize(
+    "outer", ["WITH w(i,j) AS ({}) SELECT j FROM w", "SELECT j FROM ({}) w(i,j)"]
+)
+@pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
+@pytest.mark.parametrize(
+    "count, dtype",
+    [
+        ("COUNT(*)", "BIGINT"),
+        ("CAST(COUNT(*) AS BIGINT)", "BIGINT"),
+        ("CAST(COUNT(*) AS DECIMAL(10,0))", "DECIMAL(10,0)"),
+    ],
+)
+def test_checked_pivot_positional_count(session, outer, edge, step, count, dtype):
+    # Without qualification the star and the positional names survive until lowering.
+    _check_pivot_aggregate(
+        session,
+        "registered",
+        f"(CAST('{edge}' AS BIGINT), CAST(1 AS DOUBLE)), ({step},1)",
+        f"SUM(x) AS s, {count} AS n",
+        (2,),
+        [("j", dtype)],
+        outer=outer,
+    )
+
+
+@pytest.mark.parametrize(
+    "inner, outer, fields, expected",
+    [
+        ("*", "WITH w AS ({}) SELECT a_n AS j FROM w", ["j"], (3,)),
+        ("a_n, a_s", "WITH w(j,i) AS ({}) SELECT j FROM w", ["j"], (3,)),
+        ("*", "WITH w(i,j) AS ({}) SELECT i FROM w", ["i"], None),
+        ("*", "SELECT i,j FROM ({}) w(i,j)", ["i", "j"], None),
+        ("*", "WITH w(i,j) AS ({}) SELECT j FROM w WHERE i > 0", ["j"], None),
+        ("a_n, a_s", "SELECT i FROM ({}) w(j,i)", ["i"], None),
+    ],
+)
+def test_checked_pivot_positional_demand(session, inner, outer, fields, expected):
+    _check_pivot_aggregate(
+        session,
+        "registered",
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), (1,1), (-1,1)",
+        "SUM(x) AS s, CAST(COUNT(*) AS BIGINT) AS n",
+        expected,
+        [(name, "BIGINT") for name in fields],
+        overflow="Overflow in HUGEINT addition" if expected is None else None,
+        projection=inner,
+        outer=outer,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified"])
+def test_checked_pivot_positional_order(session, mode):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), (-1,1), (1,1)",
+        "SUM(x) AS s, CAST(COUNT(*) AS BIGINT) AS n",
+        (3, 2**63 - 1),
+        [("j", "BIGINT"), ("i", "BIGINT")],
+        outer="WITH w(i,j) AS ({}) SELECT j,i FROM w",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "late"])
+@pytest.mark.parametrize(
+    "outer", ["WITH w(h,i,j) AS ({}) SELECT j,h FROM w", "SELECT j,h FROM ({}) w(h,i,j)"]
+)
+def test_checked_pivot_positional_group_key(session, mode, outer):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE),7), (1,1,7)",
+        "SUM(x) AS s, CAST(COUNT(*) AS BIGINT) AS n",
+        (2, 7),
+        [("j", "BIGINT"), ("h", "INTEGER")],
+        outer=outer,
+        fields="x,y,g",
+    )
+
+
+@pytest.mark.parametrize("projection", ["i", "j"])
+def test_checked_pivot_positional_late(session, projection):
+    _check_pivot_aggregate(
+        session,
+        "late",
+        "(CAST('-9223372036854775808' AS BIGINT), CAST(1 AS DOUBLE)), (-1,1), (1,1)",
+        "SUM(x) AS s, CAST(COUNT(*) AS BIGINT) AS n",
+        (3,),
+        [(projection, "BIGINT")],
+        overflow="Overflow in HUGEINT addition" if projection == "i" else None,
+        outer=f"WITH w(i,j) AS ({{}}) SELECT {projection} FROM w",
+    )
+
+
+@pytest.mark.parametrize(
+    "outer", ["WITH w(i,j) AS ({}) SELECT j FROM w", "SELECT j FROM ({}) w(i,j)"]
+)
+def test_checked_pivot_positional_arity(session, outer):
+    # An extra implicit group shifts both positions. Spark requires a complete list.
+    df = session.sql(
+        outer.format(
+            "SELECT * FROM t PIVOT(SUM(x) AS s, CAST(COUNT(*) AS BIGINT) AS n FOR y IN (1.0 AS a))"
+        ),
+        dialect="spark",
+        qualify=False,
+    )
+    queries = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
+    session._conn.execute("CREATE TABLE t AS SELECT 5::BIGINT AS x, 1::DOUBLE AS y, 7 AS g")
+    for query in queries:
+        with pytest.raises(duckdb.TypeMismatchException, match="different size"):
+            session._conn.execute("DESCRIBE " + query)
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("field", ["i", "j"])
+def test_checked_pivot_positional_reader(session, mode, field):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), (1,1), (-1,1)",
+        "SUM(x) AS s, CAST(COUNT(*) AS BIGINT) AS n",
+        (3,),
+        [(field, "BIGINT")],
+        overflow="Overflow in HUGEINT addition" if field == "i" else None,
+        outer=f"WITH w AS ({{}}) SELECT {field} FROM w AS p(i,j)",
+    )
+
+
 @pytest.mark.parametrize("mode", ["registered", "qualified"])
 def test_checked_pivot_unused_global_order(session, mode):
     _check_pivot_aggregate(
