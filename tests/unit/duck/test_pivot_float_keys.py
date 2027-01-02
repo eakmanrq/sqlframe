@@ -2861,6 +2861,7 @@ def test_checked_pivot_sibling_order(session, mode, edge, step, cancel_first, si
     "inner, outer, name",
     [
         ("*", "SELECT a_m FROM ({}) p", "a_m"),
+        ("*", "SELECT a_m FROM (SELECT DISTINCT * FROM ({}) p) q", "a_m"),
         ("*", "WITH p AS ({}) SELECT a_m AS a_s FROM p", "a_s"),
         ("a_m AS m, a_s AS s", "SELECT p.m FROM ({}) p", "m"),
         ("*", "WITH p AS ({}), q AS (SELECT * FROM p) SELECT q.a_m FROM q", "a_m"),
@@ -2876,6 +2877,19 @@ def test_checked_pivot_unused_sum(session, mode, inner, outer, name):
         [(name, "TINYINT")],
         projection=inner,
         outer=outer,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified"])
+def test_checked_pivot_unused_global_order(session, mode):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), (1,1), (-1,1)",
+        "SUM(x) AS s, TRY_CAST(MAX(x) AS TINYINT) AS m",
+        (None,),
+        [("a_m", "TINYINT")],
+        outer="SELECT a_m FROM ({} ORDER BY a_s LIMIT 1) p",
     )
 
 
