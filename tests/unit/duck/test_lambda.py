@@ -71,10 +71,16 @@ def test_index_of_json(session):
 def test_index_of_variant(session):
     if duckdb.__version__ < "1.5":
         pytest.skip("Tables with VARIANT need DuckDB 1.5")
-    session._conn.execute("CREATE TABLE t AS SELECT [3, 4]::VARIANT AS v")
+    session._conn.execute(
+        "CREATE TABLE t AS SELECT 10 AS x, [3, 4]::VARIANT AS v, {'f': [5, 6]}::VARIANT AS s"
+    )
     df = session.table("t")
 
     assert_rows(session, df.select(F.col("v")[1].cast("int")), [(4,)])
+    condition = (df.v[1].cast("int") == 4) & (df.s["f"][1].cast("string") == "6")
+    df.update({"x": df.v[1].cast("int") + 0}, where=condition).execute()
+
+    assert session._conn.execute("SELECT x FROM t").fetchall() == [(4,)]
 
 
 def test_struct_of_parameter_named_like_table(session):
@@ -90,23 +96,63 @@ def test_struct_of_parameter_named_like_table(session):
     assert_rows(session, result, [([(1,), (2,)], [(1,), (2,)])])
 
 
+def test_delete_with_lambda_parameter_named_like_table(session):
+    session._conn.execute("CREATE TABLE item AS SELECT 5 AS price, [{'price': 1}] AS items")
+    df = session.table("item")
+
+    delete = df.delete(F.size(F.filter(df.items, lambda item: item["price"] < df.price)) == 1)
+
+    # Spark would read `item.price` as the field of a parameter called `item`.
+    assert "item_1 -> item_1['price'] < item.price" in delete.expression.sql(dialect="spark")
+
+
+@pytest.fixture
+def lookup_table(session):
+    session._conn.execute(
+        "CREATE TABLE t AS "
+        "SELECT 1 AS id, 10 AS x, [3, 4] AS a, [[1, 2], [5, 0]] AS lists, "
+        "[MAP {1: 'uno', 2: 'dos'}] AS maps, '[[5, 6]]'::JSON AS j "
+        "UNION ALL SELECT 2, 20, [1, 4], [[7, 8]], [MAP {2: 'zwei'}], '[]'"
+    )
+    session._conn.execute("CREATE TABLE unread AS SELECT unnest([0, 1]) AS n")
+    return session.table("t")
+
+
 @pytest.mark.parametrize(
-    "parameters",
+    "value, expected",
     [
-        lambda x: x == F.col("x"),
-        lambda v, x: v > F.col("x"),
-        # SQL reads these names as something else.
-        lambda null: null > 1,
-        lambda case, i: i == 0,
+        (lambda df: df.a[0], 3),
+        (lambda df: F.concat(df.a, F.array(F.lit(5), F.lit(6)))[2], 5),
+        (lambda df: F.length(df.maps[0][2]) + 0, 3),
+        (lambda df: F.when(df.x > 0, df.a)[1], 4),
+        (lambda df: df.j[0][1].cast("int") + 0, 6),
     ],
 )
-def test_statement_refuses_parameter_that_sql_would_misread(session, parameters):
-    session._conn.execute("CREATE TABLE t AS SELECT 1 AS x, [1, 2] AS a")
-    df = session.table("t")
-    where = F.size(F.filter("a", parameters)) == 1
+def test_update_with_lookup(session, lookup_table, value, expected):
+    lookup_table.update({"x": value(lookup_table)}, where=lookup_table.id == 1).execute()
 
-    for statement in (lambda: df.delete(where), lambda: df.update({"x": 5}, where=where)):
-        with pytest.raises(ValueError, match="Give the parameter another name"):
-            statement().execute()
+    rows = session._conn.execute("SELECT id, x FROM t ORDER BY id").fetchall()
+    assert rows == [(1, expected), (2, 20)]
 
-    assert session._conn.execute("SELECT * FROM t").fetchall() == [(1, [1, 2])]
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        lambda df: F.filter(df.a, lambda v: v > 2)[0] == 3,
+        lambda df: F.size(F.filter(df.lists, lambda v: v[0] == 5)) == 1,
+        lambda df: F.size(F.filter(df.maps, lambda v: v[1] == "uno")) == 1,
+        lambda df: F.size(F.filter(df.lists, lambda x: x[0] < df.x)) == 2,
+        lambda df: df.a[0] == 3,
+        lambda df: df.maps[0][1] == "uno",
+        # SQLFrame doesn't know these columns.
+        lambda df: F.expr("t.rowid = 0 AND maps[0][1] = 'uno'"),
+        lambda df: F.expr("maps[0][1] = 'uno' AND id IN (SELECT n FROM unread)"),
+    ],
+)
+def test_lookup_in_condition_of_update_and_delete(session, lookup_table, where):
+    lookup_table.update({"id": F.lit(0)}, where=where(lookup_table)).execute()
+    rows = session._conn.execute("SELECT id FROM t ORDER BY id").fetchall()
+    assert rows == [(0,), (2,)]
+
+    lookup_table.delete(where(lookup_table)).execute()
+    assert session._conn.execute("SELECT id FROM t").fetchall() == [(2,)]

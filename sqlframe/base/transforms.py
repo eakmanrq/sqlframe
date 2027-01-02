@@ -34,6 +34,24 @@ def parse_preserving_bracket_offsets(
     return query.copy() if copy_expr else query
 
 
+def mark_one_based_lookups(expression: exp.Expr, dialect: Dialect) -> exp.Expr:
+    """
+    Remember that the positions in some SQL start at 1, if they do in its dialect.
+
+    SQLGlot subtracts 1 when it parses the SQL and adds it again for a dialect that counts from 1.
+    That is only right for all types if nothing changes in between, and only SQLGlot 30.41 tells
+    the lookups in SQL from others, such as `df.a[1]`.
+    """
+    if dialect.INDEX_OFFSET:
+        for bracket in expression.find_all(exp.Bracket):
+            bracket.meta["one_based"] = True
+    return expression
+
+
+def is_one_based_lookup(bracket: exp.Bracket) -> bool:
+    return "one_based" in bracket.meta
+
+
 def _extract_struct_field_type(
     field: t.Optional[exp.Expression],
 ) -> t.Optional[exp.DataType]:

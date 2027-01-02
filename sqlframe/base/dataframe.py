@@ -30,6 +30,7 @@ from sqlframe.base.lambdas import is_lambda_parameter, prepare_lambdas, restore_
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
+    mark_one_based_lookups,
     parenthesize_bitwise_not,
     replace_id_value,
     set_container_type,
@@ -1182,8 +1183,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     @operation(Operation.WHERE)
     def where(self, column: t.Union[Column, str, bool], **kwargs) -> Self:
         if isinstance(column, str):
+            dialect = self.session.input_dialect
             col = self._ensure_and_normalize_col(
-                sqlglot.parse_one(column, dialect=self.session.input_dialect)
+                mark_one_based_lookups(sqlglot.parse_one(column, dialect=dialect), dialect)
             )
         else:
             col = self._ensure_and_normalize_col(column)

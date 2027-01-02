@@ -261,6 +261,51 @@ df_employee.write.mode("overwrite").saveAsTable("employee")
 table_employee = session.table("employee")  # This object is of Type DuckDBTable
 ```
 
+#### Lookup checks before a write
+
+When SQLFrame corrects an array or map lookup in a write, it checks the affected conditions and stored
+values against PySpark 4.3.0 behavior. For example, a correction in `where` can change which rows
+receive every assignment in an `update`. A correction in one assignment also triggers checks on
+the other assignments. If SQLFrame knows a function can give a different result
+or has not verified that form of the function for DuckDB, it raises `ValueError` before sending the
+write. The error identifies the expression and explains why the whole statement stopped. These
+checks do not apply to reads or to writes with no lookup or lambda correction.
+
+These checks include comparisons of stored and constructed arrays. For example, DuckDB can
+round the SQL literal `0.1` to REAL inside `array_contains`. DuckDB versions before 2 can also
+narrow a DOUBLE when comparing arrays. SQLFrame widens REAL elements to DOUBLE before those
+comparisons, including inside nested arrays and lambdas. It stops unsafe decimal comparisons
+before issuing the write.
+
+On exact integers, unscaled `floor`, `ceil` and `round` preserve all the bits of a BIGINT. When
+storing a whole floating result of those functions in DECIMAL, SQLFrame converts in-range values
+through BIGINT so scaling does not lose digits. For example, `floor(9007199254740991.0)`
+can be stored as `9007199254740991.00`. Unlike `floor` and `ceil`, `round` returns a DOUBLE for
+a DOUBLE input. Its DECIMAL conversion follows the significant digits observed with PySpark 4.3.0
+on Java 17, including near the BIGINT limits. For a DOUBLE value of `576460752303423616`,
+storing `round(v)` gives `576460752303423620` on that JVM and `576460752303423600` on Java 21.
+Storing `round(floor(v) + 0)` keeps the exact integer on both JVMs. Beyond BIGINT, SQLFrame
+uses the binary spacing and integer arithmetic to avoid precision loss in DOUBLE text.
+For example, `1.9342813113834084e25` rounds into DECIMAL as `19342813113834083000000000`
+on the Java 17 reference, one billion below the Java 21 value.
+A rounded DOUBLE NaN or infinity stores as NULL in DECIMAL.
+
+SQLFrame preserves the integer result in comparisons and arithmetic, including after indexing
+a constructed array or the result of `transform`. CASE and COALESCE combine integer
+arrays before comparison or indexing without promoting their elements to DOUBLE. For example,
+`floor(v) + 1` with `v = 9007199254740992.0` gives `9007199254740993`.
+
+For unscaled `floor` and `ceil`, NaN becomes zero and NULL stays NULL. If a comparison,
+an array or a calculation consumes the result, SQLFrame uses Spark's non-ANSI LONG
+semantics. Infinities and out-of-range values clamp to the nearest signed 64-bit limit.
+Integer arithmetic wraps at each operation. For example, subtracting one from the
+minimum LONG gives the maximum LONG, so `floor(v) - 1 < 0` is false at that minimum.
+Spark with ANSI enabled raises on overflow.
+
+When an assignment stores just `floor(v)` or `ceil(v)`, DuckDB keeps its native result for
+infinities and values outside the LONG range. Storing that direct result in an integer
+column can raise a DuckDB conversion error during execution.
+
 #### Update Statement
 The `update` method of the `Table` class is equivalent to the `UPDATE table_name` statement used in standard `sql`.
 

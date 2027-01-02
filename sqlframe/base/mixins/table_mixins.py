@@ -1,6 +1,7 @@
 import functools
 import logging
 import typing as t
+from collections import Counter
 
 from sqlglot import exp
 from typing_extensions import ParamSpec
@@ -12,6 +13,7 @@ except ImportError:
 from sqlglot.helper import object_to_dict
 
 from sqlframe.base.column import Column
+from sqlframe.base.statements import BOUND_UPDATE_INPUT, UNBOUND_UPDATE_COLUMN
 from sqlframe.base.table import (
     DF,
     Clause,
@@ -79,7 +81,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
         self_expr = self.expression.ctes[0].this.args["from_"].this
 
         condition = self._ensure_where_condition(where)
-        update_set = self._ensure_and_normalize_update_set(set_)
+        update_set, unbound = self._ensure_and_normalize_update_set(set_, condition)
         update_expr = exp.Update(
             this=self_expr,
             expressions=[
@@ -92,24 +94,62 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
             where=exp.Where(this=condition),
         )
 
+        if unbound:
+            update_expr.meta[UNBOUND_UPDATE_COLUMN] = unbound
         return LazyExpression(update_expr, self.session)
 
     def _ensure_and_normalize_update_set(
         self,
         set_: t.Dict[t.Union[Column, str], t.Union[Column, "ColumnOrLiteral", exp.Expression]],
-    ) -> t.Dict[str, exp.Expression]:
+        condition: exp.Expr,
+    ) -> t.Tuple[t.Dict[str, exp.Expression], t.Optional[str]]:
+        unbound = None
         self_name = self.expression.ctes[0].this.args["from_"].this.alias_or_name
         update_set = {}
-        for key, val in set_.items():
+        values = [(key, self._ensure_and_normalize_col(val)) for key, val in set_.items()]
+        has_lookup = condition.find(exp.Bracket) or any(
+            val.expression.find(exp.Bracket) for _, val in values
+        )
+        shared = set()
+        if has_lookup and self.session._is_duckdb and len(values) > 1:
+            # Normalization can wrap a shared Column in different aliases.
+            # The column references are what binding mutates in place.
+            uses = Counter(
+                id(col) for _, value in values for col in value.expression.find_all(exp.Column)
+            )
+            shared = {key for key, count in uses.items() if count > 1}
+        for key, val_column in values:
+            if shared:
+                for col in val_column.expression.find_all(exp.Column):
+                    if id(col) in shared:
+                        # Keep the old binding error unless we verify this write.
+                        unbound = unbound or col.alias_or_name
+                        val_column = val_column.copy()
+                        break
             key_column: Column = self._ensure_and_normalize_col(key)
             key_expr = list(key_column.expression.find_all(exp.Column))
             if len(key_expr) > 1:
                 raise ValueError(f"Can only update one a single column at a time.")
             key = key_expr[0].alias_or_name
 
-            val_column: Column = self._ensure_and_normalize_col(val)
             for col_expr in val_column.expression.find_all(exp.Column):
-                if col_expr.table == self.expression.args["from_"].this.alias_or_name:
+                # F.expr("sin(v)") leaves v unqualified. Bind only real target columns,
+                # outside subqueries, so the statement checker can inspect the function.
+                local_input = (
+                    not col_expr.table
+                    and self.session._is_duckdb
+                    and col_expr.name in self._columns
+                    and not col_expr.find_ancestor(exp.Query, exp.Lambda)
+                    and has_lookup
+                )
+                if (
+                    local_input
+                    or col_expr.table == self.expression.args["from_"].this.alias_or_name
+                ):
+                    if local_input:
+                        # Parsed SQL used to fail binding here. It has no
+                        # working fallback if another lookup is unresolved.
+                        col_expr.meta[BOUND_UPDATE_INPUT] = True
                     col_expr.set("table", exp.to_identifier(self_name))
                 else:
                     raise ValueError(
@@ -117,7 +157,7 @@ class UpdateSupportMixin(_BaseTableMixins, t.Generic[DF]):
                     )
 
             update_set[key] = val_column.expression
-        return update_set
+        return update_set, unbound
 
 
 class DeleteSupportMixin(_BaseTableMixins, t.Generic[DF]):
