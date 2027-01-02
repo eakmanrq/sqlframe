@@ -21,7 +21,7 @@ from prettytable import PrettyTable
 from sqlglot import Dialect, maybe_parse
 from sqlglot import expressions as exp
 from sqlglot import lineage as sqlglot_lineage
-from sqlglot.helper import ensure_list, flatten, seq_get
+from sqlglot.helper import ensure_list, find_new_name, flatten, seq_get
 from sqlglot.optimizer.pushdown_projections import pushdown_projections
 from sqlglot.optimizer.qualify import qualify
 
@@ -29,6 +29,8 @@ from sqlframe.base.catalog import Column as CatalogColumn
 from sqlframe.base.operations import Operation, operation
 from sqlframe.base.transforms import (
     ContainerTypeAnnotator,
+    find_lambda_names,
+    has_volatile_calls,
     parenthesize_bitwise_not,
     replace_id_value,
 )
@@ -415,8 +417,33 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
     def sparkSession(self) -> SESSION:
         return self.session
 
-    def _replace_cte_names_with_hashes(self, expression: exp.Select):
+    def _replace_cte_names_with_hashes(
+        self, expression: exp.Expr, views: t.Optional[t.Dict[str, exp.CTE]] = None
+    ):
+        """
+        Name CTEs after their content.
+
+        For SQL that is being imported, `views` has the CTE to read each temporary view from. The
+        CTEs of such SQL keep their own name as `own_name`.
+        """
+        view_names = {name: cte.args["alias"].this for name, cte in (views or {}).items()}
+        view_columns = {name: cte.this.named_selects for name, cte in (views or {}).items()}
+        tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF) if views else []
+        aliases = {table.alias_or_name for table in tables if table.alias or table.args.get("db")}
+        if views:
+            aliases.update(find_lambda_names(expression))
+
+        # Dialect conversion can lift nested definitions into one WITH,
+        # both during import and when exporting Spark SQL. Deduplicate
+        # within each scope, but allocate names across the statement.
+        assigned = {identifier.name for identifier in view_names.values()}
+
         def hash_cte(cte: exp.CTE) -> str:
+            # The import pass assigned a distinct alias to each definition.
+            # Keep that identity when identical SQL can produce different
+            # values. Multiple references to one CTE still share its alias.
+            if cte.args.get("own_name") and has_volatile_calls(cte.this):
+                return self._create_hash_from_expression(cte)
             columns = cte.args["alias"].args.get("columns") or []
             if columns:
                 return self._create_hash_from_expression(
@@ -430,12 +457,14 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             return self._create_hash_from_expression(cte.this)
 
         def rename(
-            node: exp.Expression,
+            node: exp.Expr,
             visible_ctes: t.Dict[str, exp.Identifier],
             qualifiers: t.Dict[str, t.Optional[exp.Identifier]],
+            known_columns: t.Dict[str, t.Set[str]],
         ) -> None:
-            if isinstance(node, exp.Query):
+            if isinstance(node, (exp.Query, exp.DDL)):
                 visible_ctes = visible_ctes.copy()
+                known_columns = known_columns.copy()
                 with_expression = node.args.get("with_")
                 if with_expression:
                     seen_hashes: t.Dict[str, exp.Identifier] = {}
@@ -443,25 +472,49 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     for cte in with_expression.expressions:
                         old_name = cte.alias_or_name
                         if not with_expression.args.get("recursive"):
-                            rename(cte.this, visible_ctes, qualifiers)
-                        cte_hash = hash_cte(cte)
+                            rename(cte.this, visible_ctes, qualifiers, known_columns)
+                        if views is None:
+                            cte_hash = hash_cte(cte)
+                        else:
+                            cte.set("own_name", cte.args.get("own_name") or old_name)
+                            content = [cte.copy()]
+                            if with_expression.args.get("recursive"):
+                                # It still has the old names, so add what they stand for
+                                content += [name.copy() for name in visible_ctes.values()]
+                            cte_hash = self._create_hash_from_expression(
+                                exp.Tuple(expressions=content)
+                            )
                         hashed_name = seen_hashes.get(cte_hash)
                         if hashed_name is None:
                             old_identifier = cte.args["alias"].this
+                            name = cte_hash
+                            if self.session._is_duckdb:
+                                name = find_new_name(assigned, name)
+                                assigned.add(name)
                             hashed_name = exp.to_identifier(
-                                cte_hash, quoted=old_identifier.args["quoted"]
+                                name, quoted=old_identifier.args["quoted"]
                             )
                             seen_hashes[cte_hash] = hashed_name
                             cte.args["alias"].set("this", hashed_name.copy())
                             unique_ctes.append(cte)
                         visible_ctes[old_name] = hashed_name
+                        if isinstance(cte.this, exp.Query):
+                            known_columns[old_name] = set(
+                                cte.alias_column_names or cte.this.named_selects
+                            )
                         if with_expression.args.get("recursive"):
-                            rename(cte.this, visible_ctes, qualifiers)
+                            rename(cte.this, visible_ctes, qualifiers, known_columns)
                     with_expression.set("expressions", unique_ctes)
 
                 if isinstance(node, exp.Select):
-                    qualifiers = qualifiers.copy()
+                    # Imported SQL: the name of an outer view can also be a column of an inner table
+                    qualifiers = {
+                        name: new_name
+                        for name, new_name in qualifiers.items()
+                        if views is None or new_name is None
+                    }
                     sources = [node.args.get("from_"), *(node.args.get("joins") or [])]
+                    pending_views: t.Dict[str, t.Tuple[exp.Table, exp.Identifier]] = {}
                     for source in sources:
                         if source is None:
                             continue
@@ -470,32 +523,255 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                             old_name = table.name
                             alias = table.alias
                             if not alias and not table.db and not table.catalog:
-                                qualifiers[old_name] = visible_ctes.get(old_name)
+                                hashed_name = visible_ctes.get(old_name)
+                                is_view = hashed_name is view_names.get(old_name)
+                                pivots = table.args.get("pivots") or []
+                                if views is None or hashed_name is None:
+                                    pass
+                                elif not is_view or old_name in aliases:
+                                    named = pivots and pivots[-1].unpivot and pivots[-1].alias
+                                    columns = pivots[-1].find_all(exp.Column) if named else []
+                                    # Columns and hints can still use this name. SQLGlot can't
+                                    # optimize an UNPIVOT if both it and its table have an alias
+                                    if not named or any(column.table for column in columns):
+                                        table.set("alias", exp.TableAlias(this=table.this.copy()))
+                                    hashed_name = None
+                                elif pivots and pivots[-1].alias == old_name:
+                                    for pivot in pivots:
+                                        rename(
+                                            pivot,
+                                            visible_ctes,
+                                            {old_name: hashed_name},
+                                            known_columns,
+                                        )
+                                    hashed_name = None
+                                elif is_view and not pivots:
+                                    pending_views[old_name] = (table, hashed_name)
+                                qualifiers[old_name] = hashed_name
                             else:
                                 qualifiers[alias or old_name] = None
                         elif table.alias:
                             qualifiers[table.alias] = None
 
+                    if pending_views:
+                        has_pivot = node.find(exp.Pivot) is not None
+                        schema_tables: t.Dict[t.Tuple[str, str], exp.Table] = {
+                            (table.db, table.name): table
+                            for source in sources
+                            if source is not None
+                            and isinstance(table := source.this, exp.Table)
+                            and not table.alias
+                            and table.db
+                        }
+                        schema_table_cols_cache: t.Dict[t.Tuple[str, str, str], t.Set[str]] = {}
+
+                        def _physical_table_columns(tbl: exp.Table) -> t.Set[str]:
+                            key = (tbl.catalog, tbl.db, tbl.name)
+                            cols = schema_table_cols_cache.get(key)
+                            if cols is None:
+                                found = self.session.catalog._schema.find(tbl)
+                                if found:
+                                    cols = set(found)
+                                elif self.session._has_connection:
+                                    try:
+                                        cols = set(self.session.catalog.get_columns(tbl))
+                                    except Exception:
+                                        cols = set()
+                                else:
+                                    cols = set()
+                                schema_table_cols_cache[key] = cols
+                            return cols
+
+                        def _is_physical_table_column(
+                            tables_map: t.Mapping[t.Tuple[str, str], exp.Table],
+                            db_name: str,
+                            tbl_name: str,
+                            col_name: str,
+                        ) -> bool:
+                            tbl = tables_map.get((db_name, tbl_name))
+                            return tbl is not None and col_name in _physical_table_columns(tbl)
+
+                        needs_alias: t.Set[str] = set()
+
+                        def _select_shadowed_names(select: exp.Select) -> t.Set[str]:
+                            shadowed: t.Set[str] = set()
+                            sub_with = select.args.get("with_")
+                            sub_known = known_columns.copy()
+                            if isinstance(sub_with, exp.With):
+                                for cte in sub_with.expressions:
+                                    cname = cte.alias_or_name
+                                    if isinstance(cte.this, exp.Query):
+                                        sub_known[cname] = set(
+                                            cte.alias_column_names or cte.this.named_selects
+                                        )
+                            sub_sources = [
+                                select.args.get("from_"),
+                                *(select.args.get("joins") or []),
+                            ]
+                            for src in sub_sources:
+                                if src is None:
+                                    continue
+                                tbl = src.this
+                                if isinstance(tbl, exp.Table):
+                                    shadowed.add(tbl.alias_or_name)
+                                    if tbl.alias_column_names:
+                                        shadowed.update(tbl.alias_column_names)
+                                    elif not tbl.db and not tbl.catalog and tbl.name in sub_known:
+                                        shadowed.update(sub_known[tbl.name])
+                                    elif tbl.name:
+                                        shadowed.update(_physical_table_columns(tbl))
+                                elif isinstance(tbl, exp.Subquery):
+                                    if tbl.alias:
+                                        shadowed.add(tbl.alias)
+                                    if tbl.alias_column_names:
+                                        shadowed.update(tbl.alias_column_names)
+                                    elif isinstance(tbl.this, exp.Query):
+                                        shadowed.update(tbl.this.named_selects)
+                            return shadowed
+
+                        def scan_retained_views(
+                            cur: exp.Expr,
+                            active: t.Set[str],
+                            in_subquery: bool = False,
+                            cur_schema_tables: t.Mapping[
+                                t.Tuple[str, str], exp.Table
+                            ] = schema_tables,
+                        ) -> None:
+                            if not active:
+                                return
+                            if isinstance(cur, exp.Select) and cur is not node:
+                                if (
+                                    isinstance(cur.parent, exp.Subquery)
+                                    and isinstance(cur.parent.parent, (exp.From, exp.Join))
+                                    and not isinstance(cur.parent.parent, exp.Lateral)
+                                ):
+                                    return
+                                active = active - _select_shadowed_names(cur)
+                                if not active:
+                                    return
+                                in_subquery = True
+                                cur_sources = [
+                                    cur.args.get("from_"),
+                                    *(cur.args.get("joins") or []),
+                                ]
+                                cur_schema_tables = {
+                                    **cur_schema_tables,
+                                    **{
+                                        (t_.db, t_.name): t_
+                                        for s_ in cur_sources
+                                        if s_ is not None
+                                        and isinstance(t_ := s_.this, exp.Table)
+                                        and not t_.alias
+                                        and t_.db
+                                    },
+                                }
+                            if isinstance(cur, exp.Column):
+                                if cur.table:
+                                    view_part, col_part, *fields = cur.parts
+                                    vname = view_part.name
+                                    if vname in active:
+                                        if col_part.is_star:
+                                            if has_pivot and not in_subquery:
+                                                needs_alias.add(vname)
+                                        elif (
+                                            col_part.name in view_columns[vname]
+                                            and not (
+                                                not fields
+                                                and (vname, col_part.name) in cur_schema_tables
+                                                and not (
+                                                    isinstance(cur.parent, exp.Dot)
+                                                    and cur.arg_key == "this"
+                                                )
+                                            )
+                                            and not (
+                                                fields
+                                                and _is_physical_table_column(
+                                                    cur_schema_tables,
+                                                    vname,
+                                                    col_part.name,
+                                                    fields[0].name,
+                                                )
+                                            )
+                                            and (
+                                                in_subquery
+                                                or (
+                                                    fields
+                                                    and not qualifiers.get(
+                                                        col_part.name, pending_views[vname][1]
+                                                    )
+                                                )
+                                            )
+                                        ):
+                                            needs_alias.add(vname)
+                                elif (
+                                    not in_subquery
+                                    and isinstance(cur.this, exp.Identifier)
+                                    and cur.name in active
+                                    and cur.name not in view_columns[cur.name]
+                                    and not (
+                                        isinstance(cur.parent, exp.Dot) and cur.arg_key == "this"
+                                    )
+                                ):
+                                    needs_alias.add(cur.name)
+                            for key, child in cur.args.items():
+                                if key == "with_" and cur is node:
+                                    continue
+                                if isinstance(cur, exp.Lambda) and key == "expressions":
+                                    continue
+                                next_active = active
+                                if isinstance(cur, exp.Lambda):
+                                    next_active = active - {p.name for p in cur.expressions}
+                                for item in child if isinstance(child, list) else [child]:
+                                    if isinstance(item, exp.Expression):
+                                        scan_retained_views(
+                                            item, next_active, in_subquery, cur_schema_tables
+                                        )
+
+                        scan_retained_views(node, set(pending_views))
+                        for vname in needs_alias:
+                            view_table, _ = pending_views[vname]
+                            view_table.set("alias", exp.TableAlias(this=view_table.this.copy()))
+                            qualifiers[vname] = None
+
                 for key, child in node.args.items():
-                    if key != "with_":
+                    # An INSERT or CREATE writes to the table in `this`
+                    if key != "with_" and not (key == "this" and isinstance(node, exp.DDL)):
                         for item in child if isinstance(child, list) else [child]:
                             if isinstance(item, exp.Expression):
-                                rename(item, visible_ctes, qualifiers)
+                                rename(item, visible_ctes, qualifiers, known_columns)
                 return
 
             if isinstance(node, exp.Table) and not node.db and not node.catalog:
-                hashed_name = visible_ctes.get(node.name)
+                # Hints have the aliases of tables
+                is_alias = views is not None and isinstance(node.parent, exp.JoinHint)
+                hashed_name = (qualifiers if is_alias else visible_ctes).get(node.name)
                 if hashed_name is not None:
                     node.set("this", hashed_name.copy())
+            elif isinstance(node, exp.Column) and node.table and views is not None:
+                view, column, *fields = node.parts
+                hashed_name = qualifiers.get(view.name)
+                if hashed_name is not None and column.is_star:
+                    select = node.parent_select
+                    # Next to a pivot, Spark and DuckDB don't agree on the columns of `a.*`
+                    if select and not select.find(exp.Pivot):
+                        node.set("table", hashed_name.copy())
+                # `a.b.c` can also be in the column `a`, or in the table `b` of the database `a`
+                elif (
+                    hashed_name is not None
+                    and column.name in view_columns[view.name]
+                    and (not fields or qualifiers.get(column.name, hashed_name))
+                ):
+                    column = exp.column(column, table=hashed_name)
+                    node.replace(exp.Dot.build([column, *fields]) if fields else column)
             elif isinstance(node, exp.Column) and node.table:
                 hashed_name = qualifiers.get(node.table)
                 if hashed_name is not None:
                     node.set("table", hashed_name.copy())
 
             for child in node.iter_expressions():
-                rename(child, visible_ctes, qualifiers)
+                rename(child, visible_ctes, qualifiers, known_columns)
 
-        rename(expression, {}, {})
+        rename(expression, view_names, {}, {k: set(v) for k, v in view_columns.items()})
 
         return expression
 
@@ -845,8 +1121,10 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                     self.display_name_mapping[column_name], quoted=True
                 )
                 display_name_identifier._meta = {"case_sensitive": True, **(column._meta or {})}
-                select_expression.expressions[index] = exp.alias_(
-                    column.unalias(), display_name_identifier, quoted=True
+                select_expression.set(
+                    "expressions",
+                    exp.alias_(column.unalias(), display_name_identifier, quoted=True),
+                    index=index,
                 )
 
     def _get_expressions(
@@ -864,21 +1142,24 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                 replace_id_value, replacement_mapping
             ).assert_is(exp.Select)
             self._set_display_names(select_expression)
+            is_optimized = False
             if optimize:
-                select_expression = t.cast(
-                    exp.Select,
-                    self.session._optimize(select_expression, quote_identifiers=quote_identifiers),
+                optimized = self.session._optimize(
+                    select_expression, quote_identifiers=quote_identifiers
                 )
+                # Some queries only work without the optimizer
+                is_optimized = optimized is not select_expression
+                select_expression = t.cast(exp.Select, optimized)
             elif openai_config:
                 qualify(
                     select_expression,
                     dialect=self.session.input_dialect,
-                    schema=self.session.catalog._schema,
+                    schema=self.session._get_schema(select_expression),
                 )
                 # SQLGlot <30.21 needs the schema; newer versions rely on the prior qualify
                 pushdown_kwargs: t.Dict[str, t.Any] = {}
                 if "schema" in inspect.signature(pushdown_projections).parameters:
-                    pushdown_kwargs["schema"] = self.session.catalog._schema
+                    pushdown_kwargs["schema"] = self.session._get_schema(select_expression)
                 pushdown_projections(select_expression, **pushdown_kwargs)
 
             if select_expression.find(exp.BitwiseNot):
@@ -903,18 +1184,18 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         typed_expression.find_all(exp.DPipe),
                     )
                 )
-                if not optimize:
+                if not is_optimized:
                     qualify(
                         typed_expression,
                         dialect=self.session.input_dialect,
-                        schema=self.session.catalog._schema,
+                        schema=self.session._get_schema(select_expression),
                         expand_alias_refs=False,
                         expand_stars=False,
                         validate_qualify_columns=False,
                         quote_identifiers=False,
                         identify=False,
                     )
-                ContainerTypeAnnotator(schema=self.session.catalog._schema).annotate(
+                ContainerTypeAnnotator(schema=self.session._get_schema(select_expression)).annotate(
                     typed_expression
                 )
                 # Keep index expressions and the original query structure unchanged.

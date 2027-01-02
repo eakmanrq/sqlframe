@@ -23,9 +23,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import sqlglot
 from sqlglot import Dialect
 from sqlglot import expressions as exp
-from sqlglot.dialects.dialect import pivot_column_names
+from sqlglot.dialects.dialect import DialectType, pivot_column_names
 from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.annotate_types import TypeAnnotator
+from sqlglot.schema import Schema
 
 from sqlframe.base.exceptions import UnsupportedOperationError
 
@@ -262,9 +263,14 @@ def _move_pivot_to_cte(
     select.set("reads_moved_pivot", True)
 
 
+def has_volatile_calls(expression: exp.Expr) -> bool:
+    """Unknown functions may also return distinct values on every call."""
+    return expression.find(exp.Anonymous, exp.Rand, exp.Randn, exp.Randstr, exp.Uuid) is not None
+
+
 def unnest_subqueries_without_pivots(expression: exp.Expr) -> exp.Expr:
     """
-    Turn subqueries into joins, except for those with a pivot that `name_pivots` moved.
+    Turn subqueries into joins, except for correlated ones that read a pivot.
 
     For their conditions on an outer table, such as `src.x = 7`, SQLGlot would write `GROUP BY 7`.
     """
@@ -276,18 +282,29 @@ def unnest_subqueries_without_pivots(expression: exp.Expr) -> exp.Expr:
         for scope in traverse_scope(expression)
         if scope.external_columns
         and not scope.expression.args.get("limit")
-        and any(s.args.get("reads_moved_pivot") for s in scope.expression.find_all(exp.Select))
+        and (
+            scope.pivots
+            or any(s.args.get("reads_moved_pivot") for s in scope.expression.find_all(exp.Select))
+        )
     ]
     for query in correlated:
         # SQLGlot before 30.34 returns duplicates for an IN with such a subquery in its SELECT list
         clause = query.find_ancestor(exp.Select, exp.From, exp.Join, exp.Where, exp.Having)
         for node in (query, clause):
-            if isinstance(node, exp.Query) and not node.args.get("limit"):
-                # SQLGlot doesn't change a subquery with a limit
-                limit = exp.Limit(expression=exp.Literal.number(1), temporary=True)
-                node.set("limit", limit)
-    expression = unnest_subqueries(expression)
-    # It can copy the queries around these subqueries
+            if isinstance(node, exp.Query):
+                _keep_query(node)
+    return remove_temporary_limits(unnest_subqueries(expression))
+
+
+def _keep_query(query: exp.Query) -> None:
+    if not query.args.get("limit"):
+        # SQLGlot doesn't change a query with a limit
+        limit = exp.Limit(expression=exp.Literal.number(1), temporary=True)
+        query.set("limit", limit)
+
+
+def remove_temporary_limits(expression: exp.Expr) -> exp.Expr:
+    # SQLGlot can copy the queries with these limits
     for limit in list(expression.find_all(exp.Limit)):
         if limit.args.get("temporary"):
             limit.pop()
@@ -1848,11 +1865,54 @@ def _pivot_reader_lists(pivot: exp.Pivot) -> t.Iterator[t.Tuple[t.List[str], boo
             yield fields, len(fields) < width or (exact and len(fields) != width)
 
 
-def order_pivot_outputs(
+def _renamed_cte_projections(
+    query: exp.Expr, columns: t.Callable[[exp.Table], t.Iterable[str]]
+) -> t.Iterator[exp.Select]:
+    """Bind a reference list to its own CTE before qualification expands stars."""
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+
+    if not any(table.alias_column_names for table in query.find_all(exp.Table)):
+        return
+    for scope in traverse_scope(query):
+        for ref in scope.tables:
+            source = scope.sources.get(ref.alias_or_name)
+            fields = ref.alias_column_names
+            if not fields or not isinstance(source, Scope) or not source.outer_columns:
+                continue
+            select = source.expression
+            if (
+                not isinstance(select, exp.Select)
+                or not isinstance(select.parent, exp.CTE)
+                or select.find(exp.Pivot)
+            ):
+                continue
+            # Both lists must span the projection, even when they agree
+            # with each other. A late star must be checked at binding.
+            width = None
+            if not select.is_star:
+                width = len(select.selects)
+            elif len(select.selects) == 1 and not select.args.get("joins"):
+                star = select.selects[0].find(exp.Star)
+                origin = select.args.get("from_")
+                if star and not any(star.args.values()) and origin:
+                    if isinstance(origin.this, exp.Table) and not isinstance(
+                        source.sources.get(origin.this.alias_or_name), Scope
+                    ):
+                        width = len(list(columns(origin.this))) or None
+                    if width is None:
+                        select.meta["spark_star_width"] = len(fields)
+            if len(fields) != len(source.outer_columns) or (
+                width is not None and len(fields) != width
+            ):
+                select.meta["spark_arity_mismatch"] = True
+            yield select
+
+
+def preserve_positional_outputs(
     query: exp.Expr, original: exp.Expr, columns: t.Callable[[exp.Table], t.Iterable[str]]
 ) -> bool:
-    """Retain duplicate bucket positions instead of expanding a star by name."""
-    positional = []
+    """Retain duplicate field positions instead of expanding a star by name."""
+    positional: t.List[t.Tuple[exp.Expr, t.Set[str]]] = []
     display = {}
     if isinstance(query, exp.Select) and query.find(exp.Pivot):
         _expand_repeated_pivot_readers(query)
@@ -1866,6 +1926,10 @@ def order_pivot_outputs(
     )
     repeated = bool(slots and all(slots) and "*" not in slots and len(set(slots)) != len(slots))
     has_lists = any(alias.columns for alias in query.find_all(exp.TableAlias))
+    if has_lists:
+        for select in _renamed_cte_projections(query, columns):
+            positional.append((select, set()))
+            query.meta["spark_positional_list"] = True
     for pivot, raw in zip(query.find_all(exp.Pivot), original.find_all(exp.Pivot)):
         if not pivot.meta.get("spark_numeric_values") or len(raw.fields) != 1:
             continue
@@ -1941,8 +2005,8 @@ def order_pivot_outputs(
     prefix = "__sqlframe_bucket_"
     while any(name.startswith(prefix) for name in taken):
         prefix += "_"
-    for pivot, duplicates in positional:
-        pivot.meta["spark_positional"] = (prefix, duplicates)
+    for owner, duplicates in positional:
+        owner.meta["spark_positional"] = (prefix, duplicates)
     # Preserve the spelling of each position independently, even when two
     # aliases differ only in case. The resolver below is case insensitive.
     for current, given in zip(query.find_all(exp.TableAlias), original.find_all(exp.TableAlias)):
@@ -1964,11 +2028,11 @@ def order_pivot_outputs(
                 alias = item.args["alias"]
                 alias.set("this", given_item.alias)
                 alias.meta["case_sensitive"] = True
-    _mark_ambiguous_pivot_columns(query, columns)
+    _mark_ambiguous_positional_columns(query, columns)
     return True
 
 
-def _mark_ambiguous_pivot_columns(
+def _mark_ambiguous_positional_columns(
     query: exp.Expr, columns: t.Callable[[exp.Table], t.Iterable[str]]
 ) -> None:
     """Resolve duplicate names while all public sources are still visible.
@@ -2269,12 +2333,17 @@ def _positional_pivot_outputs(
     ]
 
 
-def _restore_pivot_names(query: exp.Expr) -> None:
+def _restore_positional_names(query: exp.Expr) -> None:
     """Only the result boundary may safely expose duplicate column names."""
     if not isinstance(query, exp.Select):
         return
-    for pivot in query.find_all(exp.Pivot):
-        if info := pivot.meta.get("spark_positional"):
+    for select in query.find_all(exp.Select):
+        if select.meta.get("spark_arity_mismatch"):
+            select.where(_pivot_binding_error("ASSIGNMENT_ARITY_MISMATCH"), copy=False)
+        elif width := select.meta.get("spark_star_width"):
+            _check_star_width(select, width)
+    for owner in query.find_all(exp.Pivot, exp.Select):
+        if info := owner.meta.get("spark_positional"):
             for ident in query.find_all(exp.Identifier):
                 if (position := ident.meta.get("spark_duplicate_position")) is not None:
                     ident.set("this", f"{info[0]}{position}_{ident.name}{info[0]}")
@@ -3848,12 +3917,16 @@ def _pivot_used_outputs(
                 if root is order and name in aliases:
                     used.add(aliases[name].unalias().name.lower())
     if width is not None:
-        # ROW comparison checks arity during binding. The constant arm
-        # makes the comparison unnecessary at execution, even for NULLs.
-        actual = exp.Anonymous(this="ROW", expressions=[exp.Columns(this=exp.Star(), unpack=True)])
-        expected = exp.Anonymous(this="ROW", expressions=[exp.null() for _ in range(width)])
-        query.where(exp.or_(exp.true(), actual.eq(expected)), copy=False)
+        _check_star_width(query, width)
     return used & names
+
+
+def _check_star_width(query: exp.Select, width: int) -> None:
+    # ROW comparison checks arity during binding. The constant arm
+    # makes the comparison unnecessary at execution, even for NULLs.
+    actual = exp.Anonymous(this="ROW", expressions=[exp.Columns(this=exp.Star(), unpack=True)])
+    expected = exp.Anonymous(this="ROW", expressions=[exp.null() for _ in range(width)])
+    query.where(exp.or_(exp.true(), actual.eq(expected)), copy=False)
 
 
 def _pivot_aggregate_cast(body: exp.Expr, checked_sum: bool) -> t.Optional[exp.Cast]:
@@ -4138,7 +4211,7 @@ def fold_pivot_in_constants(
     for DuckDB SQL generation (never called on the shared input AST, so Spark exports stay intact).
     """
     if not only_truncating_int_casts:
-        _restore_pivot_names(expression)
+        _restore_positional_names(expression)
         protected = set()
         for barrier, where in _filtered_pivot_barriers(expression):
             # Even with LIMIT intact, DuckDB can discard its whole input by
@@ -6589,8 +6662,8 @@ def rename_lambda_parameters(expression: exp.Expr, view_columns: t.Iterable[str]
     """
     Rename the parameters of lambdas that DuckDB can take for a table or column.
 
-    In Spark, `a.b` reads a field of the parameter `a`. DuckDB first looks for a table or column with
-    this name. `view_columns` has those of the temporary views that the query reads.
+    In other databases, `a.b` reads a field of the parameter `a`. DuckDB first looks for a table or
+    column with this name. `view_columns` has those of the temporary views that the query reads.
     """
     if not expression.find(exp.Lambda):
         return
@@ -6632,33 +6705,63 @@ def _is_field_name(identifier: exp.Identifier) -> bool:
     )
 
 
+def find_lambda_names(expression: exp.Expr) -> t.Set[str]:
+    """
+    Find names in front of a field that SQLGlot takes for the parameter of a lambda.
+
+    In SQL for DuckDB, `a.b` can also be a column of a table `a`. DuckDB looks for that first.
+    """
+    return {
+        field.this.name
+        for function in expression.find_all(exp.Lambda)
+        for field in function.find_all(exp.Dot)
+        if isinstance(field.this, exp.Identifier)
+    }
+
+
 def alias_pivoted_ctes(expression: exp.Expr) -> None:
     """
     Use the name of the CTE as the alias of a pivoted table.
 
     SQLGlot before 30.24 looks up the CTE by this alias. Before 30.33, it can lose the column names
-    of an alias.
+    of an alias. All versions mix up the table with one of an outer query that has the same name.
     """
     from sqlglot.optimizer.scope import traverse_scope
 
-    if sqlglot_version() >= (30, 33) or not expression.find(exp.Pivot):
+    if not expression.find(exp.Pivot):
         return
+    is_old = sqlglot_version() < (30, 33)
     tables = expression.find_all(exp.Table, exp.Subquery, exp.UDTF, exp.Pivot)
     names = [table.alias_or_name for table in tables]
     for scope in traverse_scope(expression):
         source_names = [name for name, _ in scope.references]
+        outer_names: t.Set[str] = set()
+        inner = scope
+        while inner.parent:
+            if inner.can_be_correlated:
+                outer_names.update(name for name, _ in inner.parent.references)
+            inner = inner.parent
         for table in scope.tables:
             pivots, alias = table.args.get("pivots"), table.args.get("alias")
-            if not pivots or pivots[0].unpivot or not alias:
+            if not pivots or pivots[0].unpivot or table.db or table.name not in scope.cte_sources:
                 continue
-            if table.db or table.name not in scope.cte_sources:
+            is_outer_name = table.alias_or_name in outer_names
+            if not is_outer_name and not (alias and is_old):
                 continue
-            if pivots[0].args.get("next_to_star") or pivots[0].args.get("has_other_values"):
+            if pivots[0].args.get("has_other_values"):
                 # SQLGlot's error is better than a wrong result
                 continue
+            if not alias:
+                alias = exp.TableAlias(this=table.this.copy())
+                table.set("alias", alias)
+            is_next_to_star = is_old and pivots[0].args.get("next_to_star")
+            cte = scope.cte_sources[table.name].expression.find_ancestor(exp.CTE)
+            own_name = cte and cte.args.get("own_name")
+            if is_next_to_star and not (alias.name == own_name != pivots[-1].alias):
+                continue
             # SQLGlot can mix up tables that have the same name, also if one is in an inner query
-            is_taken = alias.name != table.name and table.name in names
-            needs_subquery = alias.columns or is_taken
+            is_taken = table.name in (outer_names if alias.name == table.name else names)
+            needs_subquery = (alias.columns or is_taken) and not is_next_to_star
             name = table.this
             if needs_subquery:
                 name = exp.to_identifier(find_new_name(names, name.name), quoted=name.quoted)
@@ -6676,6 +6779,809 @@ def alias_pivoted_ctes(expression: exp.Expr) -> None:
             if needs_subquery:
                 query = exp.select("*").from_(exp.Table(this=table.this.copy()))
                 table.replace(exp.Subquery(**{**table.args, "this": query}))
+
+
+def pushdown_unambiguous_predicates(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
+    """
+    Move conditions into the queries they filter, unless a subquery in them reuses a table name.
+
+    SQLGlot only compares names. It would take the columns of a table in the subquery for those of
+    the outer table with the same name, or move a subquery above a CTE it reads.
+    """
+    from sqlglot.optimizer.pushdown_predicates import pushdown_predicates
+    from sqlglot.optimizer.scope import traverse_scope
+
+    scopes = traverse_scope(expression)
+    references = scopes[-1].ref_count() if scopes else {}
+    with_ = expression.args.get("with_")
+    cte_order = {cte.alias: i for i, cte in enumerate(with_.expressions if with_ else ())}
+    for scope in scopes:
+        source_positions = [
+            cte_order[node.name]
+            for node, source in scope.selected_sources.values()
+            if isinstance(node, exp.Table)
+            and not node.db
+            and not node.catalog
+            and node.name in cte_order
+            and isinstance(getattr(source, "expression", None), exp.Select)
+            and references[id(source)] == 1
+        ]
+        for subquery in scope.subquery_scopes:
+            tables = list(
+                subquery.expression.find_all(exp.Table, exp.Subquery, exp.UDTF, exp.Pivot)
+            )
+            names = {table.alias_or_name for table in tables}
+            cte_positions = [
+                cte_order[table.name]
+                for table in tables
+                if isinstance(table, exp.Table)
+                and not table.db
+                and not table.catalog
+                and table.name in cte_order
+            ]
+            if any(_renames_columns(scope, name, references) for name in names) or (
+                cte_positions and source_positions and max(cte_positions) >= min(source_positions)
+            ):
+                _keep_condition(subquery.expression)
+        if sqlglot_version() < (30, 22):
+            # These versions can move some parts of an OR and forget the others
+            for condition in scope.find_all(exp.Or):
+                if len(exp.column_table_names(condition)) > 1:
+                    _keep_condition(condition)
+    expression = pushdown_predicates(expression, dialect=dialect)
+    if sqlglot_version() < (30, 23):
+        # To merge a joined query, these versions look for all columns of the join condition in it,
+        # also for those of a table in a subquery
+        for scope in traverse_scope(expression):
+            for join in scope.expression.args.get("joins") or []:
+                queries = join.args["on"].find_all(exp.Query) if join.args.get("on") else []
+                query = _get_source_query(scope, join.alias_or_name)
+                if query and any(subquery.args.get("other_table") for subquery in queries):
+                    _keep_query(query)
+    for node in list(expression.find_all(exp.Column, exp.Query)):
+        node.set("other_table", None)
+    return expression
+
+
+def _renames_columns(scope: t.Any, name: str, references: t.Mapping[int, int]) -> bool:
+    """
+    Whether SQLGlot can move a condition on this table into a query that renames its columns.
+
+    It only moves a condition into a SELECT that is read once, and from there into the next one.
+    """
+    while isinstance(select := _get_source_query(scope, name), exp.Select):
+        scope = scope.selected_sources[name][1]
+        if references[id(scope)] > 1:
+            return False
+        for projection in select.selects:
+            column = projection.unalias()
+            names = (name, projection.alias_or_name)
+            if not isinstance(column, exp.Column) or (column.table, column.name) != names:
+                return True
+    return False
+
+
+def _get_source_query(scope: t.Any, name: str) -> t.Optional[exp.Query]:
+    _, source = scope.selected_sources.get(name, (None, None))
+    query = getattr(source, "expression", None)
+    return query if isinstance(query, exp.Query) else None
+
+
+def _keep_condition(condition: exp.Expr) -> None:
+    query = condition.parent_select
+    for node in list(condition.find_all(exp.Column, exp.Query)):
+        if node.parent_select is query:
+            # SQLGlot doesn't move a condition with columns of another table
+            node.set("other_table", exp.column("_", table="_"))
+
+
+def has_unknown_columns(expression: exp.Expr) -> bool:
+    """
+    Find columns that their query can't see.
+
+    SQLGlot can lose a column that a CTE or a derived table in a subquery reads from an outer query.
+    """
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+
+    pivots = {pivot.alias for pivot in expression.find_all(exp.Pivot)}
+    for scope in traverse_scope(expression):
+        tables = {name for name, _ in scope.references}
+        for column in scope.columns:
+            # A field of a struct can have more names in front of it than just the table
+            names = [part.name for part in column.parts[:-1]]
+            if not names or not pivots.isdisjoint(names) or column.find_ancestor(exp.Pivot):
+                continue
+            if tables.isdisjoint(names):
+                if not scope.can_be_correlated:
+                    return True
+                continue
+            source = scope.sources.get(column.table) if len(names) == 1 else None
+            if isinstance(source, Scope) and isinstance(source.expression, exp.Query):
+                columns = source.outer_columns or source.expression.named_selects
+                if column.name not in columns and "*" not in columns:
+                    return True
+    return False
+
+
+def has_unclear_names(expression: exp.Expr, schema: Schema) -> bool:
+    """Whether only DuckDB can tell what a name means. SQLGlot would guess it or raise an error."""
+    lambda_names = find_lambda_names(expression)
+    tables = expression.find_all(exp.Table, exp.Subquery)
+    return (
+        any(table.alias_or_name in lambda_names for table in tables)
+        or has_repeated_aliases(expression)
+        or any(is_unclear for _, _, is_unclear in find_columns_of_outer_ctes(expression, schema))
+        or any(True for _ in find_local_struct_shadowing_outer(expression, schema))
+        or any(True for _ in find_columns_of_unclear_tables(expression, schema))
+        or any(True for _ in find_whole_row_columns(expression, schema))
+        or any(True for _ in find_ambiguous_select_aliases(expression, schema))
+    )
+
+
+def has_outer_cte_shadowing(expression: exp.Expr, schema: Schema) -> bool:
+    """Whether any outer table reference in a subquery is shadowed by an inner column."""
+    from sqlglot.optimizer.scope import traverse_scope
+
+    for scope in traverse_scope(expression):
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        if len(own_tables) != len(set(own_tables)):
+            continue
+        for column in scope.external_columns:
+            _, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            table_scope, count, _ = next(_find_tables(scope, names), (scope, 0, []))
+            if table_scope is scope or count != 1:
+                continue
+            if any(names[0] in _source_columns(scope, table, schema) for table in own_tables):
+                return True
+    return False
+
+
+def has_repeated_aliases(expression: exp.Expr) -> bool:
+    """Whether a query gives two of its tables the same alias. SQLGlot can't optimize that."""
+    from sqlglot.optimizer.scope import traverse_scope
+
+    for scope in traverse_scope(expression):
+        aliases = [
+            name
+            for name, table in scope.references
+            if name and (table.alias or not isinstance(table, exp.Table))
+        ]
+        if len(aliases) > len(set(aliases)):
+            return True
+    return False
+
+
+def _column_root_and_parts(column: exp.Column) -> t.Tuple[exp.Expr, t.List[exp.Identifier]]:
+    """Get a column with any enclosing struct-field dots, and all of its identifier parts."""
+    parts = [part for part in column.parts if isinstance(part, exp.Identifier)]
+    if len(parts) != len(column.parts):
+        return column, []
+    node: exp.Expr = column
+    while isinstance(node.parent, exp.Dot) and node.arg_key == "this":
+        if not isinstance(node.parent.expression, exp.Identifier):
+            break
+        node = node.parent
+        parts.append(node.expression)
+    return node, parts
+
+
+def _source_columns(
+    scope: t.Any, table_name: str, schema: Schema, seen: t.Optional[t.Set[int]] = None
+) -> t.Sequence[str]:
+    """Get columns of a source, following SELECT * through derived tables and CTEs."""
+    from sqlglot.optimizer.resolver import Resolver
+    from sqlglot.optimizer.scope import Scope
+
+    ref_names = [name for name, _ in scope.references]
+    if table_name not in scope.sources or len(ref_names) > len(set(ref_names)):
+        return []
+    columns = list(Resolver(scope, schema).get_source_columns(table_name))
+    if "*" not in columns:
+        return columns
+    source = scope.sources.get(table_name)
+    if not isinstance(source, Scope):
+        return columns
+    seen = seen if seen is not None else set()
+    if id(source) in seen:
+        return columns
+    seen.add(id(source))
+    sub_names = [name for name, _ in source.references]
+    if len(sub_names) > len(set(sub_names)):
+        return columns
+    resolved: t.List[str] = [col for col in columns if col != "*"]
+    for sub_name in source.selected_sources:
+        for col in _source_columns(source, sub_name, schema, seen):
+            if col != "*" and col not in resolved:
+                resolved.append(col)
+    return resolved or columns
+
+
+def _is_lambda_parameter(column: exp.Column) -> bool:
+    """Whether a column's leading identifier is bound by an enclosing lambda parameter."""
+    if not column.parts or not isinstance(column.parts[0], exp.Identifier):
+        return False
+    lead = column.parts[0].name
+    node: t.Optional[exp.Expr] = column.parent
+    while node is not None:
+        if isinstance(node, exp.Lambda) and any(p.name == lead for p in node.expressions):
+            return True
+        node = node.parent
+    return False
+
+
+def find_whole_row_columns(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Column, t.List[exp.Table]]]:
+    """
+    Find bare or schema-qualified columns matching a local table as a whole-row reference.
+
+    In DuckDB, `MAX(s)` over `FROM d.s` and `MAX(b.a)` over unaliased `FROM b.a` read the whole
+    row as a struct, whereas SQLGlot would rebind them to an outer scalar column or raise an
+    unresolved-column error.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    for scope in traverse_scope(expression):
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        if not own_tables:
+            continue
+        own_table_set = set(own_tables)
+        own_cols = {
+            col
+            for tname in own_tables
+            for col in _source_columns(scope, tname, schema)
+            if col != "*"
+        }
+        own_schema_tables: t.Dict[t.Tuple[str, ...], t.List[exp.Table]] = {}
+        for table in scope.tables:
+            if not table.alias and table.db:
+                key = (
+                    (table.catalog, table.db, table.name)
+                    if table.catalog
+                    else (table.db, table.name)
+                )
+                own_schema_tables.setdefault(key, []).append(table)
+        select_aliases = (
+            set(scope.expression.named_selects)
+            if isinstance(scope.expression, exp.Select)
+            else set()
+        )
+        for column in columns:
+            if (
+                not isinstance(column.this, exp.Identifier)
+                or column.find_ancestor(exp.Pivot)
+                or _is_lambda_parameter(column)
+                or (isinstance(column.parent, exp.Dot) and column.arg_key == "this")
+            ):
+                continue
+            if not column.table and not column.db and not column.catalog:
+                name = column.name
+                if name not in own_table_set or name in own_cols:
+                    continue
+                if name in select_aliases and column.find_ancestor(
+                    exp.Order, exp.Group, exp.Having, exp.Qualify
+                ):
+                    continue
+                yield column, []
+            elif own_schema_tables:
+                parts = [part.name for part in column.parts if isinstance(part, exp.Identifier)]
+                if len(parts) != len(column.parts) or len(parts) < 2:
+                    continue
+                matched = own_schema_tables.get(tuple(parts))
+                if matched and not any(
+                    ref_name == parts[0] and ref_table not in matched
+                    for ref_name, ref_table in scope.references
+                ):
+                    yield column, matched
+
+
+def find_ambiguous_select_aliases(expression: exp.Expr, schema: Schema) -> t.Iterator[exp.Column]:
+    """
+    Find unqualified columns matching a non-trivial SELECT alias in the same SELECT when a local
+    source has unknown columns (or on older SQLGlot, a known column with that name).
+
+    In DuckDB, input columns take precedence over SELECT aliases in SELECT/WHERE/GROUP BY/HAVING,
+    whereas SQLGlot < 30.33 expands the alias unconditionally and SQLGlot >= 30.33 raises
+    OptimizeError when source schemas are missing.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    older_sqlglot = sqlglot_version() < (30, 33)
+    for scope in traverse_scope(expression):
+        select = scope.expression
+        if not isinstance(select, exp.Select) or not scope.sources:
+            continue
+        columns = [
+            column
+            for column in select.find_all(exp.Column)
+            if column.parent_select is select and id(column) not in seen
+        ]
+        seen.update(map(id, columns))
+        alias_projections: t.Dict[str, t.List[exp.Expr]] = {}
+        for proj in select.selects:
+            if isinstance(proj, exp.Alias) and proj.alias:
+                if (
+                    isinstance(proj.this, exp.Column)
+                    and not proj.this.table
+                    and not proj.this.db
+                    and not proj.this.catalog
+                    and proj.this.name.lower() == proj.alias.lower()
+                ):
+                    continue
+                alias_projections.setdefault(proj.alias.lower(), []).append(proj)
+        if not alias_projections:
+            continue
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        has_unknown_source = len(own_tables) != len(set(own_tables)) or not own_tables
+        own_cols: t.Set[str] = set()
+        if not has_unknown_source:
+            for tname in own_tables:
+                cols = _source_columns(scope, tname, schema)
+                if not cols or "*" in cols:
+                    has_unknown_source = True
+                own_cols.update(c.lower() for c in cols if c != "*")
+        candidates: t.List[exp.Column] = []
+        ambiguous_names: t.Set[str] = set()
+        for column in columns:
+            if (
+                column.parent_select is not select
+                or column.table
+                or column.db
+                or column.catalog
+                or not isinstance(column.this, exp.Identifier)
+                or column.find_ancestor(exp.Pivot, exp.Order)
+                or _is_lambda_parameter(column)
+                or (isinstance(column.parent, exp.Dot) and column.arg_key == "this")
+            ):
+                continue
+            lname = column.name.lower()
+            projs = alias_projections.get(lname)
+            if not projs:
+                continue
+            if not (has_unknown_source or (older_sqlglot and lname in own_cols)):
+                continue
+            candidates.append(column)
+            in_own_def = False
+            if len(projs) == 1:
+                parent = column.parent
+                while parent is not None and parent is not select:
+                    if parent is projs[0]:
+                        in_own_def = True
+                        break
+                    parent = parent.parent
+            if not in_own_def:
+                ambiguous_names.add(lname)
+        for column in candidates:
+            if column.name.lower() in ambiguous_names:
+                yield column
+
+
+def find_shadowed_outer_columns(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier]]]:
+    """
+    Find unqualified outer references that `qualify` would prefix with an outer table name
+    colliding with a column of the inner query (for example `z.x` turned into `s.z.x` next to
+    an inner column `s`).
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen: t.Set[int] = set()
+    for scope in traverse_scope(expression):
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        if not scope.is_subquery:
+            continue
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        own_cols = {
+            col
+            for tname in own_tables
+            for col in _source_columns(scope, tname, schema)
+            if col != "*"
+        }
+        if not own_cols:
+            continue
+        for column in columns:
+            if column.find_ancestor(exp.Pivot) or _is_lambda_parameter(column):
+                continue
+            node, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            if len(parts) > 1 and next(_find_tables(scope, names), None) is not None:
+                continue
+            col_name = names[0]
+            if col_name in own_cols or (len(parts) == 1 and col_name in scope.sources):
+                continue
+            outer = scope.parent
+            can_read = scope.is_subquery
+            while outer is not None and can_read:
+                outer_refs = [name for name, _ in outer.references]
+                outer_matches = (
+                    [
+                        tname
+                        for tname in outer.selected_sources
+                        if col_name in _source_columns(outer, tname, schema)
+                    ]
+                    if len(outer_refs) == len(set(outer_refs))
+                    else []
+                )
+                if outer_matches:
+                    if any(tname in own_cols for tname in outer_matches):
+                        yield node, parts
+                    break
+                can_read = outer.is_subquery
+                outer = outer.parent
+
+
+def _dtype_could_be_struct(dtype: t.Optional[exp.DataType]) -> bool:
+    return dtype is None or dtype.is_type(
+        exp.DataType.Type.STRUCT,
+        exp.DataType.Type.UNION,
+        exp.DataType.Type.UNKNOWN,
+        exp.DataType.Type.NULL,
+    )
+
+
+def _expr_could_be_struct(
+    expr: exp.Expr,
+    scope: t.Any,
+    schema: Schema,
+    seen: t.Set[t.Tuple[int, str, str]],
+) -> bool:
+    inner = expr.unalias()
+    if isinstance(inner, exp.Struct):
+        return True
+    if isinstance(inner, (exp.Literal, exp.Boolean)):
+        return False
+    if isinstance(inner, exp.Cast):
+        to = inner.to
+        return not isinstance(to, exp.DataType) or _dtype_could_be_struct(to)
+    if isinstance(inner, exp.Column) and not inner.db and not inner.catalog:
+        if inner.table:
+            if inner.table in scope.sources:
+                return _column_could_be_struct(scope, inner.table, inner.name, schema, seen)
+            return True
+        matches = [
+            src_name
+            for src_name in scope.selected_sources
+            if inner.name in _source_columns(scope, src_name, schema)
+        ]
+        return not matches or any(
+            _column_could_be_struct(scope, src_name, inner.name, schema, seen)
+            for src_name in matches
+        )
+    annotated = TypeAnnotator(schema=schema).annotate(inner.copy())
+    return _dtype_could_be_struct(annotated.type)
+
+
+def _column_could_be_struct(
+    scope: t.Any,
+    table_name: str,
+    col_name: str,
+    schema: Schema,
+    seen: t.Optional[t.Set[t.Tuple[int, str, str]]] = None,
+) -> bool:
+    from sqlglot.optimizer.scope import Scope
+
+    seen = seen if seen is not None else set()
+    key = (id(scope), table_name, col_name)
+    if key in seen:
+        return True
+    seen.add(key)
+
+    source = scope.sources.get(table_name)
+    if isinstance(source, exp.Table):
+        dtype = schema.get_column_type(source, col_name)
+        if isinstance(dtype, str):
+            dtype = exp.DataType.build(dtype, dialect=schema.dialect)
+        return _dtype_could_be_struct(dtype if isinstance(dtype, exp.DataType) else None)
+    if not isinstance(source, Scope):
+        return True
+
+    query = source.expression
+    if isinstance(query, exp.Union):
+        union_scopes = source.union_scopes
+        if not union_scopes:
+            return True
+        return any(
+            _column_could_be_struct(branch, branch_src, col_name, schema, seen)
+            for branch in union_scopes
+            for branch_src in branch.selected_sources
+            if col_name in _source_columns(branch, branch_src, schema)
+        )
+    if not isinstance(query, exp.Select):
+        return True
+
+    for projection in query.selects:
+        if isinstance(projection, exp.Star) or (
+            isinstance(projection, exp.Column) and projection.is_star
+        ):
+            continue
+        if projection.alias_or_name == col_name:
+            return _expr_could_be_struct(projection, source, schema, seen)
+
+    if any(
+        isinstance(p, exp.Star) or (isinstance(p, exp.Column) and p.is_star) for p in query.selects
+    ):
+        matches = [
+            sub_name
+            for sub_name in source.selected_sources
+            if col_name in _source_columns(source, sub_name, schema)
+        ]
+        if matches:
+            return any(
+                _column_could_be_struct(source, sub_name, col_name, schema, seen)
+                for sub_name in matches
+            )
+    return True
+
+
+def find_local_struct_shadowing_outer(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier]]]:
+    """
+    Find 2-part references `t.f` where `t` matches an outer table AND a local source has a
+    struct (or unknown-type) column named `t`.
+
+    DuckDB resolves `t.f` to the local struct field, whereas SQLGlot binds it to outer `t.f`.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    for scope in traverse_scope(expression):
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        if len(own_tables) != len(set(own_tables)):
+            continue
+        for column in scope.external_columns:
+            node, parts = _column_root_and_parts(column)
+            if len(parts) != 2:
+                continue
+            names = [part.name for part in parts]
+            table_scope, count, _ = next(_find_tables(scope, names), (scope, 0, []))
+            if table_scope is scope or count != 1:
+                continue
+            for table in own_tables:
+                if names[0] in _source_columns(scope, table, schema) and _column_could_be_struct(
+                    scope, table, names[0], schema
+                ):
+                    yield node, parts
+                    break
+
+
+def find_columns_of_outer_ctes(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier], bool]]:
+    """
+    Find columns of outer tables that SQLGlot can take for a field of a column in their own query.
+
+    This covers outer CTEs with an alias that is their own name, and dotted field accesses on any
+    outer table. The third value is whether the query has a column with that name, too. Only DuckDB
+    can tell then which one is meant.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    ctes = {cte.alias: cte for cte in expression.find_all(exp.CTE)}
+    for scope in traverse_scope(expression):
+        own_tables = [name for name, _ in scope.references if name in scope.sources]
+        has_unique_names = len(own_tables) == len(set(own_tables))
+        next_sources = scope.parent.sources if scope.parent else {}
+        for column in scope.external_columns:
+            node, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            table_scope, count, tables = next(_find_tables(scope, names), (scope, 0, []))
+            if table_scope is scope or count != 1:
+                continue
+            cte = ctes.get(tables[-1].name)
+            has_fields = len(names) > 2
+            if not has_fields and (
+                not cte
+                or cte.args.get("own_name") != names[0]
+                # SQLGlot always looks for `t.x` in the next outer query
+                or names[0] in next_sources
+            ):
+                continue
+            yield (
+                node,
+                parts,
+                has_unique_names
+                and any(names[0] in _source_columns(scope, table, schema) for table in own_tables),
+            )
+
+
+def find_columns_of_unclear_tables(
+    expression: exp.Expr, schema: Schema
+) -> t.Iterator[t.Tuple[exp.Expr, t.List[exp.Identifier], int, t.List[exp.Expr]]]:
+    """
+    Find columns for which SQLGlot can choose the wrong table.
+
+    It takes `t.x` for a column of the query's own table `t`, even if only an outer one has it. For
+    `d.t.x`, it uses the next table `t`, even if that isn't in `d` or if `t` is a column of `d`. The
+    third value is how many of the names belong to the first possible table, and the fourth lists
+    any unaliased tables matched by full name.
+    """
+    from sqlglot.optimizer.scope import traverse_scope
+
+    seen = set()
+    for scope in traverse_scope(expression):
+        # An outer query also has the columns of its subqueries, but not their tables
+        columns = [column for column in scope.columns if id(column) not in seen]
+        seen.update(map(id, columns))
+        for column in columns:
+            node, parts = _column_root_and_parts(column)
+            if not parts:
+                continue
+            names = [part.name for part in parts]
+            guess = _guess_table(scope, [part.name for part in column.parts])
+            matches = list(_find_tables(scope, names))
+            if [match[:2] for match in matches] == [guess]:
+                continue
+            possible = []
+            for table_scope, count, tables in matches:
+                known = _get_known_columns(table_scope, names[count - 1], schema)
+                is_own = table_scope is scope
+                if not is_own or not known or names[count] in known:
+                    possible.append((table_scope, count, tables))
+                # DuckDB falls through when a field extraction hits a non-struct column; SQLGlot
+                # already compares the full names of the query's own tables.
+                if (names[count] in known and len(names) == count + 1) or (is_own and count > 1):
+                    break
+            if possible:
+                (table_scope, count, tables), *others = possible
+                # The same table would have the same columns
+                if guess != (table_scope, count) or any(other[2] != tables for other in others):
+                    full_tables = [table for _, c, ts in possible if c > 1 for table in ts]
+                    yield node, parts, count, full_tables
+
+
+def hide_columns_of_outer_tables(
+    expression: exp.Expr, schema: Schema, *, hide_shadowed_outer: bool = True
+) -> exp.Expr:
+    """
+    Rule that has to run before `qualify`, and `show_columns_of_outer_tables` after it.
+
+    SQLGlot would raise an error for a column that only an outer table with the same name has. Before
+    30.22, it only finds a CTE from all nested queries by its own name. With an alias, it can take
+    `t.x` for a field of a column `t` if a table there has unknown columns.
+    """
+    columns = [
+        (node, parts, 1, []) for node, parts, _ in find_columns_of_outer_ctes(expression, schema)
+    ]
+    columns.extend(find_columns_of_unclear_tables(expression, schema))
+    verbatim: t.Dict[int, t.Tuple[exp.Expr, t.List[exp.Identifier]]] = (
+        {id(node): (node, parts) for node, parts in find_shadowed_outer_columns(expression, schema)}
+        if hide_shadowed_outer
+        else {}
+    )
+    for column, full_tables in find_whole_row_columns(expression, schema):
+        parts = [part for part in column.parts if isinstance(part, exp.Identifier)]
+        if parts:
+            for table in full_tables:
+                table.meta["keep_full_name"] = True
+            verbatim.setdefault(id(column), (column, parts))
+    for column in find_ambiguous_select_aliases(expression, schema):
+        verbatim.setdefault(id(column), (column, [t.cast(exp.Identifier, column.this)]))
+
+    hidden_ids: t.Set[int] = set()
+    for node, parts, count, full_tables in {
+        id(node): (node, parts, count, full_tables) for node, parts, count, full_tables in columns
+    }.values():
+        hidden_ids.add(id(node))
+        for table in full_tables:
+            table.meta["keep_full_name"] = True
+        hidden = exp.Dot.build(parts)
+        hidden.meta["table_names"] = count
+        node.replace(hidden)
+
+    for node_id, (node, parts) in verbatim.items():
+        if node_id in hidden_ids:
+            continue
+        if len(parts) > 1:
+            hidden_node: exp.Expr = exp.Dot.build([p.copy() for p in parts])
+            hidden_node.meta["hidden_column"] = node.copy()
+            node.replace(hidden_node)
+        else:
+            var = exp.Var(this=parts[0].name)
+            var.meta["hidden_column"] = node.copy()
+            node.replace(var)
+    return expression
+
+
+def show_columns_of_outer_tables(expression: exp.Expr) -> exp.Expr:
+    for table in expression.find_all(exp.Table):
+        # The alias is from `qualify`
+        if table.meta.pop("keep_full_name", False) and table.alias == table.name:
+            table.set("alias", None)
+    for hidden in list(expression.find_all(exp.Var, exp.Dot)):
+        original = hidden.meta.get("hidden_column")
+        if original is not None:
+            hidden.replace(original)
+            continue
+        if isinstance(hidden, exp.Dot):
+            count = hidden.meta.get("table_names")
+            if not count:
+                continue
+            parts = t.cast(t.List[exp.Identifier], list(hidden.flatten()))
+            hidden.replace(
+                exp.column(parts[count], *reversed(parts[:count]), fields=parts[count + 1 :])
+            )
+    return expression
+
+
+def _has_full_name(table: exp.Expr, names: t.List[str]) -> bool:
+    parts = table.parts if isinstance(table, exp.Table) else []
+    return [part.name for part in parts][-len(names) :] == names
+
+
+def _guess_table(scope: t.Any, names: t.List[str]) -> t.Optional[t.Tuple[t.Any, int]]:
+    """
+    Get the query with the table that SQLGlot uses for a column, and how many names belong to it.
+
+    SQLGlot only compares the name in front of the last one, and then the first one.
+    """
+    for start in (len(names) - 2, 0):
+        for table_scope, _, _ in _find_tables(scope, names[start : start + 2]):
+            return table_scope, start + 1
+    return None
+
+
+def _find_tables(
+    scope: t.Any, names: t.List[str]
+) -> t.Iterator[t.Tuple[t.Any, int, t.List[exp.Expr]]]:
+    """
+    Find the tables that the names of a column can start with, in the order in which DuckDB looks.
+
+    For `d.t.x`, that is a table `d.t` or else a table `d` with a column `t`, first in the query
+    itself and then in its outer queries. The second value is how many names belong to the table.
+    """
+    can_read = True
+    while scope:
+        for count in range(len(names) - 1, 0, -1) if can_read else []:
+            tables = [
+                table
+                for name, table in scope.references
+                if name == names[count - 1]
+                # DuckDB only knows the full name of a table without an alias
+                and (count == 1 or (not table.alias and _has_full_name(table, names[:count])))
+            ]
+            if tables:
+                yield scope, count, tables
+        # A CTE or a derived table can't read the other tables of its query
+        can_read = scope.is_subquery
+        scope = scope.parent
+
+
+def _get_known_columns(scope: t.Any, name: str, schema: Schema) -> t.Sequence[str]:
+    """Get the columns of a table, or nothing if SQLGlot doesn't know all of them."""
+    from sqlglot.optimizer.resolver import Resolver
+
+    names = [name for name, _ in scope.references]
+    if name not in scope.sources or len(names) > len(set(names)):
+        return []
+    columns = Resolver(scope, schema).get_source_columns(name)
+    return [] if "*" in columns else columns
+
+
+def wrap_table_aliases(expression: exp.Expr) -> exp.Expr:
+    """
+    Optimizer rule that has to run before `merge_subqueries`.
+
+    SQLGlot sets a plain identifier as the alias where it moves a nested CTE to the top. Since 30.33,
+    it can't rename such an alias.
+    """
+    for table in expression.find_all(exp.Table):
+        alias = table.args.get("alias")
+        if isinstance(alias, exp.Identifier):
+            table.set("alias", exp.TableAlias(this=alias))
+    return expression
 
 
 def _extract_struct_field_type(
