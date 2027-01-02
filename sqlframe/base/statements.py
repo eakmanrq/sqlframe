@@ -32,6 +32,7 @@ from sqlframe.base.differences import (
     CHOOSES,
     COMPARISONS,
     DIFFERENCE,
+    INTEGER_SIZES,
     IS_RIGHT,
     LONG_HEX,
     OTHER_FLAGS,
@@ -1063,6 +1064,10 @@ def _null_operand(node: exp.Expr) -> bool:
     node = node.unnest()
     while isinstance(node, exp.Cast):
         node = node.this.unnest()
+    if type(node) in COMPARISONS:
+        return _null_operand(node.this) or _null_operand(node.expression)
+    if isinstance(node, exp.Not):
+        return _null_operand(node.this)
     if isinstance(node, exp.Nullif):
         return (
             _null_operand(node.this)
@@ -1095,6 +1100,16 @@ def _filter_of(node: exp.Expr) -> t.Optional[exp.Expr]:
     return None
 
 
+def _integer_width(value: exp.Expr) -> int:
+    """Width of a folded integer literal, retaining explicit cast types."""
+    value = value.unnest()
+    if isinstance(value, exp.Cast):
+        return INTEGER_SIZES[value.to.this]
+    if value.is_int:
+        return 4 if -(2**31) <= value.to_py() < 2**31 else 8
+    return max(_integer_width(x) for x in value.iter_expressions())
+
+
 def _identity_column(
     key: exp.Expr, typed_columns: t.Dict[int, exp.Column], *, binding: bool = False
 ) -> t.Optional[exp.Column]:
@@ -1102,13 +1117,24 @@ def _identity_column(
     key = key.unnest()
     if isinstance(key, exp.Column):
         return typed_columns.get(id(key), key)
+    if (isinstance(key, exp.If) and key.args.get("false")) or (
+        isinstance(key, exp.Case) and key.args.get("default")
+    ):
+        arms = [_identity_column(arm, typed_columns) for arm in _result_inputs(key)]
+        return arms[0] if arms and all(arm == arms[0] for arm in arms) else None
     # Spark removes neutral addends and factors in a filter. It
     # retains subtraction and arithmetic that promotes the column.
     if isinstance(key, (exp.Add, exp.Mul)) or (binding and isinstance(key, exp.Sub)):
         identity = 1 if isinstance(key, exp.Mul) else 0
         for expr, literal in ((key.this, key.expression), (key.expression, key.this)):
-            if _integer_constant(literal) == identity and (binding or literal.unnest().is_int):
-                return _identity_column(expr, typed_columns, binding=binding)
+            if _integer_constant(literal) == identity:
+                column = _identity_column(expr, typed_columns, binding=binding)
+                if binding or column is None or not column.type:
+                    return column
+                # A typed zero is neutral only if it does not promote the column.
+                size = INTEGER_SIZES.get(column.type.this, 0)
+                if size >= _integer_width(literal):
+                    return column
             if isinstance(key, exp.Sub):
                 break
     if isinstance(key, exp.Cast) and (column := _identity_column(key.this, typed_columns)):
@@ -1127,14 +1153,18 @@ def _identity_column(
     return None
 
 
-def _filter_self_comparison(test: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> bool:
+def _filter_self_comparison(
+    test: exp.Expr, typed_columns: t.Dict[int, exp.Column], non_null: t.Set[exp.Column]
+) -> bool:
     """Recognize comparisons Spark can simplify only in a filter."""
+    needs_non_null = False
     while True:
         if part := _predicate_input(test):
             test = part[0]
         elif isinstance(test, exp.Coalesce):
             # A comparison of the same column may be simplified under
             # COALESCE when Spark infers it cannot be NULL in this filter.
+            needs_non_null = True
             test = test.this
         elif (
             isinstance(test, exp.Case)
@@ -1144,14 +1174,34 @@ def _filter_self_comparison(test: exp.Expr, typed_columns: t.Dict[int, exp.Colum
             and _boolean_constant(default) is False
             and _boolean_constant(test.args["ifs"][0].args["true"]) is True
         ):
+            needs_non_null = True
             test = test.args["ifs"][0].this
+        elif (
+            isinstance(test, exp.If)
+            and _boolean_constant(test.args["true"]) is True
+            and (other := test.args.get("false")) is not None
+            and _boolean_constant(other) is False
+        ):
+            needs_non_null = True
+            test = test.this
         else:
             break
+    if isinstance(test, exp.Between):
+        others = [test.args["low"], test.args["high"]]
+        needs_non_null = True
+    elif type(test) in COMPARISONS:
+        others = [test.expression]
+    else:
+        return False
+    left = _identity_column(test.this, typed_columns)
     return (
-        type(test) in COMPARISONS
-        and (left := _identity_column(test.this, typed_columns)) is not None
-        and left == _identity_column(test.expression, typed_columns)
+        left is not None
+        and (not needs_non_null or left in non_null)
+        and all(left == _identity_column(x, typed_columns) for x in others)
     )
+
+
+_FilterFacts = t.Set[t.Tuple[exp.Column, t.Optional[exp.Expr]]]
 
 
 def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> bool:
@@ -1168,11 +1218,17 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
     columns = {typed_columns.get(id(c), c) for c in operand.find_all(exp.Column)}
     if not columns or _boolean_constant(operand) is not None:
         return True
+    if isinstance(operand, (exp.NullSafeEQ, exp.NullSafeNEQ)) and (
+        operand.this == operand.expression
+        or (
+            (left := _identity_column(operand.this, typed_columns)) is not None
+            and left == _identity_column(operand.expression, typed_columns)
+        )
+    ):
+        return True
     condition = _filter_of(operand)
     if condition is None:
         return False
-    if _filter_self_comparison(operand, typed_columns):
-        return True
 
     # An alternative containing the actual occurrence can constrain it
     # locally. Other alternatives constrain it only if they agree on a
@@ -1183,7 +1239,7 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
         path.add(id(current))
         current = current.parent
 
-    def bind(key: exp.Expr, value: exp.Expr) -> t.Set[t.Tuple[exp.Column, exp.Expr]]:
+    def bind(key: exp.Expr, value: exp.Expr) -> _FilterFacts:
         if value.find(exp.Column, exp.Query, exp.AggFunc, exp.Window, exp.Lambda):
             return set()
         if (column := _identity_column(key, typed_columns, binding=True)) is None:
@@ -1192,24 +1248,45 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
             value = exp.Literal.number(number)
         return {(column, value.unnest())}
 
-    def required(test: exp.Expr, negated: bool = False) -> t.Set[t.Tuple[exp.Column, exp.Expr]]:
+    def required(test: exp.Expr, negated: bool = False) -> t.Optional[_FilterFacts]:
+        # None means this branch cannot pass a filter, even with NOT.
+        # An empty set is a possible branch that supplies no constraints.
         test = test.unnest()
         if isinstance(test, exp.Not):
             return required(test.this, not negated)
-        if isinstance(test, exp.Or if negated else exp.And):
-            return required(test.this, negated) | required(test.expression, negated)
-        if isinstance(test, exp.And if negated else exp.Or):
-            for branch in (test.this, test.expression):
-                if id(branch) in path:
-                    return required(branch, negated)
-            return required(test.this, negated) & required(test.expression, negated)
+        if isinstance(test, (exp.Or, exp.And)):
+            alternative = isinstance(test, exp.Or) != negated
+            if alternative:
+                for branch in (test.this, test.expression):
+                    if id(branch) in path:
+                        return required(branch, negated)
+            a, b = required(test.this, negated), required(test.expression, negated)
+            if alternative:
+                if a is None or b is None:
+                    return a if b is None else b
+                return a & b
+            return None if a is None or b is None else a | b
+        if _null_operand(test) or _boolean_constant(test) is negated:
+            return None
+        facts: _FilterFacts = set()
+        # A comparison with NULL never passes. Track this separately
+        # from knowing which value the column must have.
+        if type(test) in COMPARISONS or (
+            negated and isinstance(test, exp.Is) and isinstance(test.expression, exp.Null)
+        ):
+            for value in test.iter_expressions():
+                if column := _identity_column(value, typed_columns, binding=True):
+                    facts.add((column, None))
         if isinstance(test, (exp.NEQ, exp.NullSafeNEQ) if negated else (exp.EQ, exp.NullSafeEQ)):
-            return bind(test.this, test.expression) | bind(test.expression, test.this)
+            facts |= bind(test.this, test.expression) | bind(test.expression, test.this)
         if not negated and isinstance(test, exp.In) and len(set(test.expressions)) == 1:
-            return bind(test.this, test.expressions[0])
-        return set()
+            facts |= bind(test.this, test.expressions[0])
+        return facts
 
-    return columns <= {column for column, _ in required(condition)}
+    facts = required(condition) or set()
+    return columns <= {c for c, v in facts if v is not None} or _filter_self_comparison(
+        operand, typed_columns, {c for c, v in facts if v is None}
+    )
 
 
 def _constant_branch(
