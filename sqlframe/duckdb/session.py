@@ -254,6 +254,9 @@ class DuckDBSession(
                 for term in where.find_all(exp.Or)
             ):
                 return expression
+        # Star expansion can drop invalid list entries before either binder sees them.
+        if any(p.meta.get("spark_arity_mismatch") for p in numeric):
+            return expression
         # Star expansion normalizes generated scientific names to lower case.
         if any(
             p.meta.get("spark_scientific_name") or p.meta.get("spark_positional") for p in numeric
