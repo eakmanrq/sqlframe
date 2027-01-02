@@ -3330,3 +3330,80 @@ def test_pivot_div_invalid_inputs(session, mode, dtype, divisor, error, reason):
     for sql in statements:
         with pytest.raises(error, match=reason):
             conn.execute(sql).fetchall()
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "first,second,projection,aggregate,expected,names",
+    [
+        ("i,j", "h,h", "p.*", "x", (11, 1), ("h", "h")),
+        ("i,j", "h,H", "*", "x", (11, 1), ("h", "H")),
+        ("i,j", "h,h", "p.*", "x DIV CAST(3 AS DECIMAL(2,0))", (3, 1), ("h", "h")),
+        ("i,I", "s,c", "p.c,p.s", "x", (1, 11), ("c", "s")),
+        ("i,i", "s,c", "p.*", "x", (11, 1), ("s", "c")),
+    ],
+)
+def test_checked_pivot_cte_reference_list(
+    session, mode, first, second, projection, aggregate, expected, names
+):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(11::BIGINT, 1::DOUBLE)",
+        f"SUM({aggregate}) AS s, COUNT(*) AS n",
+        expected,
+        [(name, "BIGINT") for name in names],
+        outer=f"WITH w({first}) AS ({{}}) SELECT {projection} FROM w AS p({second})",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("first", ["i,j", "i,i"])
+@pytest.mark.parametrize(
+    "reader,overflow",
+    [("p.c", False), ("p.c WHERE p.c=2", False), ("p.s", True), ("p.c WHERE p.s>0", True)],
+)
+def test_checked_pivot_cte_reference_demand(session, mode, first, reader, overflow):
+    field, _, predicate = reader.partition(" WHERE ")
+    outer = f"WITH w({first}) AS ({{}}) SELECT {field} FROM w AS p(s,c)"
+    if predicate:
+        outer += f" WHERE {predicate}"
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(9223372036854775807::BIGINT, 1::DOUBLE), (1,1)",
+        "SUM(x) AS s, COUNT(*) AS n",
+        (2,),
+        [(field[-1], "BIGINT")],
+        overflow="Overflow in HUGEINT addition" if overflow else None,
+        outer=outer,
+    )
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "first,second,projection,error",
+    [
+        ("i,j", "h,H", "p.h", "ambiguous_reference"),
+        ("i,j", "h,h", "h", "ambiguous_reference"),
+        ("i,j", "h", "p.*", "assignment_arity_mismatch"),
+        ("i,j", "h,k,l", "p.*", "assignment_arity_mismatch"),
+        ("i", "h,k", "p.*", "assignment_arity_mismatch"),
+        ("i,j,k", "h,k", "p.*", "assignment_arity_mismatch"),
+    ],
+)
+def test_checked_pivot_cte_reference_binding(session, qualify, first, second, projection, error):
+    conn = session._conn
+    conn.execute("CREATE TABLE t (x BIGINT, y DOUBLE)")
+    session.catalog.add_table("t", session.catalog.get_columns("t"))
+    df = session.sql(
+        f"WITH w({first}) AS (SELECT * FROM t PIVOT(SUM(x) AS s, COUNT(*) AS n FOR y IN (1.0 AS a))) "
+        f"SELECT {projection} FROM w AS p({second})",
+        dialect="spark",
+        qualify=qualify,
+    )
+    with pytest.raises(duckdb.BinderException, match=f"(?i){error}"):
+        df.collect()
+    for stmt in [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]:
+        with pytest.raises(duckdb.BinderException, match=f"(?i){error}"):
+            conn.execute("DESCRIBE " + stmt)
