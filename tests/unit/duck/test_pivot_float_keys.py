@@ -3002,6 +3002,21 @@ def test_checked_pivot_positional_arity(session, outer):
             session._conn.execute("DESCRIBE " + query)
 
 
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("field", ["i", "j"])
+def test_checked_pivot_positional_reader(session, mode, field):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), (1,1), (-1,1)",
+        "SUM(x) AS s, CAST(COUNT(*) AS BIGINT) AS n",
+        (3,),
+        [(field, "BIGINT")],
+        overflow="Overflow in HUGEINT addition" if field == "i" else None,
+        outer=f"WITH w AS ({{}}) SELECT {field} FROM w AS p(i,j)",
+    )
+
+
 @pytest.mark.parametrize("mode", ["registered", "qualified"])
 def test_checked_pivot_unused_global_order(session, mode):
     _check_pivot_aggregate(
