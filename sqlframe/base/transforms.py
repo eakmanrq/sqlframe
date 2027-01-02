@@ -1828,6 +1828,41 @@ def _expand_repeated_pivot_readers(query: exp.Select) -> None:
         query.set("expressions", fields)
 
 
+def _pivot_reader_lists(pivot: exp.Pivot) -> t.Iterator[t.Tuple[t.List[str], bool]]:
+    """Yield positional names and proven width errors before qualification expands stars."""
+    source = pivot.parent
+    if (
+        not isinstance(source, (exp.Table, exp.Subquery))
+        or len(source.args.get("pivots") or []) != 1
+    ):
+        return
+    # Each bucket contributes one column per aggregate. Without a registered
+    # schema this is only a lower bound, since grouping columns precede them.
+    width = len(pivot.expressions) * len(pivot.fields[0].expressions)
+    schema = pivot.meta.get("spark_group_types", {})
+    exact = bool(schema) and not source.alias_column_names
+    if exact:
+        width += len(set(schema) - {c.name.lower() for c in _pivot_excluded_columns(pivot, source)})
+    select = source.find_ancestor(exp.Select)
+    seen = set()
+    while select and id(select) not in seen and not select.args.get("joins"):
+        seen.add(id(select))
+        reader = _single_pivot_consumer(select, positional=True)
+        if not reader:
+            break
+        if select.is_star:
+            star = select.selects[0].find(exp.Star)
+            if len(select.selects) != 1 or not star or any(star.args.values()):
+                break
+        elif all(isinstance(item.unalias(), exp.Column) for item in select.selects):
+            width, exact = len(select.selects), True
+        else:
+            break
+        select, _, fields = reader
+        if fields:
+            yield fields, len(fields) < width or (exact and len(fields) != width)
+
+
 def order_pivot_outputs(
     query: exp.Expr, original: exp.Expr, columns: t.Callable[[exp.Table], t.Iterable[str]]
 ) -> bool:
@@ -1845,6 +1880,7 @@ def order_pivot_outputs(
         else []
     )
     repeated = bool(slots and all(slots) and "*" not in slots and len(set(slots)) != len(slots))
+    has_lists = any(alias.columns for alias in query.find_all(exp.TableAlias))
     for pivot, raw in zip(query.find_all(exp.Pivot), original.find_all(exp.Pivot)):
         if not pivot.meta.get("spark_numeric_values") or len(raw.fields) != 1:
             continue
@@ -1859,9 +1895,16 @@ def order_pivot_outputs(
         # every original bucket was unique.
         owner = pivot.find_ancestor(exp.CTE)
         renamed = [name.lower() for name in owner.alias_column_names] if owner else []
-        if not duplicates and (
-            len(set(renamed)) != len(renamed) or (repeated and pivot.find(exp.Cast))
-        ):
+        duplicate_list = len(set(renamed)) != len(renamed)
+        if has_lists:
+            for fields, mismatch in _pivot_reader_lists(pivot):
+                duplicate_list |= len({name.lower() for name in fields}) != len(fields)
+                if mismatch:
+                    # Qualification can silently fill missing names. Leave the
+                    # list intact for Spark and reject it at DuckDB binding.
+                    query.meta["spark_positional_list"] = True
+                    pivot.meta["spark_arity_mismatch"] = True
+        if not duplicates and (duplicate_list or (repeated and pivot.find(exp.Cast))):
             positional.append((pivot, duplicates))
         if not duplicates and not pivot.meta.get("spark_scientific_name"):
             continue
@@ -1966,15 +2009,17 @@ def _mark_ambiguous_pivot_columns(
             for alias, (_, source) in scope.selected_sources.items()
         }
         fields: t.Dict[str, t.Optional[t.Set[str]]] = {}
-        for alias, (_, source) in scope.selected_sources.items():
+        for alias, (ref, source) in scope.selected_sources.items():
             key = alias.lower()
             if isinstance(source, Scope):
-                if source.outer_columns:
-                    counts = Counter(c.lower() for c in source.outer_columns)
+                # A list on the reference renames the slots after the CTE does.
+                outer = ref.alias_column_names or source.outer_columns
+                if outer:
+                    counts = Counter(c.lower() for c in outer)
                     fields[key] = set(counts)
                     names[key] = {c for c, n in counts.items() if n > 1}
-                    if names[key] and isinstance(source.expression.parent, (exp.CTE, exp.Subquery)):
-                        relation = source.expression.parent
+                    relation = ref if ref.alias_column_names else source.expression.parent
+                    if names[key] and isinstance(relation, (exp.Table, exp.CTE, exp.Subquery)):
                         for i, field in enumerate(relation.args["alias"].columns):
                             if field.name.lower() in names[key]:
                                 field.meta["spark_duplicate_position"] = i
@@ -2436,9 +2481,7 @@ def _restore_pivot_names(query: exp.Expr) -> None:
                                     item.replace(exp.alias_(item.unalias().copy(), alias))
                     col.replace(
                         exp.alias_(
-                            exp.Anonymous(
-                                this="COLUMNS", expressions=[exp.Literal.string(pattern)]
-                            ),
+                            exp.Columns(this=exp.Literal.string(pattern)),
                             exp.to_identifier("\\1\\2\\3\\4", quoted=True),
                         )
                     )
@@ -3803,7 +3846,11 @@ def _pivot_used_outputs(
         if root is None:
             continue
         for node in root.walk():
-            if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
+            # The result decoder restores every position through COLUMNS(regex).
+            # It has no Column or Star child, but still reads the whole row.
+            if isinstance(node, exp.Columns) or (
+                isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count)
+            ):
                 return names
             if isinstance(node, exp.Column):
                 name = node.name.lower()
@@ -4256,6 +4303,9 @@ def fold_pivot_in_constants(
                 # No subsequent session-level truncation pass. Defer any cast
                 # of a pivot aggregate to the column that owns its value.
                 pivot.meta["spark_inline_integer_casts"] = True
+            if pivot.meta.get("spark_arity_mismatch"):
+                field.set("this", _pivot_binding_error("ASSIGNMENT_ARITY_MISMATCH", field.this))
+                continue
             _pivot_sum_literals(pivot)
             _group_strict_pivot_cast(pivot)
 
