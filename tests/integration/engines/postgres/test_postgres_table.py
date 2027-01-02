@@ -3649,6 +3649,13 @@ def test_untranslated_array_assignment(session, sent, expression):
         "cast(nullif({f}, 0L) as bigint)",
         "nullif(cast({f} as bigint), 0L)",
         "cast(cast({f} as decimal(20,0)) as bigint)",
+        "decimal_again",
+        "cast({fn}(rawdec) as bigint)",
+        "cast({fn}(cast(rawlong as decimal(22,2))) as bigint)",
+        "cast({fn}(cast({f} as decimal(22,2))) as bigint)",
+        "cast(nullif({fn}(cast({f} as decimal(22,2))), 0) as bigint)",
+        "cast(round({fn}(cast({f} as decimal(22,2)))) as bigint)",
+        "cast(array({fn}(cast({f} as decimal(22,2))))[0] as bigint)",
     ],
 )
 def test_wrapped_long(session, sent, fn, wrapper):

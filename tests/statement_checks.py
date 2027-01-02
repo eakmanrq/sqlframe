@@ -855,11 +855,12 @@ def check_wrapped_long(session, sent, F, fn, wrapper):
     duck = session._is_duckdb
     key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
     session._execute(f"""
-        CREATE TABLE limits(id INT, a INT[], {key}, v DOUBLE PRECISION, n DECIMAL(24,2));
+        CREATE TABLE limits(id INT, a INT[], {key}, v DOUBLE PRECISION, n DECIMAL(24,2),
+            rawlong BIGINT, rawdec DECIMAL(22,2));
         INSERT INTO limits VALUES
-            (1,ARRAY[30],{one},'-9223372036854775808',0),
-            (2,ARRAY[30],{one},10,0),
-            (3,ARRAY[7],{one},'-9223372036854775808',99)
+            (1,ARRAY[30],{one},'-9223372036854775808',0,'-9223372036854775808','-9223372036854775808'),
+            (2,ARRAY[30],{one},10,0,10,10),
+            (3,ARRAY[7],{one},'-9223372036854775808',99,'-9223372036854775808','-9223372036854775808')
     """)
     t = session.table("limits")
     gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
@@ -868,8 +869,14 @@ def check_wrapped_long(session, sent, F, fn, wrapper):
         value = F.round(rounded) - 1
     elif wrapper == "nullif":
         value = F.nullif(rounded, F.lit(0)) - 1
+    elif wrapper == "decimal_again":
+        wide = getattr(F, fn)(rounded.cast("decimal(22,2)"))
+        # Without the BIGINT cast, this subtraction stays DECIMAL.
+        t.update({"n": wide.copy() - 1}, where=gate.copy()).execute()
+        assert stored(session, "limits", "id,n") == [(1, -(2**63) - 1), (2, 9), (3, 99)]
+        value = wide.cast("bigint") - 1
     else:
-        value = F.expr(wrapper.format(f=f"{fn}(v)") + " - 1")
+        value = F.expr(wrapper.format(f=f"{fn}(v)", fn=fn) + " - 1")
     # PySpark 4.3, ANSI off. ANSI on reports ARITHMETIC_OVERFLOW for both
     # the filter and the assignment. The conversion itself is in range.
     expected = [(1, 2**63 - 1), (2, 9), (3, 99)]
