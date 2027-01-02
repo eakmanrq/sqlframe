@@ -968,6 +968,10 @@ def _boolean_constant(value: exp.Expr) -> t.Optional[bool]:
     return None
 
 
+def _row_independent(expr: exp.Expr) -> bool:
+    return expr.find(exp.Column, exp.Query, exp.AggFunc, exp.Window, exp.Lambda) is None
+
+
 def _same_boolean_result(left: exp.Expr, right: exp.Expr) -> bool:
     if left == right:
         return True
@@ -1017,6 +1021,18 @@ def _predicate_input(node: exp.Expr) -> t.Optional[t.Tuple[exp.Expr, bool]]:
                 # without an ELSE in Spark. It still depends on the row.
                 return None if arms else (branch.args["true"], False)
             if test is None:
+                # Spark drops an impossible WHEN in a projected CASE even
+                # when NULL AND a row predicate is not constant in a filter.
+                if (
+                    _filter_of(node) is None
+                    and isinstance(condition.unnest(), exp.And)
+                    and any(_null_operand(term) for term in condition.unnest().flatten())
+                ):
+                    continue
+                if arms and _row_independent(condition):
+                    # A later constant TRUE terminates the CASE. Leave its
+                    # truth to the verified SQL expression if still unknown.
+                    return None
                 arms.append(branch.args["true"])
         if default is not None and all(_same_boolean_result(arm, default) for arm in arms):
             return default, False
@@ -1080,6 +1096,12 @@ def _null_operand(node: exp.Expr) -> bool:
         return _null_operand(node.this) or _null_operand(node.expression)
     if isinstance(node, exp.Not):
         return _null_operand(node.this)
+    if isinstance(node, (exp.And, exp.Or)):
+        identity = isinstance(node, exp.And)
+        return any(
+            _null_operand(a) and (_null_operand(b) or _boolean_constant(b) is identity)
+            for a, b in ((node.this, node.expression), (node.expression, node.this))
+        )
     if isinstance(node, exp.Nullif):
         return (
             _null_operand(node.this)
@@ -1213,10 +1235,53 @@ def _filter_self_comparison(
     )
 
 
-_FilterFacts = t.Set[t.Tuple[exp.Column, t.Optional[exp.Expr]]]
+# Keep the proving comparison with a non-null fact. Two alternatives
+# can require the same comparison, or bind the same value. Unrelated
+# comparisons of a column do not give Spark a common filter term.
+_FilterFact = t.Tuple[exp.Column, t.Optional[exp.Expr], t.Optional[exp.Expr]]
+# A fact can depend on the truth of a row-independent alternative.
+_FilterFacts = t.Dict[_FilterFact, exp.Expr]
 
 
-def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> bool:
+def _combine_guards(guards: t.Iterable[exp.Expr], *, either: bool) -> exp.Expr:
+    terms = []
+    for guard in guards:
+        if isinstance(guard, exp.Boolean):
+            if guard.this == either:
+                return guard
+        else:
+            terms.append(guard)
+    if not terms:
+        return exp.false() if either else exp.true()
+    return exp.or_(*terms) if either else exp.and_(*terms)
+
+
+def _cannot_pass(test: exp.Expr, negated: bool = False) -> exp.Expr:
+    # NULL also fails a filter, regardless of the polarity.
+    return exp.not_(
+        exp.Is(this=exp.Paren(this=test.copy()), expression=exp.false() if negated else exp.true())
+    )
+
+
+def _required_columns(
+    value: exp.Expr, typed_columns: t.Dict[int, exp.Column]
+) -> t.Iterator[exp.Column]:
+    """Inputs that must be present for a strict expression to be non-null."""
+    value = value.unnest()
+    if isinstance(value, exp.Column):
+        yield typed_columns.get(id(value), value)
+    elif isinstance(value, (exp.Cast, exp.Neg, exp.Abs)):
+        yield from _required_columns(value.this, typed_columns)
+    elif isinstance(value, (exp.Add, exp.Sub, exp.Mul)):
+        yield from _required_columns(value.this, typed_columns)
+        yield from _required_columns(value.expression, typed_columns)
+
+
+def _constant_operand(
+    operand: exp.Expr,
+    typed_columns: t.Dict[int, exp.Column],
+    guards: t.Optional[t.List[exp.Expr]] = None,
+) -> bool:
     """Spark can propagate a required equality to other terms of the same filter.
 
     NOT (i <> 1 OR p = (i > 0)) filters on i = 1 AND NOT p. The same
@@ -1252,17 +1317,17 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
         current = current.parent
 
     def bind(key: exp.Expr, value: exp.Expr) -> _FilterFacts:
-        if value.find(exp.Column, exp.Query, exp.AggFunc, exp.Window, exp.Lambda):
-            return set()
+        if not _row_independent(value):
+            return {}
         if (column := _identity_column(key, typed_columns, binding=True)) is None:
-            return set()
+            return {}
         if (number := _integer_constant(value)) is not None:
             value = exp.Literal.number(number)
-        return {(column, value.unnest())}
+        return {(column, value.unnest(), None): exp.true()}
 
     def required(test: exp.Expr, negated: bool = False) -> t.Optional[_FilterFacts]:
         # None means this branch cannot pass a filter, even with NOT.
-        # An empty set is a possible branch that supplies no constraints.
+        # An empty mapping is a possible branch that supplies no constraints.
         test = test.unnest()
         if isinstance(test, exp.Not):
             return required(test.this, not negated)
@@ -1276,29 +1341,70 @@ def _constant_operand(operand: exp.Expr, typed_columns: t.Dict[int, exp.Column])
             if alternative:
                 if a is None or b is None:
                     return a if b is None else b
-                return a & b
-            return None if a is None or b is None else a | b
+                # A constant alternative may disappear after Spark folds
+                # it. Keep its SQL truth as a guard on the other branch's
+                # facts rather than reimplementing each scalar function.
+                for branch, other_facts in ((test.this, b), (test.expression, a)):
+                    if other_facts and _row_independent(branch):
+                        absent = _cannot_pass(branch, negated)
+                        return {
+                            k: _combine_guards((v, absent), either=False)
+                            for k, v in other_facts.items()
+                        }
+                return {k: _combine_guards((a[k], b[k]), either=False) for k in a.keys() & b.keys()}
+            if a is None or b is None:
+                return None
+            combined = {**a, **b}
+            for k in a.keys() & b.keys():
+                combined[k] = _combine_guards((a[k], b[k]), either=True)
+            return combined
         if _null_operand(test) or _boolean_constant(test) is negated:
             return None
-        facts: _FilterFacts = set()
+        facts: _FilterFacts = {}
         # A comparison with NULL never passes. Track this separately
         # from knowing which value the column must have.
-        if type(test) in COMPARISONS or (
-            negated and isinstance(test, exp.Is) and isinstance(test.expression, exp.Null)
+        # BETWEEN becomes a pair of required comparisons. NOT BETWEEN
+        # becomes alternatives, just as a list of possible values does.
+        if (
+            type(test) in COMPARISONS
+            or (isinstance(test, exp.Between) and not negated)
+            or (negated and isinstance(test, exp.Is) and isinstance(test.expression, exp.Null))
         ):
             for value in test.iter_expressions():
-                if column := _identity_column(value, typed_columns, binding=True):
-                    facts.add((column, None))
+                facts.update(
+                    {(c, None, test): exp.true() for c in _required_columns(value, typed_columns)}
+                )
         if isinstance(test, (exp.NEQ, exp.NullSafeNEQ) if negated else (exp.EQ, exp.NullSafeEQ)):
             facts |= bind(test.this, test.expression) | bind(test.expression, test.this)
         if not negated and isinstance(test, exp.In) and len(set(test.expressions)) == 1:
             facts |= bind(test.this, test.expressions[0])
         return facts
 
-    facts = required(condition) or set()
-    return columns <= {c for c, v in facts if v is not None} or _filter_self_comparison(
-        operand, typed_columns, {c for c, v in facts if v is None}
-    )
+    if _filter_self_comparison(operand, typed_columns, set()):
+        return True
+    facts = required(condition) or {}
+    # Each referenced column must be bound. A self-comparison may instead
+    # need only the non-null proof for its input.
+    per_column = []
+    for column in columns:
+        needs_presence = _filter_self_comparison(operand, typed_columns, {column})
+        per_column.append(
+            _combine_guards(
+                (
+                    guard
+                    for (c, bound, _), guard in facts.items()
+                    if c == column and (bound is not None or needs_presence)
+                ),
+                either=True,
+            )
+        )
+    proof = _combine_guards(per_column, either=False)
+    if isinstance(proof, exp.Boolean):
+        return bool(proof.this)
+    if guards is not None:
+        guards.append(proof)
+        return True
+    return False
 
 
 def _constant_branch(
@@ -1319,6 +1425,68 @@ def _constant_branch(
     return node is parent.args.get("default")
 
 
+def _fold_condition(value: exp.Expr) -> t.Optional[exp.Expr]:
+    """When can Spark replace this row-dependent predicate with a constant?
+
+    The functions have already passed the statement checks. Let PostgreSQL
+    compare their constant results, without evaluating the row predicates
+    or duplicating a subquery.
+    """
+    value = value.unnest()
+
+    if isinstance(value, exp.Coalesce):
+        # A non-null constant before the first dynamic argument determines
+        # the result. A later constant cannot do that.
+        prefix = []
+        for arg in value.iter_expressions():
+            if not _row_independent(arg):
+                break
+            prefix.append(exp.not_(exp.Is(this=arg.copy(), expression=exp.Null())))
+        return exp.or_(*prefix) if prefix else None
+    conditions = []
+    if isinstance(value, exp.Case) and value.args.get("default") is not None:
+        if value.this is not None:
+            return None
+        arms = []
+        for branch in value.args["ifs"]:
+            if _row_independent(branch.this):
+                if not arms:
+                    return None
+                # A terminating TRUE after a dynamic branch leaves no
+                # ELSE for Spark to compare with the preceding results.
+                conditions.append(_cannot_pass(branch.this))
+            else:
+                arms.append(branch.args["true"])
+        default = value.args["default"]
+    elif isinstance(value, exp.If) and (other := value.args.get("false")) is not None:
+        arms, default = [value.args["true"]], other
+    else:
+        return None
+    if not all(_row_independent(arm) for arm in [*arms, default]):
+        return None
+    return exp.and_(
+        *conditions,
+        *(
+            exp.NullSafeEQ(
+                this=exp.Paren(this=arm.copy()), expression=exp.Paren(this=default.copy())
+            )
+            for arm in arms
+        ),
+    )
+
+
+def _comparison_result(negated: bool, comparisons: t.List[exp.Expr]) -> exp.Expr:
+    fallback: exp.Expr = exp.true() if negated else exp.false()
+    for other in comparisons:
+        if isinstance(fallback, exp.Boolean):
+            fallback = exp.not_(other) if fallback.this else other.copy()
+        else:
+            fallback = exp.NEQ(
+                this=exp.Paren(this=fallback), expression=exp.Paren(this=other.copy())
+            )
+    return fallback
+
+
 def _membership_fallback(node: exp.Expr, typed_columns: t.Dict[int, exp.Column]) -> exp.Expr:
     """Preserve Spark's polarity for an IN subquery with a NULL match.
 
@@ -1329,6 +1497,7 @@ def _membership_fallback(node: exp.Expr, typed_columns: t.Dict[int, exp.Column])
     membership = node
     negated = False
     comparisons: t.List[exp.Expr] = []
+    guards: t.List[t.Tuple[exp.Expr, exp.Expr]] = []
     while (parent := node.parent) is not None:
         if isinstance(parent, exp.If) and isinstance(parent.parent, exp.Case):
             parent = parent.parent
@@ -1337,8 +1506,15 @@ def _membership_fallback(node: exp.Expr, typed_columns: t.Dict[int, exp.Column])
                 return exp.false()
         elif isinstance(parent, (exp.EQ, exp.NEQ)) and not isinstance(parent.parent, exp.Update):
             other = parent.expression if node is parent.this else parent.this
-            if not _constant_operand(other, typed_columns):
-                break
+            proof: t.List[exp.Expr] = []
+            if not _constant_operand(other, typed_columns, proof):
+                fold = _fold_condition(other)
+                if fold is None:
+                    break
+                proof.append(fold)
+            if proof:
+                # If the operand still depends on a row, polarity stops here.
+                guards.append((proof[0], _comparison_result(negated, comparisons)))
             # For p = TRUE use p, for p = FALSE use NOT p. Let PostgreSQL
             # evaluate the verified operand instead of emulating arithmetic,
             # casts and SQL null propagation here.
@@ -1351,15 +1527,10 @@ def _membership_fallback(node: exp.Expr, typed_columns: t.Dict[int, exp.Column])
             negated ^= part[1]
         node = parent
 
-    fallback: exp.Expr = exp.true() if negated else exp.false()
-    for other in comparisons:
-        if isinstance(fallback, exp.Boolean):
-            fallback = exp.not_(other) if fallback.this else other.copy()
-        else:
-            fallback = exp.NEQ(
-                this=exp.Paren(this=fallback), expression=exp.Paren(this=other.copy())
-            )
-    return fallback
+    result = _comparison_result(negated, comparisons)
+    for guard, unchanged in reversed(guards):
+        result = exp.If(this=guard, true=result, false=unchanged)
+    return result
 
 
 def _type_null_projections(
@@ -1981,7 +2152,10 @@ def _uses_rounded_long(node: exp.Expr) -> bool:
     """Trace rounded values independently of the enclosing operation's result type."""
     node = node.unnest()
     if isinstance(node, (exp.Floor, exp.Ceil)):
-        return _is_integer_result(node)
+        # FLOOR and CEIL on a DECIMAL return DECIMAL, but a later
+        # BIGINT cast can feed LONG arithmetic. The caller checks the
+        # width of the consuming operation before deciding to wrap.
+        return True
     if isinstance(node, exp.Round):
         return _uses_rounded_long(_rounding_input(node))
     if isinstance(node, exp.Nullif):
@@ -2426,6 +2600,14 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
     decimal_targets: t.Dict[int, t.Tuple[exp.DataType, bool]] = {}
     for part, condition in checks:
         for node in part.walk():
+            if (
+                session._is_postgres
+                and isinstance(node, exp.Cast)
+                and node.to.is_type(exp.DataType.Type.BOOLEAN)
+                and (node.this.is_number or node.this.is_type(*exp.DataType.NUMERIC_TYPES))
+                and (cast_node := node_map.get(id(node))) is not None
+            ):
+                cast_node.meta["numeric_boolean"] = True
             if _is_regex_list_function(node):
                 pattern = node.expression or node.expressions[1]
                 if pattern.is_string:
@@ -2725,7 +2907,9 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
             rounding.replace(_rewrite_postgres_round_double(rounding))
         else:
             rounding.replace(_rewrite_floor_ceil(rounding, direct=id(rounding) in direct))
-    if rewrite_rounding:
+    # A DECIMAL input can use native rounding and still have a BIGINT
+    # consumer. Apply the arithmetic check even when rounding was unchanged.
+    if checks:
         for operation in reversed(list(prepared.find_all(*_LONG_ARITHMETIC))):
             if operation.meta.get("wrap_long"):
                 operation.replace(_wrap_long(operation))
@@ -2749,6 +2933,14 @@ def prepare_statement(statement: exp.Expr, session: _BaseSession) -> exp.Expr:
         for index, (target, rounded) in decimal_targets.items():
             value = assignments[index]
             value.replace(_as_decimal(value, target, rounded, postgres=session._is_postgres))
+    if session._is_postgres and checks:
+        # PostgreSQL type-checks even unreachable CASE arms and has no
+        # NUMERIC-to-BOOLEAN cast. The comparison also preserves NULL.
+        for cast in reversed(list(prepared.find_all(exp.Cast))):
+            if cast.meta.get("numeric_boolean"):
+                cast.replace(
+                    exp.paren(exp.NEQ(this=cast.this.copy(), expression=exp.Literal.number(0)))
+                )
     return prepared
 
 

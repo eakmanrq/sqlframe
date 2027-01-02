@@ -3712,6 +3712,13 @@ def test_rounded_arithmetic(session, sent, operation):
         "cast(nullif({f}, 0L) as bigint)",
         "nullif(cast({f} as bigint), 0L)",
         "cast(cast({f} as decimal(20,0)) as bigint)",
+        "decimal_again",
+        "cast({fn}(rawdec) as bigint)",
+        "cast({fn}(cast(rawlong as decimal(22,2))) as bigint)",
+        "cast({fn}(cast({f} as decimal(22,2))) as bigint)",
+        "cast(nullif({fn}(cast({f} as decimal(22,2))), 0) as bigint)",
+        "cast(round({fn}(cast({f} as decimal(22,2)))) as bigint)",
+        "cast(array({fn}(cast({f} as decimal(22,2))))[0] as bigint)",
     ],
 )
 def test_wrapped_long(session, sent, fn, wrapper):
@@ -3876,6 +3883,30 @@ def test_json_keys_limits(session, sent, parsed):
     sent.clear()
     t.delete((t.a[0] == 30) & (t.m[1] == 1) & ~(F.size(keys) != 3)).execute()
     assert stored(session, "docs", "id") == [(3,), (6,), (8,), (11,), (13,), (14,)]
+    assert sum(sql.startswith("DELETE") for sql in sent) == 1
+
+
+@pytest.mark.parametrize("parsed", [True, False])
+def test_json_field_name_length(session, sent, parsed):
+    session._execute("CREATE TABLE docs(id INT, a INT[], m MAP(INT, INT), doc VARCHAR)")
+    # Spark measures each decoded field name in UTF-16 code units.
+    docs = ['{"' + "x" * length + '":1,"b":2,"c":3}' for length in (49999, 50000, 50001, 60000)] + [
+        '{"a":[{"' + "漢" * 50000 + '":1}],"b":2,"c":3}',
+        '{"a":[{"' + "漢" * 50001 + '":1}],"b":2,"c":3}',
+        '{"' + "🙃" * 25000 + '":1,"b":2,"c":3}',
+        '{"' + r"\uD83D\uDE43" * 25001 + '":1,"b":2,"c":3}',
+        '{"a":"' + "x" * 60000 + '","b":2,"c":3}',
+        '{"a":0,"b":2,"c":3}',
+    ]
+    for i, doc in enumerate(docs, 1):
+        session._conn.execute(
+            "INSERT INTO docs VALUES (?,[?],MAP {1:1},?)", [i, 7 if i == len(docs) else 30, doc]
+        )
+    t = session.table("docs")
+    keys = F.expr("json_object_keys(doc)") if parsed else F.json_object_keys(t.doc)
+    sent.clear()
+    t.delete((t.a[0] == 30) & (t.m[1] == 1) & (F.size(keys) == 3)).execute()
+    assert stored(session, "docs", "id") == [(3,), (4,), (6,), (8,), (10,)]
     assert sum(sql.startswith("DELETE") for sql in sent) == 1
 
 

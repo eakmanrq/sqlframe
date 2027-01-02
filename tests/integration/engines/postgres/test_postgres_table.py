@@ -3649,6 +3649,13 @@ def test_untranslated_array_assignment(session, sent, expression):
         "cast(nullif({f}, 0L) as bigint)",
         "nullif(cast({f} as bigint), 0L)",
         "cast(cast({f} as decimal(20,0)) as bigint)",
+        "decimal_again",
+        "cast({fn}(rawdec) as bigint)",
+        "cast({fn}(cast(rawlong as decimal(22,2))) as bigint)",
+        "cast({fn}(cast({f} as decimal(22,2))) as bigint)",
+        "cast(nullif({fn}(cast({f} as decimal(22,2))), 0) as bigint)",
+        "cast(round({fn}(cast({f} as decimal(22,2)))) as bigint)",
+        "cast(array({fn}(cast({f} as decimal(22,2))))[0] as bigint)",
     ],
 )
 def test_wrapped_long(session, sent, fn, wrapper):
@@ -3763,6 +3770,110 @@ def test_removed_array_element(session, sent, item):
         ("((id = 1 OR 2 < 1) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
         ("NOT ({p} = (id + CAST(0 AS BIGINT) >= id))", [1, 2], [True, True]),
         ("NOT ({p} = (id + (1 - 1) >= id))", [], [True, True]),
+        ("NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE ABS(-1) = 1 END))", [], [False, False]),
+        ("((id = 1 OR TRIM(' b ') = 'a') AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        (
+            "((id = 1 OR TRIM(' a ') = 'a') AND NOT ({p} = (id > 0))) OR id = 2",
+            [1, 2],
+            [True, True],
+        ),
+        ("((id = 1 OR 2 BETWEEN 0 AND 1) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        (
+            "NOT ({p} = CASE WHEN id > 2 THEN TRUE WHEN ROUND(1.2) = 1 THEN TRUE ELSE TRUE END)",
+            [1, 2],
+            [True, True],
+        ),
+        (
+            "NOT ({p} = CASE WHEN id > 2 THEN TRUE WHEN TRIM(' b ') = 'a' THEN TRUE ELSE TRUE END)",
+            [],
+            [False, False],
+        ),
+        ("NOT ({p} = CASE WHEN id > 1 THEN TRUE ELSE 2 BETWEEN 0 AND 3 END)", [], [False, False]),
+        (
+            "NOT ({p} = CASE WHEN id > 1 THEN TRUE ELSE SUBSTRING('abc', 1, 1) = 'a' END)",
+            [],
+            [False, False],
+        ),
+        ("NOT ({p} = CASE WHEN id > 1 THEN TRUE ELSE TRIM(' a ') = 'a' END)", [], [False, False]),
+        (
+            "NOT ({p} = CASE WHEN id > 1 THEN TRUE ELSE CAST(1 AS DECIMAL(6, 3)) = 1 END)",
+            [],
+            [False, False],
+        ),
+        ("NOT ({p} = CASE WHEN id > 1 THEN TRUE ELSE ROUND(1.2) = 1 END)", [], [False, False]),
+        ("NOT ({p} = CASE WHEN id > 1 THEN TRUE ELSE TRIM(' b ') = 'a' END)", [2], [False, True]),
+        ("CAST(CAST(n AS DECIMAL(10,2)) AS BOOLEAN)", [1], [True, None]),
+        ("CAST(CAST(id - 1 AS DECIMAL(10,2)) AS BOOLEAN)", [2], [False, True]),
+        ("NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE LOWER('A') = 'a' END))", [], [False, False]),
+        ("NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE 0.5 + 0.5 = 1.0 END))", [], [False, False]),
+        (
+            "NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE CAST('1' AS INT) = 1 END))",
+            [],
+            [False, False],
+        ),
+        (
+            "NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE CAST(1.0 AS BOOLEAN) END))",
+            [],
+            [False, False],
+        ),
+        ("NOT ({p} = (CASE WHEN id > 0 THEN TRUE ELSE 1 IN (1, 2) END))", [], [False, False]),
+        (
+            "NOT ({p} = (CASE WHEN id > 0 THEN TRUE WHEN NULL OR FALSE THEN FALSE ELSE TRUE END))",
+            [],
+            [False, False],
+        ),
+        ("NOT ({p} = (COALESCE(ABS(-1) = 1, id > 0)))", [], [False, False]),
+        ("NOT ({p} = (COALESCE(NOT (NULL OR FALSE), TRUE, id > 0)))", [], [False, False]),
+        (
+            "not ({p} = (case when id>0 then true when null and id>2 then false else true end))",
+            [1, 2],
+            [False, False],
+        ),
+        (
+            "not ({p} = case when id>0 then true when null or id=2 then false else true end)",
+            [1, 2],
+            [True, True],
+        ),
+        ("not ({p} = case when id>0 then true else floor(2.5)=2 end)", [], [False, False]),
+        ("not ({p} = case when id>0 then true else length('abc')=3 end)", [], [False, False]),
+        (
+            "not ({p} = case when id>0 then true else cast(0.0 as boolean) end)",
+            [1, 2],
+            [True, True],
+        ),
+        ("not ({p} = case when id>0 then true else cast(-0.3 as boolean) end)", [], [False, False]),
+        (
+            "not(id between 6 and 7) and not ({p} = coalesce(id>=id,false))",
+            ([1, 2], []),
+            [True, True],
+        ),
+        ("coalesce(id, 0)<4 and not ({p} = coalesce(id>=id,false))", ([1, 2], []), [True, True]),
+        (
+            "(id > 0 or id + 1 < 6) and not ({p} = coalesce(id>=id,false))",
+            ([1, 2], []),
+            [True, True],
+        ),
+        ("n+1<4 and not ({p} = coalesce(n>=n,false))", [], [True, False]),
+        ("(n between 1 and 2 or id=2) and not ({p} = coalesce(n>=n,false))", [1], [True, False]),
+        ("-id < 6 and not ({p} = coalesce(id>=id,false))", [], [True, True]),
+        ("abs(id) < 7 and not ({p} = coalesce(id>=id,false))", [], [True, True]),
+        ("2 * id < 6 and not ({p} = coalesce(id>=id,false))", [], [True, True]),
+        (
+            "NOT ({p} = CASE WHEN id > 0 THEN TRUE ELSE COALESCE(CAST(NULL AS BOOLEAN), 2 IS NOT NULL) END)",
+            [],
+            [False, False],
+        ),
+        ("id BETWEEN 1 AND 2 AND NOT ({p} = COALESCE(id >= id, FALSE))", [], [True, True]),
+        ("id + 1 < 6 AND NOT ({p} = COALESCE(id >= id, FALSE))", [], [True, True]),
+        (
+            "(id < 4 OR id IS NULL) AND NOT ({p} = COALESCE(id >= id, FALSE))",
+            ([1, 2], []),
+            [True, True],
+        ),
+        ("id IN (1, 2) AND NOT ({p} = COALESCE(id >= id, FALSE))", ([1, 2], []), [True, True]),
+        ("((id = 1 OR ABS(-1) = 2) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        ("((id = 1 OR 1 IS NULL) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
+        ("((id = 1 OR 1 NOT IN (1, 2)) AND NOT ({p} = (id > 0))) OR id = 2", [2], [True, True]),
     ],
 )
 def test_membership_local_constraints(session, sent, predicate, matches, values):
@@ -3805,6 +3916,8 @@ def test_membership_local_constraints(session, sent, predicate, matches, values)
         (chosen.k == t.id) & selected(),
         [WhenMatched().update({"x": F.lit(True)})],
     ).execute()
+    # Spark rejects subqueries in MERGE. For this PostgreSQL extension,
+    # compare ON with Spark JOIN, WHEN with WHERE, and values with typed INSERT.
     # In Spark the join equality proves id non-null in ON. That fact
     # does not belong to a separate WHEN condition or DELETE filter.
     matches, joined = matches if isinstance(matches, tuple) else (matches, matches)

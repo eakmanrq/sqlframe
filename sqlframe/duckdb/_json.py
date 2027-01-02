@@ -51,6 +51,9 @@ def _skip_space(doc: str, pos: int) -> int:
     return pos
 
 
+_MAX_FIELD_UNITS = 50_000
+
+
 def _object_keys(doc: str) -> t.List[str]:
     """Read the first complete object, preserving duplicate keys at the top level."""
     # Let Python decode scalars, but track containers explicitly. Spark
@@ -74,6 +77,13 @@ def _object_keys(doc: str) -> t.List[str]:
             if doc[pos] != '"':
                 raise ValueError("Expected an object key")
             key, pos = _DECODER.raw_decode(doc, pos)
+            # Spark limits each decoded name, including nested ones, to
+            # 50,000 UTF-16 code units. A supplementary character uses two.
+            if len(key) * 2 > _MAX_FIELD_UNITS and (
+                len(key) > _MAX_FIELD_UNITS
+                or len(key.encode("utf-16-le", "surrogatepass")) > 2 * _MAX_FIELD_UNITS
+            ):
+                raise ValueError("JSON field name too long")
             if len(ends) == 1:
                 keys.append(key)
             pos = _skip_space(doc, pos)
