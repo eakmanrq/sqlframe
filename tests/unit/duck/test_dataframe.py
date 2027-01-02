@@ -195,3 +195,13 @@ def test_to_df_mixed_aliases(function):
         projections.insert(
             rng.randrange(len(projections) + 1), F.col("k").alias(f"k{len(projections)}")
         )
+
+
+def test_to_df_unnest_after_star():
+    session = DuckDBSession()
+    df = session.sql("SELECT 1 AS k, unnest(struct_pack(x := 2, y := 3))", qualify=False)
+    expanded = df.select("*")
+    with patch.object(session, "_execute") as execute:
+        with pytest.raises(ValueError, match="Number of column names.*2 != 1"):
+            expanded.toDF("key", "value")
+        execute.assert_not_called()

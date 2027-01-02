@@ -211,3 +211,13 @@ def test_to_df_inline_has_unknown_width(spark_session: SparkSession):
     selected = df.select("k", F.inline("l"))
     with pytest.raises(ValueError, match="Number of column names.*2 != 1"):
         selected.toDF("key", "value")
+
+    expanded = selected.select("*")
+    with patch.object(spark_session.spark_session, "sql") as sql:
+        with pytest.raises(ValueError, match="Number of column names.*2 != 1"):
+            expanded.toDF("key", "value")
+        sql.assert_not_called()
+
+    named = df.select(F.col("k").alias("k"), F.inline("l").alias("x", "y"))
+    renamed = named.select("*").toDF("key", "first", "second")
+    assert renamed.collect()[0].asDict() == {"key": 1, "first": 1, "second": 2}

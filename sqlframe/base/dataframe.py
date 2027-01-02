@@ -2060,6 +2060,8 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
             if isinstance(value, exp.Aliases):
                 # An explicit list declares the outputs even for a generator.
                 width += len(value.expressions)
+            elif any(column.name == "" for column in value.find_all(exp.Column)):
+                return None
             elif value.is_star or value.find(exp.Columns, exp.UDTF, exp.Inline, exp.Anonymous):
                 return None
             else:
