@@ -2597,7 +2597,7 @@ def test_sum_without_integral_digits(session, late, sign, cast):
 
 
 def _check_pivot_aggregate(
-    session, mode, rows, aggregates, expected, schema, overflow=None, projection="*"
+    session, mode, rows, aggregates, expected, schema, overflow=None, projection="*", outer="{}"
 ):
     conn = session._conn
     create = f"CREATE TABLE t AS SELECT * FROM (VALUES {rows}) v(x,y)"
@@ -2605,7 +2605,7 @@ def _check_pivot_aggregate(
         conn.execute(create)
         session.catalog.add_table("t", session.catalog.get_columns("t"))
     query = f"SELECT {projection} FROM t PIVOT({aggregates} FOR y IN (1.0 AS a))"
-    df = session.sql(query, dialect="spark", qualify=mode == "qualified")
+    df = session.sql(outer.format(query), dialect="spark", qualify=mode == "qualified")
     statements = [df.sql(optimize=False), df.sql(), df.sql(optimize=True)]
     if mode == "late":
         conn.execute(create)
@@ -2801,6 +2801,122 @@ def test_projected_pivot_sum_unused(session, mode, projection, sibling, second, 
         (expected,),
         [(projection, dtype)],
         projection=projection,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "sibling, value, fields",
+    [
+        ("COUNT(*) AS n", (1,), [("a_n", "BIGINT")]),
+        ("CAST(COUNT(*) AS BIGINT) AS n", (1,), [("a_n", "BIGINT")]),
+        ("CAST(MAX(x) AS DECIMAL(21,0)) AS n", (decimal.Decimal(5),), [("a_n", "DECIMAL(21,0)")]),
+        (
+            "CAST(MAX(x) AS BIGINT) AS n, TRY_CAST(MIN(x) AS INT) AS m",
+            (5, 5),
+            [("a_n", "BIGINT"), ("a_m", "INTEGER")],
+        ),
+    ],
+)
+@pytest.mark.parametrize("star", [False, True])
+def test_checked_pivot_div_siblings(session, mode, sibling, value, fields, star):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST(5 AS BIGINT), CAST(1 AS DOUBLE))",
+        f"SUM(x DIV CAST(3 AS DECIMAL(2,0))) AS s, {sibling}",
+        (1, *value) if star else (1,),
+        [("a_s", "BIGINT"), *(fields if star else [])],
+        projection="*" if star else "a_s",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize("edge, step", [(2**63 - 1, 1), (-(2**63), -1)])
+@pytest.mark.parametrize("cancel_first", [False, True])
+@pytest.mark.parametrize(
+    "sibling",
+    [
+        "CAST(COUNT(*) AS BIGINT) AS n",
+        "CAST(MAX(x) AS DECIMAL(21,0)) AS n",
+        "CAST(MAX(x) AS BIGINT) AS n, TRY_CAST(MIN(x) AS INT) AS m",
+    ],
+)
+def test_checked_pivot_sibling_order(session, mode, edge, step, cancel_first, sibling):
+    second = -step if cancel_first else step
+    _check_pivot_aggregate(
+        session,
+        mode,
+        f"(CAST('{edge}' AS BIGINT), CAST(1 AS DOUBLE)), ({second},1), ({-second},1)",
+        f"SUM(x) AS s, {sibling}",
+        (edge,),
+        [("a_s", "BIGINT")],
+        overflow=None if cancel_first else "Overflow in HUGEINT addition",
+        projection="a_s",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "inner, outer, name",
+    [
+        ("*", "SELECT a_m FROM ({}) p", "a_m"),
+        ("*", "WITH p AS ({}) SELECT a_m AS a_s FROM p", "a_s"),
+        ("a_m AS m, a_s AS s", "SELECT p.m FROM ({}) p", "m"),
+        ("*", "WITH p AS ({}), q AS (SELECT * FROM p) SELECT q.a_m FROM q", "a_m"),
+    ],
+)
+def test_checked_pivot_unused_sum(session, mode, inner, outer, name):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), (1,1), (-1,1)",
+        "SUM(x) AS s, TRY_CAST(MAX(x) AS TINYINT) AS m",
+        (None,),
+        [(name, "TINYINT")],
+        projection=inner,
+        outer=outer,
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "name, value, dtype", [("a_s", 2**63 - 1, "BIGINT"), ("a_n", -1, "TINYINT")]
+)
+def test_checked_pivot_unused_narrowing(session, mode, name, value, dtype):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), (-1,1), (1,1)",
+        "SUM(x) AS s, TRY_CAST(MIN(x) AS TINYINT) AS n, CAST(MAX(x) AS TINYINT) AS m",
+        (value,),
+        [(name, dtype)],
+        outer=f"WITH p AS ({{}}) SELECT {name} FROM p",
+    )
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "outer, fields",
+    [
+        ("SELECT * FROM ({}) p", [("a_s", "BIGINT"), ("a_m", "TINYINT")]),
+        ("SELECT a_m FROM ({}) p WHERE a_s > 0", [("a_m", "TINYINT")]),
+        (
+            "WITH p AS ({}) SELECT l.a_m, r.a_s FROM p l CROSS JOIN p r",
+            [("a_m", "TINYINT"), ("a_s", "BIGINT")],
+        ),
+    ],
+)
+def test_checked_pivot_consumed_sum(session, mode, outer, fields):
+    _check_pivot_aggregate(
+        session,
+        mode,
+        "(CAST('9223372036854775807' AS BIGINT), CAST(1 AS DOUBLE)), (1,1), (-1,1)",
+        "SUM(x) AS s, TRY_CAST(MAX(x) AS TINYINT) AS m",
+        None,
+        fields,
+        overflow="Overflow in HUGEINT addition",
+        outer=outer,
     )
 
 
