@@ -563,6 +563,13 @@ def kurtosis(col: ColumnOrName) -> Column:
 
 @meta()
 def collect_list(col: ColumnOrName) -> Column:
+    from sqlframe.base.function_alternatives import collect_list_from_array_agg
+
+    session = _get_session()
+
+    if session._is_duckdb:
+        return collect_list_from_array_agg(col)
+
     return Column.invoke_expression_over_column(col, expression.ArrayAgg)
 
 

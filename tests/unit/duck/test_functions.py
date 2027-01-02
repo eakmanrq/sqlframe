@@ -3,6 +3,7 @@ import math
 import pytest
 from sqlglot import exp
 
+from sqlframe.base.group import _collect_wrapper_aggregate
 from sqlframe.duckdb import DuckDBSession, Window
 from sqlframe.duckdb import functions as F
 
@@ -118,3 +119,18 @@ def test_broadcast_is_noop(session):
     # (QUERY_HINTS = False), so DuckDB never receives it.
     assert "BROADCAST" not in df.sql(dialect="duckdb").upper()
     assert [tuple(row) for row in df.collect()] == [(1, "a", "x")]
+
+
+def test_only_the_collect_wrapper_is_unwrapped_for_a_pivot(session):
+    # A pivot takes the bare aggregate. collect_list/collect_set arrive in a coalesce that turns a
+    # null aggregate into an empty array, so that wrapper is unwrapped. A coalesce the caller wrote
+    # is not, because unwrapping it would drop the caller's own fallback.
+    assert isinstance(
+        _collect_wrapper_aggregate(F.collect_list("v").column_expression), exp.ArrayAgg
+    )
+    assert isinstance(
+        _collect_wrapper_aggregate(F.collect_list(F.col("v").isNotNull()).column_expression),
+        exp.ArrayAgg,
+    )
+    user_coalesce = F.coalesce(F.first("arr"), F.array(F.lit(-1))).column_expression
+    assert _collect_wrapper_aggregate(user_coalesce) is None
