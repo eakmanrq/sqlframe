@@ -32,6 +32,7 @@ from tests.statement_checks import (
     check_stopped,
     check_unicode_like,
     check_wide_double,
+    check_wrapped_long,
     get_statements,
     record_sql,
     stored,
@@ -3636,6 +3637,22 @@ def test_untranslated_array_assignment(session, sent, expression):
         ),
         "for affected stored values",
     )
+
+
+@pytest.mark.parametrize("fn", ["floor", "ceil"])
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "round",
+        "nullif",
+        "cast(round({f}) as bigint)",
+        "cast(nullif({f}, 0L) as bigint)",
+        "nullif(cast({f} as bigint), 0L)",
+        "cast(cast({f} as decimal(20,0)) as bigint)",
+    ],
+)
+def test_wrapped_long(session, sent, fn, wrapper):
+    check_wrapped_long(session, sent, F, fn, wrapper)
 
 
 def test_long_calculation(session, sent):

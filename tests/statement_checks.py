@@ -850,6 +850,65 @@ def check_rounded_arithmetic(session, sent, F, operation):
     assert sum(sql.startswith(("UPDATE", "DELETE")) for sql in sent) == 2
 
 
+def check_wrapped_long(session, sent, F, fn, wrapper):
+    """Spark LONG subtraction wraps even if another function carries the rounded result."""
+    duck = session._is_duckdb
+    key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
+    session._execute(f"""
+        CREATE TABLE limits(id INT, a INT[], {key}, v DOUBLE PRECISION, n DECIMAL(24,2));
+        INSERT INTO limits VALUES
+            (1,ARRAY[30],{one},'-9223372036854775808',0),
+            (2,ARRAY[30],{one},10,0),
+            (3,ARRAY[7],{one},'-9223372036854775808',99)
+    """)
+    t = session.table("limits")
+    gate = (t.a[0] == 30) & ((t.m[1] == 1) if duck else (t.j[0].cast("int") == 1))
+    rounded = getattr(F, fn)(t.v)
+    if wrapper == "round":
+        value = F.round(rounded) - 1
+    elif wrapper == "nullif":
+        value = F.nullif(rounded, F.lit(0)) - 1
+    else:
+        value = F.expr(wrapper.format(f=f"{fn}(v)") + " - 1")
+    # PySpark 4.3, ANSI off. ANSI on reports ARITHMETIC_OVERFLOW for both
+    # the filter and the assignment. The conversion itself is in range.
+    expected = [(1, 2**63 - 1), (2, 9), (3, 99)]
+    selected = gate.copy() & ((value.copy() < 0) | (t.id == 2))
+    sent.clear()
+    if isinstance(t, MergeSupportMixin):
+        session._execute("""
+            CREATE TABLE balances(k INT, n DECIMAL(24,2));
+            INSERT INTO balances VALUES (1,0), (3,99)
+        """)
+        dst = session.table("balances")
+        dst.merge(
+            t,
+            dst.k == t.id,
+            [
+                WhenMatched(gate.copy()).update({"n": value.copy()}),
+                WhenNotMatched(gate.copy()).insert({"k": t.id, "n": value.copy()}),
+            ],
+        ).execute()
+        assert stored(session, "balances", "k AS id,n") == expected
+        session._execute("DELETE FROM balances WHERE k = 2")
+        dst.merge(
+            t,
+            dst.k == t.id,
+            [
+                WhenMatched(selected.copy()).update({"n": F.lit(1)}),
+                WhenNotMatched(selected.copy()).insert({"k": t.id, "n": F.lit(1)}),
+            ],
+        ).execute()
+        assert stored(session, "balances", "k AS id,n") == [(1, 2**63 - 1), (2, 1), (3, 99)]
+        assert sum(sql.startswith("MERGE") for sql in sent) == 2
+    sent.clear()
+    t.update({"n": value}, where=gate).execute()
+    assert stored(session, "limits", "id,n") == expected
+    t.delete(selected).execute()
+    assert stored(session, "limits", "id,n") == expected[::2]
+    assert sum(sql.startswith(("UPDATE", "DELETE")) for sql in sent) == 2
+
+
 def check_long_calculation(session, sent, F):
     duck = session._is_duckdb
     key, one = ("m MAP(INT,INT)", "MAP {1:1}") if duck else ("j JSONB", "'[1]'")
