@@ -433,8 +433,9 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
         if views:
             aliases.update(find_lambda_names(expression))
 
-        # Nested definitions can be hoisted during dialect conversion.
-        # Assign each its own name before the old scope disappears.
+        # Dialect conversion can lift nested definitions into one WITH,
+        # both during import and when exporting Spark SQL. Deduplicate
+        # within each scope, but allocate names across the statement.
         assigned = {identifier.name for identifier in view_names.values()}
 
         def hash_cte(cte: exp.CTE) -> str:
@@ -487,7 +488,7 @@ class BaseDataFrame(t.Generic[SESSION, WRITER, NA, STAT, GROUP_DATA]):
                         if hashed_name is None:
                             old_identifier = cte.args["alias"].this
                             name = cte_hash
-                            if views is not None:
+                            if self.session._is_duckdb:
                                 name = find_new_name(assigned, name)
                                 assigned.add(name)
                             hashed_name = exp.to_identifier(
