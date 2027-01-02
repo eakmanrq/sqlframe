@@ -6446,3 +6446,97 @@ def test_nested_cte_spark_export_names(duckdb_output_session, qualify, local):
         assert duckdb_output_session._conn.execute(exported.sql(dialect="duckdb")).fetchall() == [
             (True,)
         ]
+
+
+@pytest.mark.parametrize("mode", ["registered", "qualified", "late"])
+@pytest.mark.parametrize(
+    "fields,select,expected",
+    [
+        ("h,h", "p.*", [("h", 5), ("h", 1)]),
+        ("h,H", "*", [("h", 5), ("H", 1)]),
+        ("s,c", "p.c,p.s", [("c", 1), ("s", 5)]),
+    ],
+)
+def test_cte_reference_list_preserves_positions(
+    duckdb_output_session, mode, fields, select, expected
+):
+    s = duckdb_output_session
+    conn = s._conn
+    create = "CREATE TABLE t AS SELECT 5::BIGINT AS x, 1::DOUBLE AS y"
+    if mode != "late":
+        conn.execute(create)
+        s.catalog.add_table("t", s.catalog.get_columns("t"))
+    frame = s.sql(
+        f"WITH w(i,j) AS (SELECT x AS u, CAST(y AS BIGINT) AS v FROM t) "
+        f"SELECT {select} FROM w AS p({fields})",
+        dialect="spark",
+        qualify=mode == "qualified",
+    )
+    queries = [frame.sql(optimize=False), frame.sql(), frame.sql(optimize=True)]
+    if mode == "late":
+        conn.execute(create)
+    names, values = zip(*expected)
+    result = frame.collect()
+    assert list(map(tuple, result)) == [values]
+    assert tuple(result[0].__fields__) == names
+    for query in queries:
+        cursor = conn.execute(query)
+        assert tuple(c[0] for c in cursor.description) == names
+        assert cursor.fetchall() == [values]
+        assert [d[:2] for d in conn.execute("DESCRIBE " + query).fetchall()] == [
+            (n, "BIGINT") for n in names
+        ]
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+@pytest.mark.parametrize(
+    "first,second,projection,reason",
+    [
+        ("i,j", "h,h", "p.h", "ambiguous_reference"),
+        ("i,j", "h,H", "h", "ambiguous_reference"),
+        ("i", "h,k", "p.*", "assignment_arity_mismatch"),
+        ("i,j", "h", "p.*", "assignment_arity_mismatch"),
+        ("i,j", "h,k,l", "p.*", "assignment_arity_mismatch"),
+    ],
+)
+def test_cte_reference_list_invalid(
+    duckdb_output_session, qualify, first, second, projection, reason
+):
+    s = duckdb_output_session
+    s._conn.execute("CREATE TABLE t(x BIGINT, y DOUBLE)")
+    s.catalog.add_table("t", s.catalog.get_columns("t"))
+    frame = s.sql(
+        f"WITH w({first}) AS (SELECT x AS u, CAST(y AS BIGINT) AS v FROM t) "
+        f"SELECT {projection} FROM w AS p({second})",
+        dialect="spark",
+        qualify=qualify,
+    )
+    with pytest.raises(duckdb.BinderException, match=f"(?i){reason}"):
+        frame.collect()
+    for stmt in [frame.sql(optimize=False), frame.sql(), frame.sql(optimize=True)]:
+        with pytest.raises(duckdb.BinderException, match=f"(?i){reason}"):
+            s._conn.execute("DESCRIBE " + stmt)
+
+
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize("columns", ["*", "x, y"])
+def test_cte_reference_list_short_at_both_boundaries(duckdb_output_session, registered, columns):
+    s = duckdb_output_session
+    ddl = "CREATE TABLE t(x BIGINT, y DOUBLE)"
+    if registered:
+        s._conn.execute(ddl)
+        s.catalog.add_table("t", s.catalog.get_columns("t"))
+    frame = s.sql(
+        f"WITH w(i) AS (SELECT {columns} FROM t) SELECT p.* FROM w AS p(h)",
+        dialect="spark",
+        qualify=registered,
+    )
+    queries = [frame.sql(optimize=False), frame.sql(), frame.sql(optimize=True)]
+    if not registered:
+        s._conn.execute(ddl)
+    reason = "(?i)assignment_arity_mismatch|different size"
+    with pytest.raises(duckdb.Error, match=reason):
+        frame.collect()
+    for query in queries:
+        with pytest.raises(duckdb.Error, match=reason):
+            s._conn.execute("DESCRIBE " + query)
