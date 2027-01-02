@@ -47,8 +47,8 @@ from sqlframe.base.transforms import (
     mark_spark_pivots,
     mark_stars_next_to_pivots,
     name_pivots,
-    order_pivot_outputs,
     parse_preserving_bracket_offsets,
+    preserve_positional_outputs,
     pushdown_unambiguous_predicates,
     remove_temporary_limits,
     rename_lambda_parameters,
@@ -635,7 +635,7 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
                             name.lower(): schema.get_column_type(source, name).this
                             for name in schema.column_names(source)
                         }
-                positional = order_pivot_outputs(
+                positional = preserve_positional_outputs(
                     expression,
                     original,
                     lambda table: views.get(table.name) or self.catalog._schema.column_names(table),
