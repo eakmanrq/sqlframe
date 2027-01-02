@@ -1074,14 +1074,14 @@ class _BaseSession(t.Generic[CATALOG, READER, WRITER, DF, TABLE, CONN, UDF_REGIS
         normalize_identifiers(expression, dialect=dialect)
         rules: t.List[t.Any] = list(OPTIMIZER_RULES)
         if self._is_duckdb:
-            # Extracting equal derived queries into one CTE can share a
-            # volatile result across independent imported definitions
-            # before the final naming pass can distinguish them.
+            # Extraction can combine equal inner WITH definitions as
+            # well as derived tables. Keep independent volatile calls
+            # separate before the final naming pass.
             if any(
                 has_volatile_calls(derived)
                 for cte in expression.find_all(exp.CTE)
                 if cte.args.get("own_name")
-                for derived in cte.this.find_all(exp.Subquery)
+                for derived in cte.this.find_all(exp.Subquery, exp.CTE)
             ):
                 rules.remove(eliminate_subqueries)
             rules[rules.index(pushdown_predicates)] = pushdown_unambiguous_predicates
